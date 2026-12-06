@@ -1798,6 +1798,7 @@ int  vnet_collect_internal_vmas(ulexec_vma_range_t *out, int cap);
 int  sigsys_install_handler(void);
 void sigsys_maybe_persist_self_vcred(void);
 void sigsys_refresh_self_vcred(void);
+void sigsys_vown_note_created_path(char *host_path, int is_mkdir);
 int  sigsys_lookup_peer_vcred(int32_t peer_pid, uint32_t *out_uid, uint32_t *out_gid);
 int  sigsys_nonroot_check_dir_dac(const char *vpath, const char *host_path,
                                   uint32_t chk_uid, uint32_t chk_gid, int need_rwx);

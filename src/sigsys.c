@@ -1574,7 +1574,7 @@ static int sigsys_parent_isgid_gid(char *host_path, uint32_t *out_gid, int *out_
     return 0;
 }
 
-static __attribute__((noinline)) void sigsys_vown_note_created_path(
+__attribute__((noinline)) void sigsys_vown_note_created_path(
     char *host_path,
     int   is_mkdir
 ) {

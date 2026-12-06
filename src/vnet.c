@@ -3367,6 +3367,10 @@ long vnet_bind(int fd, long addr, long addrlen) {
                     vfs_cache_invalidate_paths(0, 0);
                 }
             }
+            if (ret == 0 && !is_abstract) {
+                /* bind() created the socket inode: record its virtual owner. */
+                sigsys_vown_note_created_path(use_shadow ? sc->path_b : sc->path_a, 0);
+            }
             if (ret == 0 && !is_abstract && sc->path_c[0] != '\0' &&
                 vfs_overlay_active() && vfs_is_overlay_vpath(sc->path_c)) {
                 vfs_overlay_clear_whiteout(sc->path_c);
