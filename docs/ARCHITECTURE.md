@@ -15,20 +15,37 @@
 
 `uProot` separates its architecture into two strictly decoupled layers so the core runtime stays tiny, portable, and zero-dependency while optional hardware graphics remain isolated out-of-process:
 
-```text
-  Guest Linux Process (glibc / musl)
-    │
-    ├── Syscalls / VFS / OverlayFS / Namespaces / Net
-    │     └── Core uProot Runtime (src/, single static freestanding ELF, 0 libc)
-    │           └── Isolated high-VA runtime & trampoline segments -> Host Linux Kernel
-    │
-    └── Optional Hardware GPU (--gpu)
-          └── Guest ICDs (EGL/GLES, Vulkan, VA-API, MediaCodec)
-                └── Out-of-process Host Sidecar (gpu/uproot-gpud) -> Host Android GPU/Codec NDK
+```mermaid
+flowchart TB
+    Guest["Guest Process (Linux glibc / musl or Termux Bionic)"]
+
+    subgraph Core["Core Runtime (src/ — Freestanding Static ELF, 0 libc)"]
+        direction TB
+        CoreExec["Syscall Interception & ELF Loader"]
+        CoreSubs["VFS · Multi-Layer OverlayFS · Virtual Namespaces · Net · /proc"]
+        CoreExec --> CoreSubs
+    end
+
+    subgraph GPU["Optional Modular GPU Sidecar (gpu/ — Strictly Decoupled)"]
+        direction TB
+        GuestICD["Guest ICDs (EGL/GLES · Vulkan/Zink · VA-API · MediaCodec · WSI)"]
+        HostSidecar["Out-of-Process Host Sidecar (uproot-gpud)"]
+        GuestICD <--> HostSidecar
+    end
+
+    HostKernel["Host Linux Kernel (Unprivileged)"]
+    HostGPU["Host Android GPU & Hardware Codec Drivers"]
+
+    Guest -->|"Syscalls / VFS / NS / Net"| CoreExec
+    CoreSubs --> HostKernel
+
+    Guest -.->|"Optional (--gpu)"| GuestICD
+    HostSidecar -.->|"Dynamic Runtime dlopen()"| HostGPU
 ```
 
 ### Design Principles
 - **Freestanding core (`src/`):** Compiles to a single static ELF (`aarch64`, `x86_64`, `armv7l`) with zero `libc`, Python, or `ptrace` tracer dependencies, strict `W^X` (`0` `RWE` `PT_LOAD` segments), `64 KB` segment alignment (`4 KB` & `16 KB` kernel page compatibility), and `0` NEON/FP instructions on `aarch64`.
+- **Modular separation (`src/` vs `gpu/`):** The GPU stack is intentionally decoupled and distributed separately so core-only users remain unaffected while core runtime edge-case fixes and GPU work evolve independently.
 - **Clean-room MPL-2.0:** Both `src/` and `gpu/` are implemented clean-room under MPL-2.0; optional host/guest system APIs (X11/XCB, Wayland, Android NDK, Vulkan/EGL/VA-API) are loaded dynamically at runtime via `dlopen()`.
 - **Fail-safe degradation:** Optional features (hardware GPU acceleration, zero-copy buffer sharing, native video codecs) probe runtime capabilities and fall back gracefully without mutating the guest rootfs.
 
@@ -52,7 +69,23 @@
 
 ## 3. Optional GPU Acceleration Sidecar (`gpu/`)
 
-The `gpu/` tree is built separately from core `src/` and is only activated when the user passes `--gpu` (or runs standalone against `uproot-gpud`):
+The `gpu/` tree is built and distributed separately from core `src/` and is only activated when the user passes `--gpu` (or runs standalone against `uproot-gpud`):
+
+```mermaid
+flowchart LR
+    Launch["uproot Launch"] --> Opt{"--gpu flag?"}
+    Opt -->|"No (default)"| CoreOnly["Core Runtime Only (Zero GPU Overhead)"]
+    Opt -->|"Yes"| Probe["Probe Sidecar & Host Capabilities"]
+
+    Probe -->|"--gpu (auto)"| ZeroCopy["Default Zero-Copy Path"]
+    Probe -->|"--gpu=memfd / fallback"| Memfd["Universal memfd Path"]
+    Probe -->|"--gpu=drm / venus"| VDRM["Virtual /dev/dri/renderD128"]
+    Probe -.->|"Sidecar missing or unavailable"| SoftFB["Graceful Software Fallback (Rootfs Untouched)"]
+
+    ZeroCopy --> Sidecar["Out-of-Process uproot-gpud"]
+    Memfd --> Sidecar
+    VDRM --> Sidecar
+```
 
 | Directory | Role |
 |---|---|
