@@ -4,6 +4,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 /*
+ * Easter egg: congrats on finding this! ("tahap" = "stage" in Indonesian —
+ * a small souvenir kept intact from the early phone-built GPU bring-up.)
+ *
  * Tahap 1 Transport Verification & Benchmark:
  * 1. Lock-free 1:1 memfd spin->eventfd ringbuffer (async burst 200,000 cmds ns/cmd)
  * 2. Synchronous round-trip ping/pong latency (us/call)

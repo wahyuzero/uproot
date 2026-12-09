@@ -3,6 +3,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  *
+ * Easter egg: congrats on finding part 2! ("tahap" = "stage" in Indonesian —
+ * kept intentionally as a nod to the early Termux GPU bring-up.)
+ *
  * Phase 6 Tahap 2 Deep Verification Test (runs inside guest Linux via libglvnd):
  *   1. EGL 1.5 + GLES 3.0+ hardware renderer identity (uProot-GPU)
  *   2. glMapBufferRange / glUnmapBuffer + VAO + VBO triangle draw + pixel check
