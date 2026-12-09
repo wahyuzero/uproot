@@ -2,7 +2,9 @@
 
 All notable releases and engine milestones of **uProot** are summarized below.
 
-## Unreleased
+## v0.3.3 — Core Wave 1–3, Modular Experimental GPU Sidecar & Community Fix (`2026-12-09`)
+
+> **Release Note & Current Focus:** Many core runtime edge cases are still unfinished because recent development prioritized bringing up the hardware GPU stack first. By design, the GPU layer (`gpu/`) is kept **strictly modular and decoupled** from the freestanding core runtime (`src/`), distributed as an optional separate prebuilt bundle (`uproot-gpu-android-aarch64.tar.gz`) so core-only users remain unaffected while core edge-case fixes and GPU work evolve independently.
 
 ### Community Contributions
 - **AF_UNIX socket ownership fix (`#2`, thanks to `@tarasglek` / Taras Glek):** Record the virtual owner of `AF_UNIX` pathname sockets created by `bind()` via `sigsys_vown_note_created_path()`, fixing non-root `chmod()` on Unix sockets under `-0` (e.g. official PostgreSQL images dropping to `uid 70`).
@@ -13,8 +15,8 @@ All notable releases and engine milestones of **uProot** are summarized below.
 - **Dynamic Mounts & Android Resource Controls (`src/vmount.c`, `src/main.c`):** Added in-guest `mount`/`umount2`/`pivot_root` (`tmpfs`, bind mounts, dynamic overlay) and `--anti-lmkd`, `--fake-ram` / `--hard-ram`, `--fake-cpus`, `--cpu-pin`, `--max-procs`, and `--bg`.
 - **Networking & Loader Fixes (`src/vnet.c`, `src/sigsys.c`, `src/vproc.c`, `src/elf_loader.c`):** Added `-p`/`--port-offset`/`-n` port remapping, abstract `AF_UNIX` host fallback, non-root ICMP `ping` (`IP_RECVTTL` + identity `setuid(getuid())`), small-stack-safe `/proc/self/limits`, and 64-bit PIE `ELF_ET_DYN_BASE` placement hint (preventing V8 CodeRange OOM).
 
-### Experimental Hardware GPU Acceleration (`gpu/`, `src/vdrm.c`)
-- Added optional out-of-process host sidecar (`gpu/uproot-gpud`) and universal guest ICDs (`glibc`, `musl`/Alpine, Android `Bionic`) under MPL-2.0:
+### Experimental Modular Hardware GPU Acceleration (`gpu/`, `src/vdrm.c`)
+- Added optional, strictly decoupled out-of-process host sidecar (`gpu/uproot-gpud`) and universal guest ICDs (`glibc`, `musl`/Alpine, Android `Bionic`) under MPL-2.0, also published as an optional prebuilt Android `aarch64` release bundle (`uproot-gpu-android-aarch64.tar.gz`, installable via `install.sh --with-gpu`):
   - **EGL / OpenGL ES 3.2** and **Vulkan 1.1+** with BC1–BC7 texture decode, Vulkan 1.3 compatibility shims, and **Mesa Zink Desktop OpenGL** (4.2 default, 4.3 opt-in via `UPROOT_GPU_VK_GL43_SHIM=1`).
   - **X11 & Wayland WSI** backends, virtual `/dev/dri/renderD128` (`--gpu=drm` / `--gpu=venus`), and **VA-API / `AMediaCodec`** hardware video acceleration.
   - **Universal `--gpu=memfd` fallback** verified alongside the default zero-copy path (including pure `DEVICE_LOCAL` virtual memory synthesis and dirty-range coherency tracking).

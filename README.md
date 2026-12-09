@@ -20,7 +20,7 @@ Fast, rootless Linux containers on Android/Termux and unprivileged Linux — **w
 - **Drop-in `uproot-distro` UX:** One-command rootfs setup, non-root `--user`, or reuse existing `proot-distro` containers via `--from-proot-distro`.
 
 > [!NOTE]
-> **GPU Acceleration Status (Experimental):** `--gpu` (both default and `--gpu=memfd` modes) has currently been tested **only on 2 ARM Mali GPUs (`Mali-G52 MC2` and `Mali-G76 MP12`)**. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested** — community test reports are welcome. GPU benchmarks are intentionally omitted until cross-vendor testing is complete.
+> **Development Status & Modular GPU (Experimental):** Many core runtime edge cases are still unfinished because recent work prioritized getting GPU acceleration working first. By design, the GPU stack (`gpu/`) is **strictly modular and optional**—completely decoupled from the freestanding core binary (`src/`) and distributed separately—so core-only users stay lightweight and unaffected. `--gpu` (both default and `--gpu=memfd` modes) has currently been tested **only on 2 ARM Mali GPUs (`Mali-G52 MC2` and `Mali-G76 MP12`)**. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested** — community test reports are welcome. GPU benchmarks are intentionally omitted until cross-vendor testing is complete.
 
 > [!CAUTION]
 > **Early experimental software & not a security sandbox:** `uProot` is still early/experimental and has only been hardware-tested on a few devices. Like PRoot, `-0` is a userspace fake root (never real Android root, always bounded by Android's unprivileged app sandbox), **not** a hard VM or isolation boundary — processes run in-process and share Termux/host user permissions, so do not run untrusted code or expose public-facing services alongside sensitive `$HOME` or `/sdcard` data.
@@ -52,16 +52,22 @@ Or build from source (`clang`, `lld`, `make` — Termux: `pkg install clang lld 
 
 Cross-compile release binaries: `make ARCH=aarch64|x86_64|armv7l` or `make prebuilt`.
 
-### Optional GPU Sidecar (`--gpu`, Experimental — ARM Mali Tested Only)
+### Optional Modular GPU Sidecar (`--gpu`, Experimental — ARM Mali Tested Only)
 
-Build and install the optional host sidecar + guest ICDs (`gpu/`):
+The GPU sidecar (`uproot-gpud` + `glibc`/`musl`/`Bionic` guest ICDs) is strictly modular and not installed by default. On Android/Termux `aarch64`, install prebuilt core + GPU binaries together with `--with-gpu`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/install.sh | sh -s -- --with-gpu
+uproot -r ./rootfs -0 --gpu -- /bin/sh
+# Universal non-AHB fallback mode:
+uproot -r ./rootfs -0 --gpu=memfd -- /bin/sh
+```
+
+Or build the GPU sidecar from source:
 
 ```sh
 make -C gpu all bionic
 make -C gpu install
-./uproot -r ./rootfs -0 --gpu -- /bin/sh
-# Universal non-AHB fallback mode:
-./uproot -r ./rootfs -0 --gpu=memfd -- /bin/sh
 ```
 
 ## Core CPU Benchmark

@@ -48,6 +48,7 @@ Factual record of Android/Linux hosts and guest distributions verified with `uPr
 ## 3. Known Limitations & Hardware Gaps
 
 ### Kernel & Android Host Constraints
+- **Remaining core edge cases (GPU prioritized first):** Many core syscall/runtime edge cases are still being worked through because recent development prioritized bringing up the GPU stack first. The GPU layer is intentionally kept modular and decoupled from `src/` so core stability work proceeds independently.
 - **GPU testing coverage (Mali-only so far):** `--gpu` and `--gpu=memfd` have only been verified on **2 ARM Mali GPUs (`Mali-G52 MC2`, `Mali-G76 MP12`)**. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested.**
 - **39-bit user VA (tested ARM64 phones: `4.14.113` and `5.10.209`):** `GCC 14` `libasan8` (Debian 13) hardcodes a 48-bit shadow address (`0x500000000000`) and fails with `ENOMEM` on 39-bit VA kernels. `GCC 12` ASan (Debian 12) runs fine on both 39-bit phones.
 - **Linux `< 5.13` (no Landlock LSM):** Arch `pacman 7` filesystem sandboxing requires Landlock; set `DisableSandboxFilesystem` in `/etc/pacman.conf` on pre-5.13 kernels (`alpm` UID switch still works).

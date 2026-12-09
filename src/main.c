@@ -610,13 +610,13 @@ static int uproot_is_nonempty_file(const char *path) {
 
 static void uproot_print_version(void) {
 #if defined(__aarch64__)
-    static const char k_ver[] = "uProot 0.3.2 (ABI v3, aarch64, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.3 (ABI v3, aarch64, MPL-2.0)\n";
 #elif defined(__x86_64__)
-    static const char k_ver[] = "uProot 0.3.2 (ABI v3, x86_64, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.3 (ABI v3, x86_64, MPL-2.0)\n";
 #elif defined(__arm__)
-    static const char k_ver[] = "uProot 0.3.2 (ABI v3, armv7l, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.3 (ABI v3, armv7l, MPL-2.0)\n";
 #else
-    static const char k_ver[] = "uProot 0.3.2 (ABI v3, linux, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.3 (ABI v3, linux, MPL-2.0)\n";
 #endif
     write_stdout_str(k_ver);
     raw_syscall(U_NR_exit_group, 0, 0, 0, 0, 0, 0);

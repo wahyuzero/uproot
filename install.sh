@@ -42,6 +42,7 @@ fi
 REPO="${UPROOT_REPO:-wahyuzero/uproot}"
 RELEASE_TAG="${UPROOT_VERSION:-latest}"
 FORCE_BUILD=0
+WITH_GPU=0
 UNINSTALL=0
 
 usage() {
@@ -51,13 +52,15 @@ uProot Installer — installs 'uproot' and 'uproot-distro'
 Usage:
   ./install.sh [options]
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --with-gpu
 
 Options:
   --prefix <dir>    Install prefix (default: ${INSTALL_PREFIX})
   --repo <owner/r>  GitHub repo for prebuilt releases (default: ${REPO})
   --version <tag>   Release tag to download (default: latest)
+  --with-gpu        Also install the optional modular GPU sidecar (Android aarch64)
   --build           Compile from source instead of downloading prebuilt release
-  --uninstall       Remove installed 'uproot' and 'uproot-distro' from <prefix>/bin
+  --uninstall       Remove installed 'uproot', 'uproot-distro' (and GPU sidecar if present)
   -h, --help        Show this help text
 EOF
 }
@@ -81,6 +84,8 @@ while [ $# -gt 0 ]; do
             RELEASE_TAG="${1#*=}"; shift ;;
         --build)
             FORCE_BUILD=1; shift ;;
+        --with-gpu)
+            WITH_GPU=1; shift ;;
         --uninstall)
             UNINSTALL=1; shift ;;
         -h|--help)
@@ -95,7 +100,12 @@ BIN_DIR="${INSTALL_PREFIX}/bin"
 if [ "$UNINSTALL" -eq 1 ]; then
     info "Uninstalling uproot and uproot-distro from ${BIN_DIR}..."
     rm -f "${BIN_DIR}/uproot" "${BIN_DIR}/uproot-distro"
-    ok "Uninstalled from ${BIN_DIR}."
+    if [ -e "${BIN_DIR}/uproot-gpud" ] || [ -d "${INSTALL_PREFIX}/lib/uproot" ]; then
+        info "Removing optional modular GPU sidecar from ${INSTALL_PREFIX}..."
+        rm -f "${BIN_DIR}/uproot-gpud"
+        rm -rf "${INSTALL_PREFIX}/lib/uproot"
+    fi
+    ok "Uninstalled from ${INSTALL_PREFIX}."
     exit 0
 fi
 
@@ -181,6 +191,29 @@ build_from_source() {
 
 ARCH="$(detect_arch)"
 TMP_STAGE=""
+REL_BASE=""
+ensure_tmp_stage() {
+    if [ -z "${TMP_STAGE:-}" ]; then
+        _tbase="${TMPDIR:-}"
+        if [ -z "$_tbase" ]; then
+            if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/tmp" ]; then
+                _tbase="${PREFIX}/tmp"
+            else
+                _tbase="/tmp"
+            fi
+        fi
+        TMP_STAGE="$(mktemp -d "${_tbase}/uproot_install.XXXXXX")"
+    fi
+}
+resolve_rel_base() {
+    if [ -n "${UPROOT_RELEASE_BASE_URL:-}" ]; then
+        REL_BASE="${UPROOT_RELEASE_BASE_URL%/}"
+    elif [ "$RELEASE_TAG" = "latest" ]; then
+        REL_BASE="https://github.com/${REPO}/releases/latest/download"
+    else
+        REL_BASE="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+    fi
+}
 cleanup() {
     if [ -n "${TMP_STAGE:-}" ] && [ -d "$TMP_STAGE" ]; then
         rm -rf "$TMP_STAGE"
@@ -214,14 +247,8 @@ else
             die "curl or wget is required to download prebuilt uProot releases."
         fi
     else
-        TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/uproot_install.XXXXXX")"
-        if [ -n "${UPROOT_RELEASE_BASE_URL:-}" ]; then
-            REL_BASE="${UPROOT_RELEASE_BASE_URL%/}"
-        elif [ "$RELEASE_TAG" = "latest" ]; then
-            REL_BASE="https://github.com/${REPO}/releases/latest/download"
-        else
-            REL_BASE="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
-        fi
+        ensure_tmp_stage
+        resolve_rel_base
         BIN_ASSET="uproot-linux-${ARCH}"
         info "Downloading prebuilt ${BIN_ASSET} (${RELEASE_TAG}) from ${REPO}..."
         if fetch_url "${REL_BASE}/${BIN_ASSET}" "${TMP_STAGE}/uproot"; then
@@ -265,6 +292,39 @@ chmod 0755 "${BIN_DIR}/uproot" "${BIN_DIR}/uproot-distro"
 VER="$("${BIN_DIR}/uproot" --version 2>/dev/null || printf 'uproot')"
 ok "Installed: ${VER}"
 ok "Installed: ${BIN_DIR}/uproot-distro"
+
+if [ "$WITH_GPU" -eq 1 ]; then
+    if [ "$FORCE_BUILD" -eq 1 ] && [ "$in_repo_checkout" -eq 1 ] && [ -f "${SCRIPT_DIR}/gpu/Makefile" ]; then
+        info "Building and installing optional modular GPU sidecar from source..."
+        (cd "$SCRIPT_DIR" && make -C gpu all bionic && make -C gpu install PREFIX="$INSTALL_PREFIX")
+        ok "Installed modular GPU sidecar: ${BIN_DIR}/uproot-gpud + ${INSTALL_PREFIX}/lib/uproot/"
+    elif [ "$ARCH" != "aarch64" ]; then
+        warn "Prebuilt modular GPU bundle is currently published for Android/Termux aarch64 only (detected: ${ARCH})."
+        warn "Core uProot is installed; build gpu/ from source if needed on ${ARCH}."
+    elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        die "--with-gpu requires curl or wget to download the prebuilt GPU bundle."
+    elif ! command -v tar >/dev/null 2>&1; then
+        die "--with-gpu requires tar to extract the prebuilt GPU bundle."
+    else
+        ensure_tmp_stage
+        [ -n "$REL_BASE" ] || resolve_rel_base
+        GPU_ASSET="uproot-gpu-android-aarch64.tar.gz"
+        info "Downloading optional modular GPU bundle ${GPU_ASSET} (${RELEASE_TAG}) from ${REPO}..."
+        fetch_url "${REL_BASE}/${GPU_ASSET}" "${TMP_STAGE}/${GPU_ASSET}" || \
+            die "Failed to download ${REL_BASE}/${GPU_ASSET}"
+        if [ ! -f "${TMP_STAGE}/SHA256SUMS" ]; then
+            (fetch_url "${REL_BASE}/SHA256SUMS" "${TMP_STAGE}/SHA256SUMS" >/dev/null 2>&1 || true)
+        fi
+        verify_sha256 "${TMP_STAGE}/SHA256SUMS" "$GPU_ASSET" "${TMP_STAGE}/${GPU_ASSET}"
+        mkdir -p "${INSTALL_PREFIX}/bin" "${INSTALL_PREFIX}/lib/uproot"
+        tar -xzf "${TMP_STAGE}/${GPU_ASSET}" -C "${INSTALL_PREFIX}" --no-same-owner 2>/dev/null || \
+            tar -xzf "${TMP_STAGE}/${GPU_ASSET}" -C "${INSTALL_PREFIX}"
+        chmod 0755 "${BIN_DIR}/uproot-gpud" "${INSTALL_PREFIX}/lib/uproot/"* 2>/dev/null || true
+        [ -x "${BIN_DIR}/uproot-gpud" ] || die "GPU bundle extracted, but ${BIN_DIR}/uproot-gpud is missing."
+        ok "Installed modular GPU sidecar: ${BIN_DIR}/uproot-gpud + ${INSTALL_PREFIX}/lib/uproot/"
+        warn "Experimental GPU: tested on 2 ARM Mali GPUs (Mali-G52 MC2, Mali-G76 MP12) only; Snapdragon/Adreno untested."
+    fi
+fi
 
 case ":${PATH:-}:" in
     *":${BIN_DIR}:"*) ;;
