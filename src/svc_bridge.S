@@ -32,6 +32,13 @@ svc_fast_bridge:
      * via blr x16 (PSTATE.BTYPE=0b10); hint #34 (bti c, 0xd503245f) is a 1-cycle
      * NOP on ARMv8.0-8.4 and prevents BTI SIGILL if .text is mapped PROT_BTI. */
     hint    #34
+    /* Wave 2 #8: When guest installed >=1 inner seccomp-BPF filter, bounce via
+     * a real non-trampoline svc #0 so the kernel enforces inner KILL/TRAP/ERRNO
+     * and delivers genuine siginfo_t + ucontext_t to guest Trap::SigSys.
+     * x16 is already saved on stack by the 24-byte veneer (+4: stp x16, x30). */
+    adrp    x16, g_inner_bpf_count
+    ldr     w16, [x16, :lo12:g_inner_bpf_count]
+    cbnz    w16, guest_seccomp_bounce_svc
     sub     sp, sp, #176
     stp     x0,  x1,  [sp, #0]
     stp     x2,  x3,  [sp, #16]
@@ -73,6 +80,16 @@ svc_fast_bridge:
     add     sp, sp, #176
     ret
     .size svc_fast_bridge, .-svc_fast_bridge
+
+    .balign 4
+    .globl guest_seccomp_bounce_svc
+    .type  guest_seccomp_bounce_svc, %function
+guest_seccomp_bounce_svc:
+    /* Non-trampoline svc #0 site in .text: x0..x5 and x8 are intact from guest;
+     * veneer restores x16 and guest x30 right after ret. */
+    svc     #0
+    ret
+    .size guest_seccomp_bounce_svc, .-guest_seccomp_bounce_svc
 
 #endif /* __aarch64__ */
 

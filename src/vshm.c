@@ -1082,16 +1082,16 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
         return -U_EINVAL;
     }
 
-    /* Move lock_fd to a high O_CLOEXEC descriptor (>= 900, avoiding cfg_fd) so it stays
-     * out of the way of normal low guest fds while still holding LOCK_SH across fork(). */
+    /* Move lock_fd to the VSHM FD band [ULEXEC_VSHM_FD_BASE..ULEXEC_VSHM_FD_END]
+     * (O_CLOEXEC, avoiding cfg_fd and other reserved slots) so it stays out of the
+     * way of normal low guest fds while still holding LOCK_SH across fork(). */
     int lock_fd = (int)fd;
-    long hfd = raw_syscall(U_NR_fcntl, fd, U_F_DUPFD_CLOEXEC, 900L, 0, 0, 0);
+    long hfd = raw_syscall(U_NR_fcntl, fd, U_F_DUPFD_CLOEXEC,
+                           (long)ULEXEC_VSHM_FD_BASE, 0, 0, 0);
     if (hfd >= 0) {
-        if ((int)hfd == g_state.cfg_fd) {
-            long hfd2 = raw_syscall(U_NR_fcntl, fd, U_F_DUPFD_CLOEXEC,
-                                    (long)(g_state.cfg_fd + 1), 0, 0, 0);
+        if (hfd > (long)ULEXEC_VSHM_FD_END || (int)hfd == g_state.cfg_fd) {
             raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
-            hfd = hfd2;
+            hfd = -1L;
         }
         if (hfd >= 0 && (int)hfd != g_state.cfg_fd) {
             raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);

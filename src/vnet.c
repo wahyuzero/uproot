@@ -15,8 +15,12 @@
 #include "ulexec.h"
 
 #define U_AF_UNIX            1U
+#ifndef U_AF_INET
 #define U_AF_INET            2U
+#endif
+#ifndef U_AF_INET6
 #define U_AF_INET6           10U
+#endif
 
 /* 127.0.0.1 and 127.0.0.11 in network byte order represented as little-endian uint32_t. */
 #define U_LOOPBACK_IP_BE     0x0100007fU
@@ -374,6 +378,42 @@ static void vnet_recompute_nl_active_locked(void) {
         }
     }
     u_atomic_store_rel(&g_nl_active, active);
+}
+
+/* #5 Non-root ping: SOCK_RAW IPPROTO_ICMP / IPPROTO_ICMPV6 -> SOCK_DGRAM fallback. */
+#define VNET_MAX_ICMP_SOCKS  8
+#define U_SOL_RAW            255
+#define U_ICMP_FILTER        1
+#define U_IPV6_CHECKSUM      7
+#define U_ICMPV6_FILTER      1
+#define U_IPPROTO_IP         0
+#define U_IP_TTL             2
+#define U_IP_RECVTTL         12
+
+typedef struct {
+    int      in_use;
+    int      fd;
+    uint64_t ino;
+    uint16_t family;
+    uint8_t  echo_id_hi;
+    uint8_t  echo_id_lo;
+    uint8_t  has_echo_id;
+    uint8_t  _pad[3];
+} vnet_icmp_sock_t;
+
+static vnet_icmp_sock_t    g_icmp_socks[VNET_MAX_ICMP_SOCKS];
+static uint32_t            g_icmp_cursor = 0U;
+static volatile int        g_icmp_active = 0;
+
+static void vnet_recompute_icmp_active_locked(void) {
+    int active = 0;
+    for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+        if (g_icmp_socks[i].in_use) {
+            active = 1;
+            break;
+        }
+    }
+    u_atomic_store_rel(&g_icmp_active, active);
 }
 
 static int vnet_is_v4mapped_v6(const uint8_t ip6[16], uint32_t *out_v4_be);
@@ -1294,14 +1334,15 @@ static void vnet_on_fd_close_span(unsigned int first, unsigned int last) {
     uint32_t has_local = u_atomic_load32_acq(&g_vnet_local_tracked);
     uint32_t has_shm   = u_atomic_load32_acq(&g_vnet_shm_tracked);
     int      has_nl    = g_nl_active;
-    if (!has_local && !has_shm && !has_nl) {
+    int      has_icmp  = g_icmp_active;
+    if (!has_local && !has_shm && !has_nl && !has_icmp) {
         return;
     }
 
     int32_t  my_pid = (has_local || has_shm) ? (int32_t)u_host_pid() : 0;
     uint64_t saved_mask;
 
-    if (has_local || has_nl) {
+    if (has_local || has_nl || has_icmp) {
         u_pid_spin_lock_sig(&g_vnet_lock, &saved_mask);
         if (has_local) {
             for (int i = 0; i < VNET_BIND_SLOTS; i++) {
@@ -1341,6 +1382,16 @@ static void vnet_on_fd_close_span(unsigned int first, unsigned int last) {
             }
             vnet_recompute_nl_active_locked();
         }
+        if (has_icmp) {
+            for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+                if (g_icmp_socks[i].in_use && g_icmp_socks[i].fd >= 0 &&
+                    (unsigned int)g_icmp_socks[i].fd >= first &&
+                    (unsigned int)g_icmp_socks[i].fd <= last) {
+                    g_icmp_socks[i].in_use = 0;
+                }
+            }
+            vnet_recompute_icmp_active_locked();
+        }
         u_pid_spin_unlock_sig(&g_vnet_lock, saved_mask);
     }
 
@@ -1360,7 +1411,8 @@ int vnet_try_close_fd(int fd, long *out_ret) {
     uint32_t has_local = u_atomic_load32_acq(&g_vnet_local_tracked);
     uint32_t has_shm   = u_atomic_load32_acq(&g_vnet_shm_tracked);
     int      has_nl    = g_nl_active;
-    if (!has_local && !has_shm && !has_nl) {
+    int      has_icmp  = g_icmp_active;
+    if (!has_local && !has_shm && !has_nl && !has_icmp) {
         return 0;
     }
     int32_t my_pid = (has_local || has_shm) ? (int32_t)u_host_pid() : 0;
@@ -1368,7 +1420,7 @@ int vnet_try_close_fd(int fd, long *out_ret) {
     int matched = 0;
     long r = 0;
 
-    if (has_local || has_nl) {
+    if (has_local || has_nl || has_icmp) {
         u_pid_spin_lock_sig(&g_vnet_lock, &saved_mask);
         if (has_local) {
             for (int i = 0; i < VNET_BIND_SLOTS; i++) {
@@ -1416,6 +1468,19 @@ int vnet_try_close_fd(int fd, long *out_ret) {
             }
             if (nl_hit) {
                 vnet_recompute_nl_active_locked();
+            }
+        }
+        if (has_icmp) {
+            int icmp_hit = 0;
+            for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+                if (g_icmp_socks[i].in_use && g_icmp_socks[i].fd == fd) {
+                    g_icmp_socks[i].in_use = 0;
+                    icmp_hit = 1;
+                    matched = 1;
+                }
+            }
+            if (icmp_hit) {
+                vnet_recompute_icmp_active_locked();
             }
         }
         if (matched) {
@@ -1479,14 +1544,15 @@ void vnet_on_fd_dup(int oldfd, int newfd) {
     uint32_t has_local = u_atomic_load32_acq(&g_vnet_local_tracked);
     uint32_t has_shm   = u_atomic_load32_acq(&g_vnet_shm_tracked);
     int      has_nl    = g_nl_active;
-    if (!has_local && !has_shm && !has_nl) {
+    int      has_icmp  = g_icmp_active;
+    if (!has_local && !has_shm && !has_nl && !has_icmp) {
         return;
     }
 
     int32_t  my_pid = (has_local || has_shm) ? (int32_t)u_host_pid() : 0;
     uint64_t saved_mask;
 
-    if (has_local || has_nl) {
+    if (has_local || has_nl || has_icmp) {
         u_pid_spin_lock_sig(&g_vnet_lock, &saved_mask);
 
         if (has_local) {
@@ -1590,6 +1656,35 @@ void vnet_on_fd_dup(int oldfd, int newfd) {
             vnet_recompute_nl_active_locked();
         }
 
+        if (has_icmp) {
+            for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+                if (g_icmp_socks[i].in_use && g_icmp_socks[i].fd == newfd) {
+                    g_icmp_socks[i].in_use = 0;
+                }
+            }
+            for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+                if (g_icmp_socks[i].in_use && g_icmp_socks[i].fd == oldfd) {
+                    int dst = -1;
+                    for (int j = 0; j < VNET_MAX_ICMP_SOCKS; j++) {
+                        if (!g_icmp_socks[j].in_use) {
+                            dst = j;
+                            break;
+                        }
+                    }
+                    if (dst < 0) {
+                        dst = (int)(g_icmp_cursor++ % VNET_MAX_ICMP_SOCKS);
+                        if (dst == i) {
+                            dst = (dst + 1) % VNET_MAX_ICMP_SOCKS;
+                        }
+                    }
+                    g_icmp_socks[dst]    = g_icmp_socks[i];
+                    g_icmp_socks[dst].fd = newfd;
+                    break;
+                }
+            }
+            vnet_recompute_icmp_active_locked();
+        }
+
         u_pid_spin_unlock_sig(&g_vnet_lock, saved_mask);
     }
 
@@ -1628,6 +1723,44 @@ static inline uint32_t vnet_bswap32(uint32_t v) {
 static inline uint16_t vnet_safe_port_offset(void) {
     uint16_t off = g_state.cfg.port_offset;
     return (off > 0U && off <= 64511U) ? off : 0U;
+}
+
+/* Map a guest TCP/UDP port via explicit -p rules first, then privileged-port offset. */
+static uint16_t vnet_map_port(uint16_t orig_port, uint16_t off, int *out_remapped) {
+    if (orig_port == 0U) {
+        *out_remapped = 0;
+        return 0U;
+    }
+    uint32_t np = g_state.port_map_count;
+    if (np > ULEXEC_MAX_PORT_MAPS) {
+        np = ULEXEC_MAX_PORT_MAPS;
+    }
+    for (uint32_t i = 0U; i < np; i++) {
+        if (g_state.port_maps[i].guest_port == orig_port) {
+            *out_remapped = 1;
+            return g_state.port_maps[i].host_port;
+        }
+    }
+    if (orig_port < 1024U && off > 0U) {
+        *out_remapped = 1;
+        return (uint16_t)(orig_port + off);
+    }
+    *out_remapped = 0;
+    return orig_port;
+}
+
+static int vnet_unmap_port_rule(uint16_t host_port, uint16_t *out_guest) {
+    uint32_t np = g_state.port_map_count;
+    if (np > ULEXEC_MAX_PORT_MAPS) {
+        np = ULEXEC_MAX_PORT_MAPS;
+    }
+    for (uint32_t i = 0U; i < np; i++) {
+        if (g_state.port_maps[i].host_port == host_port) {
+            *out_guest = g_state.port_maps[i].guest_port;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static inline int vnet_is_loopback_v4(uint32_t ip_be) {
@@ -1922,16 +2055,26 @@ static int vnet_rewrite_dest_ip(
         }
 
         /* 2. Remap container loopback 127.0.0.1 -> virt_ip_be and loopback
-         *    privileged ports (< 1024) by port_offset. */
+         *    ports via explicit -p rules or privileged port_offset (< 1024).
+         *    When virt_ip_be == 0 (standalone uproot), restrict loopback port
+         *    rewriting strictly to 127.0.0.1 so desktop systemd-resolved
+         *    (127.0.0.53:53) is never diverted. */
         int changed = 0;
         if (sin.sin_addr == U_LOOPBACK_IP_BE && g_state.cfg.virt_ip_be != 0U &&
             g_state.cfg.virt_ip_be != U_LOOPBACK_IP_BE) {
             sin.sin_addr = g_state.cfg.virt_ip_be;
             changed = 1;
         }
-        if (vnet_is_loopback_v4(sin.sin_addr) && port > 0U && port < 1024U && off > 0U) {
-            sin.sin_port = vnet_bswap16((uint16_t)(port + off));
-            changed = 1;
+        int is_lo_target = (g_state.cfg.virt_ip_be != 0U)
+                           ? vnet_is_loopback_v4(sin.sin_addr)
+                           : (sin.sin_addr == U_LOOPBACK_IP_BE);
+        if (is_lo_target) {
+            int premapped = 0;
+            uint16_t mp = vnet_map_port(port, off, &premapped);
+            if (premapped) {
+                sin.sin_port = vnet_bswap16(mp);
+                changed = 1;
+            }
         }
         if (changed) {
             u_memcpy(dst_buf, &sin, sizeof(sin));
@@ -1967,10 +2110,17 @@ static int vnet_rewrite_dest_ip(
                 vnet_make_v4mapped_v6(sin6 + 8, v4_be);
                 changed = 1;
             }
-            if (vnet_is_loopback_v4(v4_be) && port > 0U && port < 1024U && off > 0U) {
-                port_be = vnet_bswap16((uint16_t)(port + off));
-                u_memcpy(sin6 + 2, &port_be, 2U);
-                changed = 1;
+            int is_lo_target = (g_state.cfg.virt_ip_be != 0U)
+                               ? vnet_is_loopback_v4(v4_be)
+                               : (v4_be == U_LOOPBACK_IP_BE);
+            if (is_lo_target) {
+                int premapped = 0;
+                uint16_t mp = vnet_map_port(port, off, &premapped);
+                if (premapped) {
+                    port_be = vnet_bswap16(mp);
+                    u_memcpy(sin6 + 2, &port_be, 2U);
+                    changed = 1;
+                }
             }
             if (changed) {
                 u_memcpy(dst_buf, sin6, 28U);
@@ -1991,10 +2141,14 @@ static int vnet_rewrite_dest_ip(
                 vnet_make_v4mapped_v6(sin6 + 8, g_state.cfg.virt_ip_be);
                 changed = 1;
             }
-            if (port > 0U && port < 1024U && off > 0U) {
-                port_be = vnet_bswap16((uint16_t)(port + off));
-                u_memcpy(sin6 + 2, &port_be, 2U);
-                changed = 1;
+            {
+                int premapped = 0;
+                uint16_t mp = vnet_map_port(port, off, &premapped);
+                if (premapped) {
+                    port_be = vnet_bswap16(mp);
+                    u_memcpy(sin6 + 2, &port_be, 2U);
+                    changed = 1;
+                }
             }
             if (changed || has_virt) {
                 u_memcpy(dst_buf, sin6, 28U);
@@ -2603,6 +2757,655 @@ static int vnet_nl_lookup_info(int fd, uint64_t ino, uint32_t *out_pid) {
     return found;
 }
 
+static long vnet_relocate_to_nl_band(long fd, int type) {
+    if (ulexec_is_nl_fd((int)fd)) {
+        return fd;
+    }
+    long cloexec = ((type & (int)U_SOCK_CLOEXEC) != 0) ? (long)U_O_CLOEXEC : 0L;
+    int ranges[2][2];
+    int nranges = 0;
+    if (g_state.fd_band_high) {
+        ranges[nranges][0] = ULEXEC_NL_LO_BASE;
+        ranges[nranges][1] = ULEXEC_NL_LO_END;
+        nranges++;
+    }
+    ranges[nranges][0] = ULEXEC_NL_FD_BASE;
+    ranges[nranges][1] = ULEXEC_NL_FD_END;
+    nranges++;
+    for (int ri = 0; ri < nranges; ri++) {
+        for (int slot = ranges[ri][0]; slot <= ranges[ri][1]; slot++) {
+            if (raw_syscall(U_NR_fcntl, (long)slot, U_F_GETFD, 0, 0, 0, 0) != -U_EBADF) {
+                continue;
+            }
+            long dr = raw_syscall(U_NR_dup3, fd, (long)slot, cloexec, 0, 0, 0);
+#ifdef U_NR_dup2
+            if (dr == -U_ENOSYS) {
+                dr = raw_syscall(U_NR_dup2, fd, (long)slot, 0, 0, 0, 0);
+                if (dr >= 0 && cloexec != 0L) {
+                    raw_syscall(U_NR_fcntl, dr, U_F_SETFD, U_FD_CLOEXEC, 0, 0, 0);
+                }
+            }
+#endif
+            if (dr == (long)slot) {
+                raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+                return dr;
+            }
+            if (dr == -U_EBADF) {
+                /* RLIMIT_NOFILE < slot: higher slots cannot succeed. */
+                break;
+            }
+        }
+    }
+    return fd;
+}
+
+static void vnet_icmp_upsert(int fd, uint64_t ino, uint16_t family) {
+    uint64_t saved_mask;
+    u_pid_spin_lock_sig(&g_vnet_lock, &saved_mask);
+    int slot = -1;
+    for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+        if (g_icmp_socks[i].in_use && g_icmp_socks[i].fd == fd) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+            if (!g_icmp_socks[i].in_use) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        slot = (int)(g_icmp_cursor++ % VNET_MAX_ICMP_SOCKS);
+    }
+    g_icmp_socks[slot].in_use      = 1;
+    g_icmp_socks[slot].fd          = fd;
+    g_icmp_socks[slot].ino         = ino;
+    g_icmp_socks[slot].family      = family;
+    g_icmp_socks[slot].echo_id_hi  = 0U;
+    g_icmp_socks[slot].echo_id_lo  = 0U;
+    g_icmp_socks[slot].has_echo_id = 0U;
+    u_atomic_store_rel(&g_icmp_active, 1);
+    u_pid_spin_unlock_sig(&g_vnet_lock, saved_mask);
+}
+
+static int vnet_icmp_lookup(int fd, uint16_t *out_family,
+                            uint8_t *out_has_id, uint8_t *out_hi, uint8_t *out_lo) {
+    if (!g_icmp_active || fd < 0) {
+        return 0;
+    }
+    uint64_t live_ino = vnet_fd_inode(fd);
+    uint64_t saved_mask;
+    u_pid_spin_lock_sig(&g_vnet_lock, &saved_mask);
+    int found = 0;
+    for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+        if (!g_icmp_socks[i].in_use || g_icmp_socks[i].fd != fd) {
+            continue;
+        }
+        if (live_ino == 0ULL || (g_icmp_socks[i].ino != 0ULL && g_icmp_socks[i].ino != live_ino)) {
+            g_icmp_socks[i].in_use = 0;
+            vnet_recompute_icmp_active_locked();
+            break;
+        }
+        if (out_family) *out_family = g_icmp_socks[i].family;
+        if (out_has_id) *out_has_id = g_icmp_socks[i].has_echo_id;
+        if (out_hi)     *out_hi     = g_icmp_socks[i].echo_id_hi;
+        if (out_lo)     *out_lo     = g_icmp_socks[i].echo_id_lo;
+        found = 1;
+        break;
+    }
+    u_pid_spin_unlock_sig(&g_vnet_lock, saved_mask);
+    return found;
+}
+
+static __attribute__((noinline)) void vnet_icmp_note_send_bytes(
+    int fd, const uint8_t *hdr, size_t len
+) {
+    if (!g_icmp_active || fd < 0 || !hdr || len < 8U) {
+        return;
+    }
+    uint64_t live_ino = vnet_fd_inode(fd);
+    uint64_t saved_mask;
+    u_pid_spin_lock_sig(&g_vnet_lock, &saved_mask);
+    for (int i = 0; i < VNET_MAX_ICMP_SOCKS; i++) {
+        if (!g_icmp_socks[i].in_use || g_icmp_socks[i].fd != fd) {
+            continue;
+        }
+        if (live_ino == 0ULL || (g_icmp_socks[i].ino != 0ULL && g_icmp_socks[i].ino != live_ino)) {
+            g_icmp_socks[i].in_use = 0;
+            vnet_recompute_icmp_active_locked();
+            break;
+        }
+        uint16_t fam = g_icmp_socks[i].family;
+        if ((fam == U_AF_INET && hdr[0] == 8U /* ICMP_ECHO */ && hdr[1] == 0U) ||
+            (fam == U_AF_INET6 && hdr[0] == 128U /* ICMPV6_ECHO_REQUEST */ && hdr[1] == 0U)) {
+            g_icmp_socks[i].echo_id_hi  = hdr[4];
+            g_icmp_socks[i].echo_id_lo  = hdr[5];
+            g_icmp_socks[i].has_echo_id = 1U;
+        }
+        break;
+    }
+    u_pid_spin_unlock_sig(&g_vnet_lock, saved_mask);
+}
+
+static __attribute__((noinline)) void vnet_icmp_note_send_iov(int fd, const u_msghdr_t *mh) {
+    if (!g_icmp_active || !mh || !mh->msg_iov || mh->msg_iovlen == 0U) {
+        return;
+    }
+    uint8_t hdr[8];
+    size_t got = 0U;
+    const u_iovec_t *iovs = (const u_iovec_t *)mh->msg_iov;
+    size_t n_iov = (size_t)mh->msg_iovlen;
+    if (n_iov > 64U) {
+        n_iov = 64U;
+    }
+    for (size_t i = 0U; i < n_iov && got < 8U; i++) {
+        u_iovec_t iv;
+        u_memcpy(&iv, &iovs[i], sizeof(iv));
+        if (!iv.iov_base || iv.iov_len == 0U) {
+            continue;
+        }
+        size_t take = 8U - got;
+        if (take > iv.iov_len) {
+            take = iv.iov_len;
+        }
+        u_memcpy(hdr + got, iv.iov_base, take);
+        got += take;
+    }
+    if (got >= 8U) {
+        vnet_icmp_note_send_bytes(fd, hdr, got);
+    }
+}
+
+/* RFC 1624 incremental checksum update when restoring the guest's ICMP Echo ID
+ * overwritten by Linux SOCK_DGRAM ping_sock (identical math for ICMPv4 & ICMPv6). */
+static void vnet_icmp_patch_reply_id(uint8_t *icmp, size_t len, uint16_t family,
+                                     uint8_t want_hi, uint8_t want_lo) {
+    if (!icmp || len < 8U) {
+        return;
+    }
+    int is_reply = ((family == U_AF_INET  && icmp[0] == 0U   && icmp[1] == 0U) ||
+                    (family == U_AF_INET6 && icmp[0] == 129U && icmp[1] == 0U)) ? 1 : 0;
+    if (!is_reply) {
+        return;
+    }
+    uint16_t old_csum = (uint16_t)(((uint16_t)icmp[2] << 8) | (uint16_t)icmp[3]);
+    uint16_t old_id   = (uint16_t)(((uint16_t)icmp[4] << 8) | (uint16_t)icmp[5]);
+    uint16_t new_id   = (uint16_t)(((uint16_t)want_hi << 8) | (uint16_t)want_lo);
+    if (old_id == new_id) {
+        return;
+    }
+    uint32_t sum = ((uint32_t)(~old_csum) & 0xffffU) +
+                   ((uint32_t)(~old_id) & 0xffffU) +
+                   (uint32_t)new_id;
+    while (sum >> 16) {
+        sum = (sum & 0xffffU) + (sum >> 16);
+    }
+    uint16_t new_csum = (uint16_t)((~sum) & 0xffffU);
+    icmp[2] = (uint8_t)(new_csum >> 8);
+    icmp[3] = (uint8_t)(new_csum & 0xffU);
+    icmp[4] = want_hi;
+    icmp[5] = want_lo;
+}
+
+static void vnet_icmp_build_ip4_hdr(uint8_t hdr[20], uint16_t icmp_len, uint8_t ttl,
+                                    uint32_t src_ip_be, uint32_t dst_ip_be) {
+    u_memset(hdr, 0, 20U);
+    hdr[0] = 0x45U;
+    uint16_t tot = (uint16_t)(20U + icmp_len);
+    hdr[2] = (uint8_t)(tot >> 8);
+    hdr[3] = (uint8_t)(tot & 0xffU);
+    hdr[8] = (ttl != 0U) ? ttl : 64U;
+    hdr[9] = (uint8_t)U_IPPROTO_ICMP;
+    u_memcpy(hdr + 12, &src_ip_be, 4U);
+    u_memcpy(hdr + 16, &dst_ip_be, 4U);
+
+    uint32_t sum = 0U;
+    for (int i = 0; i < 20; i += 2) {
+        sum += ((uint32_t)hdr[i] << 8) | (uint32_t)hdr[i + 1];
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffffU) + (sum >> 16);
+    }
+    uint16_t csum = (uint16_t)((~sum) & 0xffffU);
+    hdr[10] = (uint8_t)(csum >> 8);
+    hdr[11] = (uint8_t)(csum & 0xffU);
+}
+
+static uint32_t vnet_icmp_guess_dst_ip(int fd, uint32_t src_ip_be) {
+    u_sockaddr_in_t local;
+    u_memset(&local, 0, sizeof(local));
+    uint32_t llen = (uint32_t)sizeof(local);
+    if (raw_syscall(U_NR_getsockname, fd, (long)(uintptr_t)&local,
+                    (long)(uintptr_t)&llen, 0, 0, 0) == 0 &&
+        llen >= (uint32_t)sizeof(local) &&
+        local.sin_family == (uint16_t)U_AF_INET &&
+        local.sin_addr != 0U) {
+        return local.sin_addr;
+    }
+    return vnet_is_loopback_v4(src_ip_be) ? U_LOOPBACK_IP_BE : 0U;
+}
+
+static uint8_t vnet_icmp_extract_cmsg_ttl(const void *ctrl, size_t ctrl_len) {
+    if (!ctrl || ctrl_len < sizeof(u_cmsghdr_t)) {
+        return 64U;
+    }
+    const size_t align = sizeof(size_t);
+    const size_t data_off = (sizeof(u_cmsghdr_t) + align - 1U) & ~(align - 1U);
+    size_t off = 0U;
+    while (off + sizeof(u_cmsghdr_t) <= ctrl_len) {
+        u_cmsghdr_t ch;
+        u_memcpy(&ch, (const uint8_t *)ctrl + off, sizeof(ch));
+        size_t rem = ctrl_len - off;
+        if (ch.cmsg_len < sizeof(u_cmsghdr_t) || ch.cmsg_len > rem) {
+            break;
+        }
+        if (ch.cmsg_level == U_IPPROTO_IP && ch.cmsg_type == U_IP_TTL &&
+            ch.cmsg_len >= data_off + 4U) {
+            int ttl_val = 0;
+            u_memcpy(&ttl_val, (const uint8_t *)ctrl + off + data_off, 4U);
+            if (ttl_val >= 1 && ttl_val <= 255) {
+                return (uint8_t)ttl_val;
+            }
+        }
+        if (ch.cmsg_len > ctrl_len - (align - 1U)) {
+            break;
+        }
+        size_t step = (ch.cmsg_len + (align - 1U)) & ~(align - 1U);
+        if (step == 0U || step > rem) {
+            break;
+        }
+        off += step;
+    }
+    return 64U;
+}
+
+/* Receive an IPv4 SOCK_DGRAM ICMP packet while always requesting kernel IP_TTL cmsg
+ * so even recvfrom() callers and recvmsg() callers without msg_control see real wire TTL. */
+static long vnet_icmp_recvmsg_ip4(
+    int fd, u_msghdr_t *lmh, long flags, uint8_t *out_ttl
+) {
+    uint64_t local_ctrl[8];
+    int borrow = (lmh->msg_control == NULL || lmh->msg_controllen == 0U) ? 1 : 0;
+    if (borrow) {
+        lmh->msg_control    = local_ctrl;
+        lmh->msg_controllen = sizeof(local_ctrl);
+    }
+    long r = raw_syscall(U_NR_recvmsg, fd, (long)(uintptr_t)lmh, flags, 0, 0, 0);
+    if (r >= 0) {
+        *out_ttl = vnet_icmp_extract_cmsg_ttl(lmh->msg_control,
+                                              (size_t)lmh->msg_controllen);
+    }
+    if (borrow) {
+        lmh->msg_control    = NULL;
+        lmh->msg_controllen = 0U;
+        lmh->msg_flags     &= ~(int)U_MSG_CTRUNC;
+    }
+    return r;
+}
+
+static __attribute__((noinline)) long vnet_icmp_try_recvfrom(
+    int fd, long buf, long len, long flags, long addr, long addrlen_ptr, int *handled
+) {
+    uint16_t fam = 0U;
+    uint8_t  has_id = 0U, id_hi = 0U, id_lo = 0U;
+    if (!vnet_icmp_lookup(fd, &fam, &has_id, &id_hi, &id_lo)) {
+        *handled = 0;
+        return 0;
+    }
+    *handled = 1;
+
+    if (fam == U_AF_INET6) {
+        long r = raw_syscall(U_NR_recvfrom, fd, buf, len, flags, addr, addrlen_ptr);
+        if (r >= 8L && buf != 0 && len >= 8L && has_id) {
+            size_t avail = ((size_t)r < (size_t)len) ? (size_t)r : (size_t)len;
+            vnet_icmp_patch_reply_id((uint8_t *)(uintptr_t)buf, avail,
+                                     U_AF_INET6, id_hi, id_lo);
+        }
+        return r;
+    }
+
+    /* IPv4 SOCK_RAW IPPROTO_ICMP delivers [20-byte IPv4 header + ICMP payload]. */
+    u_sockaddr_in_t local_src;
+    uint32_t local_slen = (uint32_t)sizeof(local_src);
+    int use_local_src = (addr == 0 || addrlen_ptr == 0) ? 1 : 0;
+    if (!use_local_src) {
+        uint32_t cap = 0U;
+        u_memcpy(&cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(cap));
+        if (cap < (uint32_t)sizeof(u_sockaddr_in_t)) {
+            use_local_src = 1;
+        }
+    }
+    u_memset(&local_src, 0, sizeof(local_src));
+    long use_addr = use_local_src ? (long)(uintptr_t)&local_src : addr;
+    long use_alen = use_local_src ? (long)(uintptr_t)&local_slen : addrlen_ptr;
+
+    if (buf == 0 || len <= 0L) {
+        long r = raw_syscall(U_NR_recvfrom, fd, buf, len, flags, use_addr, use_alen);
+        if (r >= 0 && (flags & U_MSG_TRUNC) != 0L) {
+            return r + 20L;
+        }
+        return r;
+    }
+
+    if (len >= 20L) {
+        u_iovec_t liov;
+        liov.iov_base = (void *)(uintptr_t)(buf + 20L);
+        liov.iov_len  = (size_t)(len - 20L);
+
+        uint32_t namelen = local_slen;
+        if (!use_local_src) {
+            u_memcpy(&namelen, (const void *)(uintptr_t)use_alen, sizeof(namelen));
+        }
+        u_msghdr_t mh;
+        u_memset(&mh, 0, sizeof(mh));
+        mh.msg_name    = (void *)(uintptr_t)use_addr;
+        mh.msg_namelen = namelen;
+        mh.msg_iov     = &liov;
+        mh.msg_iovlen  = 1U;
+
+        uint8_t ttl = 64U;
+        long r = vnet_icmp_recvmsg_ip4(fd, &mh, flags, &ttl);
+        if (r < 0) {
+            return r;
+        }
+        u_memcpy((void *)(uintptr_t)use_alen, &mh.msg_namelen, sizeof(mh.msg_namelen));
+        uint32_t src_ip = U_LOOPBACK_IP_BE;
+        u_sockaddr_in_t sin;
+        uint32_t alen = 0U;
+        u_memcpy(&alen, (const void *)(uintptr_t)use_alen, sizeof(alen));
+        if (alen >= (uint32_t)sizeof(sin)) {
+            u_memcpy(&sin, (const void *)(uintptr_t)use_addr, sizeof(sin));
+            if (sin.sin_family == (uint16_t)U_AF_INET) {
+                src_ip = sin.sin_addr;
+            }
+        }
+        if (use_local_src && addr != 0 && addrlen_ptr != 0) {
+            uint32_t cap = 0U;
+            u_memcpy(&cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(cap));
+            uint32_t copy_n = (local_slen < cap) ? local_slen : cap;
+            if (copy_n > 0U) {
+                u_memcpy((void *)(uintptr_t)addr, &local_src, copy_n);
+            }
+            u_memcpy((void *)(uintptr_t)addrlen_ptr, &local_slen, sizeof(local_slen));
+        }
+        size_t copied = ((size_t)r <= (size_t)(len - 20L)) ? (size_t)r : (size_t)(len - 20L);
+        if (has_id && copied >= 8U) {
+            vnet_icmp_patch_reply_id((uint8_t *)(uintptr_t)(buf + 20L), copied,
+                                     U_AF_INET, id_hi, id_lo);
+        }
+        uint16_t hdr_icmp_len = (r > 65515L) ? 65515U : (uint16_t)r;
+        uint32_t dst_ip = vnet_icmp_guess_dst_ip(fd, src_ip);
+        vnet_icmp_build_ip4_hdr((uint8_t *)(uintptr_t)buf, hdr_icmp_len, ttl, src_ip, dst_ip);
+        return ((flags & U_MSG_TRUNC) != 0L) ? (r + 20L) : (long)(copied + 20U);
+    }
+
+    /* Tiny caller buffer (< 20 bytes): synthesize header in stack buf and truncate. */
+    uint8_t tmp[64];
+    long r = raw_syscall(U_NR_recvfrom, fd, (long)(uintptr_t)(tmp + 20), 44L, flags,
+                         use_addr, use_alen);
+    if (r < 0) {
+        return r;
+    }
+    uint32_t src_ip = U_LOOPBACK_IP_BE;
+    u_sockaddr_in_t sin;
+    uint32_t alen = 0U;
+    u_memcpy(&alen, (const void *)(uintptr_t)use_alen, sizeof(alen));
+    if (alen >= (uint32_t)sizeof(sin)) {
+        u_memcpy(&sin, (const void *)(uintptr_t)use_addr, sizeof(sin));
+        if (sin.sin_family == (uint16_t)U_AF_INET) {
+            src_ip = sin.sin_addr;
+        }
+    }
+    uint16_t hdr_icmp_len = (r > 65515L) ? 65515U : (uint16_t)r;
+    uint32_t dst_ip = vnet_icmp_guess_dst_ip(fd, src_ip);
+    vnet_icmp_build_ip4_hdr(tmp, hdr_icmp_len, 64U, src_ip, dst_ip);
+    u_memcpy((void *)(uintptr_t)buf, tmp, (size_t)len);
+    return ((flags & U_MSG_TRUNC) != 0L) ? (r + 20L) : len;
+}
+
+static __attribute__((noinline)) long vnet_icmp_try_recvmsg(
+    int fd, long msg_ptr, long flags, int *handled
+) {
+    uint16_t fam = 0U;
+    uint8_t  has_id = 0U, id_hi = 0U, id_lo = 0U;
+    if (!vnet_icmp_lookup(fd, &fam, &has_id, &id_hi, &id_lo)) {
+        *handled = 0;
+        return 0;
+    }
+    *handled = 1;
+
+    if (msg_ptr == 0) {
+        return raw_syscall(U_NR_recvmsg, fd, msg_ptr, flags, 0, 0, 0);
+    }
+
+    if (fam == U_AF_INET6) {
+        long r = raw_syscall(U_NR_recvmsg, fd, msg_ptr, flags, 0, 0, 0);
+        if (r >= 8L && has_id) {
+            u_msghdr_t mh;
+            u_memcpy(&mh, (const void *)(uintptr_t)msg_ptr, sizeof(mh));
+            if (mh.msg_iov != NULL && mh.msg_iovlen > 0U) {
+                const u_iovec_t *iovs = (const u_iovec_t *)mh.msg_iov;
+                u_iovec_t iv0;
+                u_memcpy(&iv0, &iovs[0], sizeof(iv0));
+                if (iv0.iov_base != NULL && iv0.iov_len >= 8U) {
+                    size_t avail = ((size_t)r < iv0.iov_len) ? (size_t)r : iv0.iov_len;
+                    vnet_icmp_patch_reply_id((uint8_t *)iv0.iov_base, avail,
+                                             U_AF_INET6, id_hi, id_lo);
+                } else {
+                    uint8_t hdr[8];
+                    size_t got = 0U;
+                    size_t n_iov = (size_t)mh.msg_iovlen;
+                    if (n_iov > 64U) n_iov = 64U;
+                    for (size_t i = 0U; i < n_iov && got < 8U; i++) {
+                        u_iovec_t iv;
+                        u_memcpy(&iv, &iovs[i], sizeof(iv));
+                        if (!iv.iov_base || iv.iov_len == 0U) continue;
+                        size_t take = 8U - got;
+                        if (take > iv.iov_len) take = iv.iov_len;
+                        u_memcpy(hdr + got, iv.iov_base, take);
+                        got += take;
+                    }
+                    if (got == 8U) {
+                        vnet_icmp_patch_reply_id(hdr, 8U, U_AF_INET6, id_hi, id_lo);
+                        size_t put = 0U;
+                        for (size_t i = 0U; i < n_iov && put < 8U; i++) {
+                            u_iovec_t iv;
+                            u_memcpy(&iv, &iovs[i], sizeof(iv));
+                            if (!iv.iov_base || iv.iov_len == 0U) continue;
+                            size_t take = 8U - put;
+                            if (take > iv.iov_len) take = iv.iov_len;
+                            u_memcpy(iv.iov_base, hdr + put, take);
+                            put += take;
+                        }
+                    }
+                }
+            }
+        }
+        return r;
+    }
+
+    /* IPv4 recvmsg: prepend synthetic 20-byte IPv4 header + restore Echo ID. */
+    u_msghdr_t orig_mh;
+    u_memcpy(&orig_mh, (const void *)(uintptr_t)msg_ptr, sizeof(orig_mh));
+    if (orig_mh.msg_iov == NULL || orig_mh.msg_iovlen == 0U) {
+        long r = raw_syscall(U_NR_recvmsg, fd, msg_ptr, flags, 0, 0, 0);
+        if (r >= 0 && (flags & U_MSG_TRUNC) != 0L) {
+            return r + 20L;
+        }
+        return r;
+    }
+
+    u_sockaddr_in_t local_src;
+    u_memset(&local_src, 0, sizeof(local_src));
+    int need_local_name = (orig_mh.msg_name == NULL ||
+                           orig_mh.msg_namelen < (uint32_t)sizeof(u_sockaddr_in_t)) ? 1 : 0;
+
+    /* Fast zero-copy path for single-iov >= 20 bytes (iputils-ping / standard callers). */
+    if (orig_mh.msg_iovlen == 1U) {
+        u_iovec_t iv0;
+        u_memcpy(&iv0, orig_mh.msg_iov, sizeof(iv0));
+        if (iv0.iov_base != NULL && iv0.iov_len >= 20U) {
+            u_iovec_t liov;
+            liov.iov_base = (uint8_t *)iv0.iov_base + 20U;
+            liov.iov_len  = iv0.iov_len - 20U;
+
+            u_msghdr_t lmh = orig_mh;
+            lmh.msg_iov    = &liov;
+            lmh.msg_iovlen = 1U;
+            if (need_local_name) {
+                lmh.msg_name    = &local_src;
+                lmh.msg_namelen = (uint32_t)sizeof(local_src);
+            }
+
+            uint8_t ttl = 64U;
+            long r = vnet_icmp_recvmsg_ip4(fd, &lmh, flags, &ttl);
+            if (r < 0) {
+                return r;
+            }
+            uint32_t src_ip = U_LOOPBACK_IP_BE;
+            if (lmh.msg_name != NULL && lmh.msg_namelen >= (uint32_t)sizeof(u_sockaddr_in_t)) {
+                u_sockaddr_in_t sin;
+                u_memcpy(&sin, lmh.msg_name, sizeof(sin));
+                if (sin.sin_family == (uint16_t)U_AF_INET) {
+                    src_ip = sin.sin_addr;
+                }
+            }
+            if (need_local_name && orig_mh.msg_name != NULL && orig_mh.msg_namelen > 0U) {
+                uint32_t copy_n = (lmh.msg_namelen < orig_mh.msg_namelen)
+                                  ? lmh.msg_namelen : orig_mh.msg_namelen;
+                u_memcpy(orig_mh.msg_name, &local_src, copy_n);
+                orig_mh.msg_namelen = lmh.msg_namelen;
+            } else if (!need_local_name) {
+                orig_mh.msg_namelen = lmh.msg_namelen;
+            }
+            orig_mh.msg_controllen = lmh.msg_controllen;
+            orig_mh.msg_flags      = lmh.msg_flags;
+            u_memcpy((void *)(uintptr_t)msg_ptr, &orig_mh, sizeof(orig_mh));
+
+            size_t copied = ((size_t)r <= liov.iov_len) ? (size_t)r : liov.iov_len;
+            if (has_id && copied >= 8U) {
+                vnet_icmp_patch_reply_id((uint8_t *)iv0.iov_base + 20U, copied,
+                                         U_AF_INET, id_hi, id_lo);
+            }
+            uint16_t hdr_icmp_len = (r > 65515L) ? 65515U : (uint16_t)r;
+            uint32_t dst_ip = vnet_icmp_guess_dst_ip(fd, src_ip);
+            vnet_icmp_build_ip4_hdr((uint8_t *)iv0.iov_base, hdr_icmp_len, ttl, src_ip, dst_ip);
+            return ((flags & U_MSG_TRUNC) != 0L) ? (r + 20L) : (long)(copied + 20U);
+        }
+    }
+
+    /* Multi-iov or tiny-iov fallback via scratch buffer. */
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        return -U_ENOMEM;
+    }
+    const u_iovec_t *iovs = (const u_iovec_t *)orig_mh.msg_iov;
+    size_t n_iov = (size_t)orig_mh.msg_iovlen;
+    if (n_iov > 64U) n_iov = 64U;
+    size_t total_cap = 0U;
+    for (size_t i = 0U; i < n_iov; i++) {
+        u_iovec_t iv;
+        u_memcpy(&iv, &iovs[i], sizeof(iv));
+        if (iv.iov_len > 4096U - total_cap) {
+            total_cap = 4096U;
+            break;
+        }
+        total_cap += iv.iov_len;
+    }
+    size_t icmp_cap = (total_cap > 20U) ? (total_cap - 20U) : 0U;
+    if (icmp_cap > 4076U) icmp_cap = 4076U;
+
+    u_iovec_t liov;
+    liov.iov_base = sc->path_a + 20;
+    liov.iov_len  = (icmp_cap > 0U) ? icmp_cap : 64U;
+
+    u_msghdr_t lmh = orig_mh;
+    lmh.msg_iov    = &liov;
+    lmh.msg_iovlen = 1U;
+    if (need_local_name) {
+        lmh.msg_name    = &local_src;
+        lmh.msg_namelen = (uint32_t)sizeof(local_src);
+    }
+
+    uint8_t ttl = 64U;
+    long r = vnet_icmp_recvmsg_ip4(fd, &lmh, flags, &ttl);
+    if (r < 0) {
+        ulexec_release_scratch(sc);
+        return r;
+    }
+    uint32_t src_ip = U_LOOPBACK_IP_BE;
+    if (lmh.msg_name != NULL && lmh.msg_namelen >= (uint32_t)sizeof(u_sockaddr_in_t)) {
+        u_sockaddr_in_t sin;
+        u_memcpy(&sin, lmh.msg_name, sizeof(sin));
+        if (sin.sin_family == (uint16_t)U_AF_INET) {
+            src_ip = sin.sin_addr;
+        }
+    }
+    if (need_local_name && orig_mh.msg_name != NULL && orig_mh.msg_namelen > 0U) {
+        uint32_t copy_n = (lmh.msg_namelen < orig_mh.msg_namelen)
+                          ? lmh.msg_namelen : orig_mh.msg_namelen;
+        u_memcpy(orig_mh.msg_name, &local_src, copy_n);
+        orig_mh.msg_namelen = lmh.msg_namelen;
+    } else if (!need_local_name) {
+        orig_mh.msg_namelen = lmh.msg_namelen;
+    }
+    orig_mh.msg_controllen = lmh.msg_controllen;
+    orig_mh.msg_flags      = lmh.msg_flags;
+
+    size_t got_icmp = ((size_t)r <= liov.iov_len) ? (size_t)r : liov.iov_len;
+    if (has_id && got_icmp >= 8U) {
+        vnet_icmp_patch_reply_id((uint8_t *)sc->path_a + 20, got_icmp,
+                                 U_AF_INET, id_hi, id_lo);
+    }
+    uint16_t hdr_icmp_len = (r > 65515L) ? 65515U : (uint16_t)r;
+    uint32_t dst_ip = vnet_icmp_guess_dst_ip(fd, src_ip);
+    vnet_icmp_build_ip4_hdr((uint8_t *)sc->path_a, hdr_icmp_len, ttl, src_ip, dst_ip);
+
+    size_t total_avail = 20U + got_icmp;
+    size_t to_copy = (total_avail < total_cap) ? total_avail : total_cap;
+    if (to_copy < total_avail) {
+        orig_mh.msg_flags |= (int)U_MSG_TRUNC;
+    }
+    size_t off = 0U;
+    for (size_t i = 0U; i < n_iov && off < to_copy; i++) {
+        u_iovec_t iv;
+        u_memcpy(&iv, &iovs[i], sizeof(iv));
+        if (!iv.iov_base || iv.iov_len == 0U) continue;
+        size_t chunk = to_copy - off;
+        if (chunk > iv.iov_len) chunk = iv.iov_len;
+        u_memcpy(iv.iov_base, sc->path_a + off, chunk);
+        off += chunk;
+    }
+    u_memcpy((void *)(uintptr_t)msg_ptr, &orig_mh, sizeof(orig_mh));
+    ulexec_release_scratch(sc);
+    return ((flags & U_MSG_TRUNC) != 0L) ? (r + 20L) : (long)off;
+}
+
+long vnet_setsockopt(int fd, int level, int optname, long optval, int optlen) {
+    long ret = raw_syscall(U_NR_setsockopt, (long)fd, (long)level, (long)optname,
+                           optval, (long)optlen, 0);
+    if (ret == 0 && level == (int)U_IPPROTO_IPV6 && optname == (int)U_IPV6_V6ONLY &&
+        (g_state.cfg.flags & ULEXEC_FLAG_NET_REMAP)) {
+        vnet_on_setsockopt_v6only(fd, optval, (long)optlen);
+    } else if (ret == -U_ENOPROTOOPT && g_icmp_active) {
+        uint16_t fam = 0U;
+        if (vnet_icmp_lookup(fd, &fam, NULL, NULL, NULL)) {
+            if (fam == U_AF_INET && level == U_SOL_RAW && optname == U_ICMP_FILTER) {
+                return 0;
+            }
+            if (fam == U_AF_INET6 &&
+                ((level == U_SOL_RAW && optname == U_IPV6_CHECKSUM) ||
+                 (level == (int)U_IPPROTO_ICMPV6 && optname == U_ICMPV6_FILTER))) {
+                return 0;
+            }
+        }
+    }
+    return ret;
+}
+
 long vnet_socket(int domain, int type, int protocol) {
     long fd = raw_syscall(U_NR_socket, (long)domain, (long)type, (long)protocol, 0, 0, 0);
     if (fd < 0) {
@@ -2612,36 +3415,43 @@ long vnet_socket(int domain, int type, int protocol) {
             (fd == -U_EPERM || fd == -U_EACCES)) {
             return -U_EPROTONOSUPPORT;
         }
+        /* #5 Non-root ping: Try-Native-First fallback from SOCK_RAW ICMP/ICMPV6
+         * to unprivileged SOCK_DGRAM ping sockets when CAP_NET_RAW is absent. */
+        if ((fd == -U_EPERM || fd == -U_EACCES) &&
+            ((type & 0xf) == (int)U_SOCK_RAW) &&
+            ((domain == (int)U_AF_INET && protocol == (int)U_IPPROTO_ICMP) ||
+             (domain == (int)U_AF_INET6 && protocol == (int)U_IPPROTO_ICMPV6))) {
+            int dgram_type = (type & ~0xf) | (int)U_SOCK_DGRAM;
+            long dfd = raw_syscall(U_NR_socket, (long)domain, (long)dgram_type,
+                                   (long)protocol, 0, 0, 0);
+            if (dfd >= 0) {
+                if (g_state.virt_nofile_active &&
+                    (uint64_t)dfd >= g_state.virt_nofile_cur) {
+                    raw_syscall(U_NR_close, dfd, 0, 0, 0, 0, 0);
+                    return -U_EMFILE;
+                }
+                if (domain == (int)U_AF_INET) {
+                    int one = 1;
+                    (void)raw_syscall(U_NR_setsockopt, dfd, (long)U_IPPROTO_IP,
+                                      (long)U_IP_RECVTTL, (long)(uintptr_t)&one,
+                                      (long)sizeof(one), 0);
+                }
+                dfd = vnet_relocate_to_nl_band(dfd, type);
+                vnet_icmp_upsert((int)dfd, vnet_fd_inode((int)dfd), (uint16_t)domain);
+                return dfd;
+            }
+        }
         return fd;
     }
 
+    if (g_state.virt_nofile_active &&
+        (uint64_t)fd >= g_state.virt_nofile_cur) {
+        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+        return -U_EMFILE;
+    }
+
     if (domain == (int)U_AF_NETLINK && protocol == (int)U_NETLINK_ROUTE) {
-        if (fd < ULEXEC_NL_FD_BASE || fd > ULEXEC_NL_FD_END) {
-            long cloexec = ((type & (int)U_SOCK_CLOEXEC) != 0) ? (long)U_O_CLOEXEC : 0L;
-            for (int slot = ULEXEC_NL_FD_BASE; slot <= ULEXEC_NL_FD_END; slot++) {
-                if (raw_syscall(U_NR_fcntl, (long)slot, U_F_GETFD, 0, 0, 0, 0) != -U_EBADF) {
-                    continue;
-                }
-                long dr = raw_syscall(U_NR_dup3, fd, (long)slot, cloexec, 0, 0, 0);
-#ifdef U_NR_dup2
-                if (dr == -U_ENOSYS) {
-                    dr = raw_syscall(U_NR_dup2, fd, (long)slot, 0, 0, 0, 0);
-                    if (dr >= 0 && cloexec != 0L) {
-                        raw_syscall(U_NR_fcntl, dr, U_F_SETFD, U_FD_CLOEXEC, 0, 0, 0);
-                    }
-                }
-#endif
-                if (dr == (long)slot) {
-                    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
-                    fd = dr;
-                    break;
-                }
-                if (dr == -U_EBADF) {
-                    /* RLIMIT_NOFILE < slot: higher slots cannot succeed. */
-                    break;
-                }
-            }
-        }
+        fd = vnet_relocate_to_nl_band(fd, type);
         vnet_nl_upsert((int)fd, vnet_fd_inode((int)fd), 0U, 1);
     }
 
@@ -2861,8 +3671,10 @@ static __attribute__((noinline)) long vnet_nl_emulate_getlink(
                    req_ifi_index == 0) ? 1 : 0;
 
     uint32_t stage_len = 0U;
+    int newnet = ((g_state.virt_ns_mask & U_CLONE_NEWNET) != 0U) ? 1 : 0;
     if (is_dump) {
-        for (int32_t idx = 1; idx <= 64; idx++) {
+        int32_t max_idx = newnet ? 1 : 64;
+        for (int32_t idx = 1; idx <= max_idx; idx++) {
             vnet_nl_append_link((int)tmp_fd, idx, nlh.nlmsg_seq, my_nl_pid, 1, sc, &stage_len);
         }
         uint8_t done_msg[20];
@@ -2877,7 +3689,7 @@ static __attribute__((noinline)) long vnet_nl_emulate_getlink(
         vnet_nl_stage_append(sc, &stage_len, done_msg, sizeof(done_msg));
     } else {
         int found = 0;
-        if (req_ifi_index > 0) {
+        if (req_ifi_index > 0 && (!newnet || req_ifi_index == 1)) {
             found = vnet_nl_append_link((int)tmp_fd, req_ifi_index, nlh.nlmsg_seq,
                                         my_nl_pid, 0, sc, &stage_len);
         }
@@ -3304,6 +4116,27 @@ long vnet_bind(int fd, long addr, long addrlen) {
     uint16_t fam;
     u_memcpy(&fam, (const void *)(uintptr_t)addr, 2U);
 
+    /* Wave 2 #8 CLONE_NEWNET virtual isolation: reject binding non-loopback/non-zero IPs. */
+    if ((g_state.virt_ns_mask & U_CLONE_NEWNET) != 0U &&
+        (fam == U_AF_INET || fam == U_AF_INET6)) {
+        if (fam == U_AF_INET && addrlen >= 8L) {
+            uint32_t ip_be = 0U;
+            u_memcpy(&ip_be, (const uint8_t *)(uintptr_t)addr + 4U, 4U);
+            if (ip_be != 0U && (ip_be & 0xffU) != 127U) {
+                return -U_EADDRNOTAVAIL;
+            }
+        } else if (fam == U_AF_INET6 && addrlen >= 24L) {
+            const uint8_t *a6 = (const uint8_t *)(uintptr_t)addr + 8U;
+            int all_zero = 1;
+            for (int i = 0; i < 16; i++) {
+                if (a6[i] != 0U) { all_zero = 0; break; }
+            }
+            if (!all_zero && !vnet_is_in6_loopback(a6)) {
+                return -U_EADDRNOTAVAIL;
+            }
+        }
+    }
+
     if (fam == U_AF_NETLINK && addrlen >= (long)sizeof(u_sockaddr_nl_t)) {
         long ret = raw_syscall(U_NR_bind, fd, addr, addrlen, 0, 0, 0);
         if (ret == -U_EACCES || ret == -U_EPERM) {
@@ -3402,10 +4235,9 @@ long vnet_bind(int fd, long addr, long addrlen) {
                 (sin.sin_addr == U_LOOPBACK_IP_BE || (sin.sin_addr == 0U && orig_port > 0U))) {
                 sin.sin_addr = g_state.cfg.virt_ip_be;
             }
-            if (orig_port > 0U && orig_port < 1024U && off > 0U) {
-                mapped_port = (uint16_t)(orig_port + off);
+            mapped_port = vnet_map_port(orig_port, off, &port_remapped);
+            if (port_remapped) {
                 sin.sin_port = vnet_bswap16(mapped_port);
-                port_remapped = 1;
             }
             long ret = raw_syscall(U_NR_bind, fd, (long)(uintptr_t)&sin,
                                    (long)sizeof(sin), 0, 0, 0);
@@ -3449,11 +4281,10 @@ long vnet_bind(int fd, long addr, long addrlen) {
             int was_ephemeral = (orig_port == 0U) ? 1 : 0;
             int port_remapped = 0;
 
-            if (orig_port > 0U && orig_port < 1024U && off > 0U) {
-                mapped_port = (uint16_t)(orig_port + off);
+            mapped_port = vnet_map_port(orig_port, off, &port_remapped);
+            if (port_remapped) {
                 port_be = vnet_bswap16(mapped_port);
                 u_memcpy(sin6 + 2, &port_be, 2U);
-                port_remapped = 1;
             }
 
             uint32_t v4_be = 0;
@@ -3902,7 +4733,16 @@ long vnet_connect(int fd, long addr, long addrlen) {
     uint16_t fam;
     u_memcpy(&fam, (const void *)(uintptr_t)addr, 2U);
 
+    /* Wave 2 #8 CLONE_NEWNET virtual isolation: block external IPv4/IPv6 connects
+     * while preserving AF_UNIX IPC (Chromium/Firefox broker sockets). */
+    if ((g_state.virt_ns_mask & U_CLONE_NEWNET) != 0U &&
+        (fam == U_AF_INET || fam == U_AF_INET6)) {
+        return -U_ENETUNREACH;
+    }
+
     if (fam == U_AF_UNIX && (g_state.cfg.flags & ULEXEC_FLAG_UNIX_REMAP) && addrlen > 2L) {
+        const uint8_t *raw_un = (const uint8_t *)(uintptr_t)addr;
+        int is_abstract = (addrlen > 3L && raw_un[2] == 0U) ? 1 : 0;
         ulexec_scratch_t *sc = ulexec_acquire_scratch();
         if (!sc) {
             return -U_ENOMEM;
@@ -3918,6 +4758,12 @@ long vnet_connect(int fd, long addr, long addrlen) {
         } else {
             ret = raw_syscall(U_NR_connect, fd, (long)(uintptr_t)sc->misc,
                               new_len, 0, 0, 0);
+            if (ret == -U_ECONNREFUSED && is_abstract &&
+                (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
+                /* Standalone Try-Guest-First fallback to host abstract socket
+                 * (e.g. Termux:X11 @/tmp/.X11-unix/X0, PulseAudio, sidecars). */
+                ret = raw_syscall(U_NR_connect, fd, addr, addrlen, 0, 0, 0);
+            }
         }
         ulexec_release_scratch(sc);
         return ret;
@@ -3967,12 +4813,22 @@ long vnet_read(int fd, long buf, long len) {
             return nret;
         }
     }
+    if (g_icmp_active) {
+        int handled = 0;
+        long iret = vnet_icmp_try_recvfrom(fd, buf, len, 0, 0, 0, &handled);
+        if (handled) {
+            return iret;
+        }
+    }
     return raw_syscall(U_NR_read, fd, buf, len, 0, 0, 0);
 }
 
 long vnet_write(int fd, long buf, long len) {
     if (g_nl_active) {
         vnet_nl_consume_wake_before_send(fd);
+    }
+    if (g_icmp_active && buf != 0 && len >= 8L) {
+        vnet_icmp_note_send_bytes(fd, (const uint8_t *)(uintptr_t)buf, (size_t)len);
     }
     long ret = raw_syscall(U_NR_write, fd, buf, len, 0, 0, 0);
     if ((ret == -U_EACCES || ret == -U_EPERM) &&
@@ -3990,6 +4846,9 @@ long vnet_sendto(int fd, long buf, long len, long flags, long addr, long addrlen
     if ((g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) &&
         (g_state.virt_euid | g_state.virt_egid) != 0U) {
         sigsys_maybe_persist_self_vcred();
+    }
+    if (g_icmp_active && buf != 0 && len >= 8L) {
+        vnet_icmp_note_send_bytes(fd, (const uint8_t *)(uintptr_t)buf, (size_t)len);
     }
     if (addr == 0 || addrlen < 2L) {
         if (g_nl_active) {
@@ -4010,7 +4869,14 @@ long vnet_sendto(int fd, long buf, long len, long flags, long addr, long addrlen
     uint16_t fam;
     u_memcpy(&fam, (const void *)(uintptr_t)addr, 2U);
 
+    if ((g_state.virt_ns_mask & U_CLONE_NEWNET) != 0U &&
+        (fam == U_AF_INET || fam == U_AF_INET6)) {
+        return -U_ENETUNREACH;
+    }
+
     if (fam == U_AF_UNIX && (g_state.cfg.flags & ULEXEC_FLAG_UNIX_REMAP) && addrlen > 2L) {
+        const uint8_t *raw_un = (const uint8_t *)(uintptr_t)addr;
+        int is_abstract = (addrlen > 3L && raw_un[2] == 0U) ? 1 : 0;
         ulexec_scratch_t *sc = ulexec_acquire_scratch();
         if (!sc) {
             return -U_ENOMEM;
@@ -4026,6 +4892,10 @@ long vnet_sendto(int fd, long buf, long len, long flags, long addr, long addrlen
         } else {
             ret = raw_syscall(U_NR_sendto, fd, buf, len, flags,
                               (long)(uintptr_t)sc->misc, new_len);
+            if (ret == -U_ECONNREFUSED && is_abstract &&
+                (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
+                ret = raw_syscall(U_NR_sendto, fd, buf, len, flags, addr, addrlen);
+            }
         }
         ulexec_release_scratch(sc);
         return ret;
@@ -4356,6 +5226,10 @@ long vnet_sendmsg(int fd, long msg_ptr, long flags) {
     u_msghdr_t mh;
     u_memcpy(&mh, (const void *)(uintptr_t)msg_ptr, sizeof(mh));
 
+    if (g_icmp_active) {
+        vnet_icmp_note_send_iov(fd, &mh);
+    }
+
     ulexec_scratch_t *ctrl_sc = NULL;
     void             *ctrl_mmap = NULL;
     size_t            ctrl_mmap_len = 0U;
@@ -4392,7 +5266,16 @@ long vnet_sendmsg(int fd, long msg_ptr, long flags) {
     uint16_t fam;
     u_memcpy(&fam, mh.msg_name, 2U);
 
+    if ((g_state.virt_ns_mask & U_CLONE_NEWNET) != 0U &&
+        (fam == U_AF_INET || fam == U_AF_INET6)) {
+        vnet_release_send_scm_creds(ctrl_sc, ctrl_mmap, ctrl_mmap_len);
+        return -U_ENETUNREACH;
+    }
+
     if (fam == U_AF_UNIX && (g_state.cfg.flags & ULEXEC_FLAG_UNIX_REMAP) && mh.msg_namelen > 2U) {
+        void *orig_name = mh.msg_name;
+        uint32_t orig_namelen = mh.msg_namelen;
+        int is_abstract = (orig_namelen > 3U && ((const uint8_t *)orig_name)[2] == 0U) ? 1 : 0;
         ulexec_scratch_t *sc = ulexec_acquire_scratch();
         if (!sc) {
             vnet_release_send_scm_creds(ctrl_sc, ctrl_mmap, ctrl_mmap_len);
@@ -4400,8 +5283,8 @@ long vnet_sendmsg(int fd, long msg_ptr, long flags) {
         }
         long new_len = 0;
         int use_shadow = 0;
-        int pr = vnet_prepare_unix_addr((long)(uintptr_t)mh.msg_name,
-                                        (long)mh.msg_namelen, sc, 0,
+        int pr = vnet_prepare_unix_addr((long)(uintptr_t)orig_name,
+                                        (long)orig_namelen, sc, 0,
                                         &new_len, &use_shadow);
         long ret;
         if (pr < 0) {
@@ -4412,6 +5295,12 @@ long vnet_sendmsg(int fd, long msg_ptr, long flags) {
             mh.msg_name    = sc->misc;
             mh.msg_namelen = (uint32_t)new_len;
             ret = raw_syscall(U_NR_sendmsg, fd, (long)(uintptr_t)&mh, flags, 0, 0, 0);
+            if (ret == -U_ECONNREFUSED && is_abstract &&
+                (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
+                mh.msg_name    = orig_name;
+                mh.msg_namelen = orig_namelen;
+                ret = raw_syscall(U_NR_sendmsg, fd, (long)(uintptr_t)&mh, flags, 0, 0, 0);
+            }
         }
         ulexec_release_scratch(sc);
         vnet_release_send_scm_creds(ctrl_sc, ctrl_mmap, ctrl_mmap_len);
@@ -4593,7 +5482,7 @@ static void vnet_unremap_ip_port(long addr, uint32_t alen, uint32_t buf_cap,
                                  int fd, int is_local_sock) {
     uint16_t off = vnet_safe_port_offset();
     uint32_t eff_len = (alen < buf_cap) ? alen : buf_cap;
-    if (off == 0U || eff_len < sizeof(u_sockaddr_in_t)) {
+    if ((off == 0U && g_state.port_map_count == 0U) || eff_len < sizeof(u_sockaddr_in_t)) {
         return;
     }
 
@@ -4661,7 +5550,11 @@ static void vnet_unremap_ip_port(long addr, uint32_t alen, uint32_t buf_cap,
         }
     }
 
-    if (port > off && port < (uint32_t)off + 1024U) {
+    uint16_t orig_mapped = 0U;
+    if (vnet_unmap_port_rule(port, &orig_mapped)) {
+        port_be = vnet_bswap16(orig_mapped);
+        u_memcpy((uint8_t *)(uintptr_t)addr + 2, &port_be, 2U);
+    } else if (off > 0U && port > off && port < (uint32_t)off + 1024U) {
         port_be = vnet_bswap16((uint16_t)(port - off));
         u_memcpy((uint8_t *)(uintptr_t)addr + 2, &port_be, 2U);
     }
@@ -4885,6 +5778,13 @@ long vnet_recvfrom(int fd, long buf, long len, long flags, long addr, long addrl
             return nret;
         }
     }
+    if (g_icmp_active) {
+        int handled = 0;
+        long iret = vnet_icmp_try_recvfrom(fd, buf, len, flags, addr, addrlen_ptr, &handled);
+        if (handled) {
+            return iret;
+        }
+    }
     uint32_t buf_cap = 0;
     if (addrlen_ptr != 0) {
         u_memcpy(&buf_cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(buf_cap));
@@ -4908,6 +5808,13 @@ long vnet_recvmsg(int fd, long msg_ptr, long flags) {
         long nret = vnet_nl_try_recvmsg(fd, msg_ptr, flags, &handled);
         if (handled) {
             return nret;
+        }
+    }
+    if (g_icmp_active) {
+        int handled = 0;
+        long iret = vnet_icmp_try_recvmsg(fd, msg_ptr, flags, &handled);
+        if (handled) {
+            return iret;
         }
     }
     uint32_t buf_cap = 0;
@@ -4968,6 +5875,28 @@ long vnet_recvmmsg(int fd, long msgvec_ptr, long vlen, long flags, long timeout_
                 return (got > 0) ? got : nret;
             }
             vec[i].msg_len = (uint32_t)nret;
+            got++;
+            if ((flags & U_MSG_PEEK) != 0L) {
+                break;
+            }
+        }
+        if (got > 0) {
+            return got;
+        }
+    }
+    if (g_icmp_active) {
+        long limit = (vlen > 1024L) ? 1024L : vlen;
+        long got = 0;
+        for (long i = 0; i < limit; i++) {
+            int handled = 0;
+            long iret = vnet_icmp_try_recvmsg(fd, (long)(uintptr_t)&vec[i].msg_hdr, flags, &handled);
+            if (!handled) {
+                break;
+            }
+            if (iret < 0) {
+                return (got > 0) ? got : iret;
+            }
+            vec[i].msg_len = (uint32_t)iret;
             got++;
             if ((flags & U_MSG_PEEK) != 0L) {
                 break;

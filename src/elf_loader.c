@@ -1283,8 +1283,19 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
             goto fail;
         }
 
+        long mmap_hint = 0;
+#if defined(__aarch64__) || defined(__x86_64__)
+        /* Match Linux binfmt_elf.c ELF_ET_DYN_BASE (~2/3 of 39-bit TASK_SIZE) for main
+         * PIE executables instead of letting top-down mmap(0) land near 0x7f_xxxx_xxxx,
+         * where <4 GB headroom below stack starves V8/Electron/Chromium CodeRange
+         * near-code reservations. Non-MAP_FIXED hint lets smaller-VA kernels fall back. */
+        if (allow_interp) {
+            uint64_t jitter = (((uint64_t)(uintptr_t)&ehdr >> 12) & 0x3FFFULL) * (uint64_t)ps;
+            mmap_hint = (long)(0x5555000000ULL + jitter);
+        }
+#endif
         long res = u_sys_mmap(
-            0, (size_t)reserve_len, U_PROT_NONE,
+            mmap_hint, (size_t)reserve_len, U_PROT_NONE,
             U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0
         );
         if (is_sys_err(res)) {

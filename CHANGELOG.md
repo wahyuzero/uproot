@@ -2,6 +2,26 @@
 
 All notable releases and engine milestones of **uProot** are summarized below.
 
+## Unreleased
+
+### Community Contributions
+- **AF_UNIX socket ownership fix (`#2`, thanks to `@tarasglek` / Taras Glek):** Record the virtual owner of `AF_UNIX` pathname sockets created by `bind()` via `sigsys_vown_note_created_path()`, fixing non-root `chmod()` on Unix sockets under `-0` (e.g. official PostgreSQL images dropping to `uid 70`).
+
+### Core Engine & Container Features
+- **High-FD Band & Multi-Layer OverlayFS (`src/vfs.c`, `src/ovl_diff.c`, `src/main.c`):** Added dynamic high-FD relocation (`RLIMIT_NOFILE` aware), stackable `--lower` read-only layers, native `--ephemeral` overlay sandboxes, `--diff` change inspection, and `--export-diff` tar export.
+- **Virtual Namespaces & Stacked Seccomp (`src/seccomp_chain.c`, `src/sigsys.c`):** Added virtual `CLONE_NEWUSER` / `PID` / `NET` namespaces, virtual `chroot()`, and guest seccomp-BPF chaining so Chromium and Firefox run without `--no-sandbox` / `MOZ_DISABLE_*_SANDBOX`.
+- **Dynamic Mounts & Android Resource Controls (`src/vmount.c`, `src/main.c`):** Added in-guest `mount`/`umount2`/`pivot_root` (`tmpfs`, bind mounts, dynamic overlay) and `--anti-lmkd`, `--fake-ram` / `--hard-ram`, `--fake-cpus`, `--cpu-pin`, `--max-procs`, and `--bg`.
+- **Networking & Loader Fixes (`src/vnet.c`, `src/sigsys.c`, `src/vproc.c`, `src/elf_loader.c`):** Added `-p`/`--port-offset`/`-n` port remapping, abstract `AF_UNIX` host fallback, non-root ICMP `ping` (`IP_RECVTTL` + identity `setuid(getuid())`), small-stack-safe `/proc/self/limits`, and 64-bit PIE `ELF_ET_DYN_BASE` placement hint (preventing V8 CodeRange OOM).
+
+### Experimental Hardware GPU Acceleration (`gpu/`, `src/vdrm.c`)
+- Added optional out-of-process host sidecar (`gpu/uproot-gpud`) and universal guest ICDs (`glibc`, `musl`/Alpine, Android `Bionic`) under MPL-2.0:
+  - **EGL / OpenGL ES 3.2** and **Vulkan 1.1+** with BC1–BC7 texture decode, Vulkan 1.3 compatibility shims, and **Mesa Zink Desktop OpenGL** (4.2 default, 4.3 opt-in via `UPROOT_GPU_VK_GL43_SHIM=1`).
+  - **X11 & Wayland WSI** backends, virtual `/dev/dri/renderD128` (`--gpu=drm` / `--gpu=venus`), and **VA-API / `AMediaCodec`** hardware video acceleration.
+  - **Universal `--gpu=memfd` fallback** verified alongside the default zero-copy path (including pure `DEVICE_LOCAL` virtual memory synthesis and dirty-range coherency tracking).
+- **Hardware testing note:** GPU acceleration is currently verified on **2 ARM Mali GPUs (`Mali-G52 MC2` and `Mali-G76 MP12`)**. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested**, and GPU benchmarks are omitted until cross-vendor testing is complete.
+
+---
+
 ## v0.3.2 — Faster Process Spawn & Lower `execve` Overhead (`2026-12-04`)
 
 ### Improvements
@@ -40,7 +60,7 @@ All notable releases and engine milestones of **uProot** are summarized below.
 ### Cross-Kernel, Modern Libc & Desktop/Toolchain Readiness
 - **Linux `4.14–6.12+` & Android SELinux Compatibility:** Added Try-Host-First virtual `/dev`, `/dev/pts`, `/dev/full`, `/sys`, empty `/sys/bus/pci/devices` & `/proc/bus/pci/devices`, and unlinked temp reopen fallbacks when SELinux restricts `openat("/proc/self/fd/<memfd>")`.
 - **Modern `glibc` (`2.39–2.44`) & `musl` (`1.2.5+`):** Full `openat2(2)` `RESOLVE_*` emulation (`BENEATH`, `IN_ROOT`, `NO_SYMLINKS`, `NO_MAGICLINKS`, `NO_XDEV`, `CACHED`), `TCGETS2`/`TCSETS*2` ↔ `TCGETS`/`TCSETS*` translation, safe 32-bit `memfd_create` flag handling on AArch64, and `statx`/`faccessat2`/`close_range`/`fchmodat2` kernel fallbacks.
-- **Storage, Hardlinks, & `noexec` Execution:** Per-mount `.uphl_store/.uphl_<16hex>` shared-inode hardlinks with cross-PID reference tracking, `DT_LNK -> DT_REG` directory fixup, `inotify` masking, 255-byte `NAME_MAX` OverlayFS whiteout handling, and W^X Copy-Load execution (`execve` + `dlopen` `.so`) on `noexec` FUSE/`sdcardfs` mounts.
+- **Storage, Hardlinks, & `noexec` Execution:** Per-mount `.uphl_store/.uphl_<16hex>` shared-inode hardlinks with `DT_LNK -> DT_REG` directory fixup, `inotify` masking, 255-byte `NAME_MAX` OverlayFS whiteout handling, and W^X Copy-Load execution (`execve` + `dlopen` `.so`) on `noexec` FUSE/`sdcardfs` mounts.
 - **Credentials, Processes, & Networking:** Shared `vown` ownership persistence, parent `0700`/`0555` fake-root DAC handling, virtual `S_ISUID`/`S_ISGID` + `AT_SECURE`, `capget`/`capset`/`PR_SET_KEEPCAPS`/`CAP_FSETID`, `/proc/self/{exe,maps,status,auxv,cgroup,mountinfo}`, cross-PID `/proc/<pid>/*` path sanitization, virtual cgroup v2/v1 directory descriptors (`[648..679]`), `SCM_CREDENTIALS`, `AF_NETLINK` `RTM_GETLINK`, and `SIOCGIF*` proxying.
 - **Desktop & Toolchains:** Go runtime compatibility (`uproot` compiled with `-ffixed-x28` to preserve Go TLS + async `SIGSYS` masking), `GCC` ASan/LSan (`CLONE_VM` non-`vfork` preservation), `Rust`/`cargo` backtraces, `Node`, `D-Bus`/`PulseAudio`/`PipeWire`, `X11`/`Wayland`, `GTK`/`Qt`, `Firefox-ESR`, and `Chromium` headless WebGL.
 

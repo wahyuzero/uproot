@@ -41,6 +41,9 @@
 #ifndef U_S_IFCHR
 #define U_S_IFCHR          0020000U
 #endif
+#ifndef U_S_IFLNK
+#define U_S_IFLNK          0120000U
+#endif
 
 typedef struct u_stat vproc_stat_t;
 
@@ -52,11 +55,28 @@ typedef enum {
     VPROC_SELF_STATUS,
     VPROC_SELF_CGROUP,
     VPROC_SELF_MOUNTINFO,
+    VPROC_SELF_MOUNTS,
+    VPROC_SELF_LIMITS,
+    VPROC_SELF_FD_DIR,
+    VPROC_SELF_UID_MAP,
+    VPROC_SELF_GID_MAP,
+    VPROC_SELF_SETGROUPS,
+    VPROC_SELF_NS_DIR,
+    VPROC_SELF_NS_FD,
     VPROC_PROC_STAT,
     VPROC_PROC_UPTIME,
     VPROC_PROC_LOADAVG,
     VPROC_PROC_NET_TCP,
+    VPROC_PROC_NET_DEV,
+    VPROC_PROC_FILESYSTEMS,
+    VPROC_PROC_DISKSTATS,
     VPROC_PROC_PID_MAX,
+    VPROC_SYS_OVERFLOW_UID,
+    VPROC_SYS_OVERFLOW_GID,
+    VPROC_SYS_UNPRIV_USERNS,
+    VPROC_SYS_MAX_USER_NS,
+    VPROC_SYS_PTRACE_SCOPE,
+    VPROC_SYS_INOTIFY_WATCHES,
     VPROC_SYS_CPU_ONLINE,
     VPROC_SYS_CPU_PRESENT,
     VPROC_SYS_CPU_POSSIBLE,
@@ -80,8 +100,48 @@ typedef enum {
     VPROC_SYS_BUS_DIR,
     VPROC_SYS_BUS_PCI_DIR,
     VPROC_SYS_BUS_PCI_DEVICES_DIR,
-    VPROC_PROC_BUS_PCI_DEVICES
+    VPROC_SYS_CLASS_DIR,
+    VPROC_SYS_CLASS_THERMAL_DIR,
+    VPROC_SYS_CLASS_HWMON_DIR,
+    VPROC_SYS_CLASS_POWER_SUPPLY_DIR,
+    VPROC_SYS_DEVICES_DIR,
+    VPROC_SYS_DEVICES_SYSTEM_DIR,
+    VPROC_SYS_DEVICES_VIRTUAL_DIR,
+    VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR,
+    VPROC_SYS_CLASS_NET_DIR,
+    VPROC_SYS_BLOCK_DIR,
+    VPROC_SYS_NET_STAT_ZERO,
+    VPROC_SYS_NET_ADDR,
+    VPROC_SYS_BLOCK_STAT,
+    VPROC_PROC_BUS_PCI_DEVICES,
+    VPROC_PROC_MEMINFO,
+    VPROC_PROC_CPUINFO,
+    VPROC_OOM_SCORE_ADJ,
+    VPROC_OOM_ADJ,
+    /* Phase 6.5: Zero-Config GPU In-Memory VFS Overlay (active only when --gpu set) */
+    VPROC_GPU_GLVND_DIR,
+    VPROC_GPU_EGL_VENDOR_DIR,
+    VPROC_GPU_EGL_JSON,
+    VPROC_GPU_VK_DIR,
+    VPROC_GPU_VK_ICD_DIR,
+    VPROC_GPU_VK_JSON,
+    VPROC_GPU_LIB_DIR,
+    /* Phase 7 Endgame: Virtual /dev/dri & /sys PCI/DRM directories (active only when gpu_enabled & 4) */
+    VPROC_VDRM_DEV_DRI_DIR,
+    VPROC_VDRM_SYS_DEV_DIR,
+    VPROC_VDRM_SYS_DEV_CHAR_DIR,
+    VPROC_VDRM_SYS_CLASS_DRM_DIR,
+    VPROC_VDRM_SYS_PCI_BUS_DIR,
+    VPROC_VDRM_SYS_PCI_ROOT_DIR,
+    VPROC_VDRM_SYS_PCI_DEV_DIR,
+    VPROC_VDRM_SYS_PCI_DRM_DIR,
+    VPROC_VDRM_SYS_PCI_REND_DIR
 } vproc_kind_t;
+
+static const char k_gpu_egl_json[] =
+    "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"/usr/lib/.uproot/libEGL_uproot.so.0\"}}\n";
+static const char k_gpu_vk_json[] =
+    "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"/usr/lib/.uproot/libvulkan_uproot.so\",\"api_version\":\"1.3.0\"}}\n";
 
 /* NUL-separated guest argv stored for /proc/self/cmdline virtualization. */
 static char   g_guest_cmdline[4096];
@@ -110,6 +170,10 @@ typedef struct {
     uint64_t     st_dev;
     uint64_t     st_ino;
     int64_t      pos;
+    uint64_t     ns_ino;
+    uint8_t      ns_idx;
+    uint32_t     oom_pid;
+    uint32_t     oom_tid;
 } vproc_cg_dir_t;
 
 static vproc_cg_dir_t    g_vproc_cg_dirs[VPROC_CG_DIR_SLOTS];
@@ -132,7 +196,20 @@ static int64_t vproc_fd_lseek_raw(int fd, int64_t offset, int whence) {
 }
 
 static long vproc_relocate_cg_fd(long fd, int cloexec) {
+    if (ulexec_is_cg_fd((int)fd)) {
+        return fd;
+    }
     long fcmd = cloexec ? U_F_DUPFD_CLOEXEC : U_F_DUPFD;
+    if (g_state.fd_band_high) {
+        long rfd = raw_syscall(U_NR_fcntl, fd, fcmd, (long)ULEXEC_CG_LO_BASE, 0, 0, 0);
+        if (rfd >= (long)ULEXEC_CG_LO_BASE && rfd <= (long)ULEXEC_CG_LO_END) {
+            raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+            return rfd;
+        }
+        if (rfd >= 0) {
+            raw_syscall(U_NR_close, rfd, 0, 0, 0, 0, 0);
+        }
+    }
     long rfd = raw_syscall(U_NR_fcntl, fd, fcmd, (long)ULEXEC_CG_FD_BASE, 0, 0, 0);
     if (rfd >= (long)ULEXEC_CG_FD_BASE && rfd <= (long)ULEXEC_CG_FD_END) {
         raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
@@ -824,7 +901,77 @@ static int vproc_should_synth_cgroup(void) {
 
 static int vproc_should_synth_status(void) {
     return ((g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) ||
+            (g_state.virt_ns_mask & U_CLONE_NEWUSER) ||
             g_state.init_pid > 1) ? 1 : 0;
+}
+
+static int vproc_parse_ns_name(
+    const char  *name,
+    int         *out_idx,
+    const char **out_prefix,
+    uint32_t    *out_flag
+) {
+    static const struct {
+        const char *name;
+        const char *prefix;
+        uint32_t    flag;
+    } k_ns[] = {
+        { "user",             "user",   (uint32_t)U_CLONE_NEWUSER   },
+        { "pid",              "pid",    (uint32_t)U_CLONE_NEWPID    },
+        { "pid_for_children", "pid",    (uint32_t)U_CLONE_NEWPID    },
+        { "net",              "net",    (uint32_t)U_CLONE_NEWNET    },
+        { "mnt",              "mnt",    (uint32_t)U_CLONE_NEWNS     },
+        { "ipc",              "ipc",    (uint32_t)U_CLONE_NEWIPC    },
+        { "uts",              "uts",    (uint32_t)U_CLONE_NEWUTS    },
+        { "cgroup",           "cgroup", (uint32_t)U_CLONE_NEWCGROUP },
+        { "time",             "time",   (uint32_t)U_CLONE_NEWTIME   },
+    };
+    if (!name || name[0] == '\0') {
+        return 0;
+    }
+    for (int i = 0; i < (int)(sizeof(k_ns) / sizeof(k_ns[0])); i++) {
+        if (u_strcmp(name, k_ns[i].name) == 0) {
+            if (out_idx)    *out_idx    = i;
+            if (out_prefix) *out_prefix = k_ns[i].prefix;
+            if (out_flag)   *out_flag   = k_ns[i].flag;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t vproc_ns_gen_for_idx(int idx) {
+    if (idx >= 0 && idx < 8) {
+        return g_state.virt_ns_gen[idx];
+    }
+    return (g_state.virt_ns_mask & U_CLONE_NEWTIME) ? g_state.virt_ns_seq : 0U;
+}
+
+static uint64_t vproc_ns_virt_ino(int idx) {
+    uint32_t gen  = vproc_ns_gen_for_idx(idx);
+    uint64_t slot = (idx == 2) ? 1ULL : (uint64_t)(unsigned int)idx;
+    return 4026540000ULL + (uint64_t)gen * 16ULL + slot;
+}
+
+static int vproc_is_proc_sys_fallback_kind(vproc_kind_t kind) {
+    return (kind == VPROC_SYS_OVERFLOW_UID ||
+            kind == VPROC_SYS_OVERFLOW_GID ||
+            kind == VPROC_SYS_UNPRIV_USERNS ||
+            kind == VPROC_SYS_MAX_USER_NS ||
+            kind == VPROC_SYS_PTRACE_SCOPE ||
+            kind == VPROC_SYS_INOTIFY_WATCHES) ? 1 : 0;
+}
+
+static const char *vproc_proc_sys_fallback_val(vproc_kind_t kind) {
+    switch (kind) {
+    case VPROC_SYS_OVERFLOW_UID:    return "65534\n";
+    case VPROC_SYS_OVERFLOW_GID:    return "65534\n";
+    case VPROC_SYS_UNPRIV_USERNS:   return "1\n";
+    case VPROC_SYS_MAX_USER_NS:     return "15000\n";
+    case VPROC_SYS_PTRACE_SCOPE:    return "0\n";
+    case VPROC_SYS_INOTIFY_WATCHES: return "524288\n";
+    default:                        return NULL;
+    }
 }
 
 /* Match /proc/{self,thread-self,<my_pid>}/<rest> (and /proc/1/<rest> when
@@ -865,6 +1012,150 @@ static int is_proc_self_target(const char *vpath, const char **out_rest) {
     return 0;
 }
 
+/* Wave 3A #27: Match ALL 4 (+legacy oom_adj) procfs OOM paths:
+ *   /proc/self/oom_score_adj, /proc/thread-self/oom_score_adj,
+ *   /proc/<pid>/oom_score_adj, /proc/{self,thread-self,<pid>}/task/<tid>/oom_score_adj
+ *   (and legacy oom_adj equivalents). */
+static int vproc_match_oom_path(
+    const char *vpath, uint32_t *out_pid, uint32_t *out_tid, int *out_legacy
+) {
+    if (g_state.lmkd_min_oom_adj < 0 || !vpath || u_strncmp(vpath, "/proc/", 6U) != 0) {
+        return 0;
+    }
+    const char *p = vpath + 6U;
+    uint32_t pid = 0U;
+    uint32_t tid = 0U;
+    if (u_strncmp(p, "self/", 5U) == 0) {
+        p += 5U;
+    } else if (u_strncmp(p, "thread-self/", 12U) == 0) {
+        p += 12U;
+    } else if (*p >= '1' && *p <= '9') {
+        uint64_t n = 0ULL;
+        while (*p >= '0' && *p <= '9') {
+            if (n < 0x7fffffffULL) {
+                n = n * 10ULL + (uint64_t)(*p - '0');
+            }
+            p++;
+        }
+        if (*p != '/' || n == 0ULL || n >= 0x7fffffffULL) {
+            return 0;
+        }
+        p++;
+        if (n == 1ULL && g_state.init_pid > 1) {
+            pid = (uint32_t)g_state.init_pid;
+        } else {
+            pid = (uint32_t)n;
+        }
+    } else {
+        return 0;
+    }
+
+    if (u_strncmp(p, "task/", 5U) == 0) {
+        p += 5U;
+        if (*p < '1' || *p > '9') {
+            return 0;
+        }
+        uint64_t tn = 0ULL;
+        while (*p >= '0' && *p <= '9') {
+            if (tn < 0x7fffffffULL) {
+                tn = tn * 10ULL + (uint64_t)(*p - '0');
+            }
+            p++;
+        }
+        if (*p != '/' || tn == 0ULL || tn >= 0x7fffffffULL) {
+            return 0;
+        }
+        p++;
+        if (tn == 1ULL && g_state.init_pid > 1) {
+            tid = (uint32_t)g_state.init_pid;
+        } else {
+            tid = (uint32_t)tn;
+        }
+    }
+
+    int legacy = -1;
+    if (u_strcmp(p, "oom_score_adj") == 0) {
+        legacy = 0;
+    } else if (u_strcmp(p, "oom_adj") == 0) {
+        legacy = 1;
+    } else {
+        return 0;
+    }
+
+    if (out_pid)    *out_pid    = pid;
+    if (out_tid)    *out_tid    = tid;
+    if (out_legacy) *out_legacy = legacy;
+    return 1;
+}
+
+static void vproc_build_oom_host_path(
+    uint32_t pid, uint32_t tid, int is_legacy, char *out, size_t cap
+) {
+    size_t pos = 0U;
+    buf_append_str(out, cap, &pos, "/proc/");
+    if (pid > 0U) {
+        buf_append_u64(out, cap, &pos, (uint64_t)pid);
+    } else {
+        buf_append_str(out, cap, &pos, "self");
+    }
+    if (tid > 0U) {
+        buf_append_str(out, cap, &pos, "/task/");
+        buf_append_u64(out, cap, &pos, (uint64_t)tid);
+    }
+    buf_append_str(out, cap, &pos, is_legacy ? "/oom_adj" : "/oom_score_adj");
+    if (pos < cap) {
+        out[pos] = '\0';
+    } else if (cap > 0U) {
+        out[cap - 1U] = '\0';
+    }
+}
+
+static vproc_kind_t vproc_classify_vdrm_pci_rest(const char *r) {
+    if (!r || r[0] == '\0') return VPROC_VDRM_SYS_PCI_DEV_DIR;
+    if (u_strcmp(r, "drm") == 0) return VPROC_VDRM_SYS_PCI_DRM_DIR;
+    if (u_strcmp(r, "drm/renderD128") == 0) return VPROC_VDRM_SYS_PCI_REND_DIR;
+    if (u_strcmp(r, "drm/renderD128/device") == 0) return VPROC_VDRM_SYS_PCI_DEV_DIR;
+    if (u_strcmp(r, "drm/renderD128/subsystem") == 0) return VPROC_VDRM_SYS_CLASS_DRM_DIR;
+    if (u_strcmp(r, "subsystem") == 0) return VPROC_SYS_BUS_PCI_DIR;
+    return VPROC_NONE;
+}
+
+static vproc_kind_t vproc_classify_vdrm_rend_rest(const char *r) {
+    if (!r || r[0] == '\0') return VPROC_VDRM_SYS_PCI_REND_DIR;
+    if (u_strcmp(r, "device") == 0) return VPROC_VDRM_SYS_PCI_DEV_DIR;
+    if (u_strcmp(r, "subsystem") == 0) return VPROC_VDRM_SYS_CLASS_DRM_DIR;
+    if (u_strncmp(r, "device/", 7U) == 0) return vproc_classify_vdrm_pci_rest(r + 7U);
+    return VPROC_NONE;
+}
+
+static vproc_kind_t vproc_classify_vdrm_dir(const char *vpath) {
+    char nb[256];
+    size_t n = u_strlen(vpath);
+    while (n > 1U && vpath[n - 1U] == '/') n--;
+    if (n + 1U > sizeof(nb)) return VPROC_NONE;
+    u_memcpy(nb, vpath, n);
+    nb[n] = '\0';
+    if (nb[1] == 'd') {
+        return (u_strcmp(nb, "/dev/dri") == 0) ? VPROC_VDRM_DEV_DRI_DIR : VPROC_NONE;
+    }
+    if (nb[1] != 's' || u_strncmp(nb, "/sys/", 5U) != 0) return VPROC_NONE;
+    const char *s = nb + 5U;
+    if (u_strcmp(s, "dev") == 0) return VPROC_VDRM_SYS_DEV_DIR;
+    if (u_strcmp(s, "dev/char") == 0) return VPROC_VDRM_SYS_DEV_CHAR_DIR;
+    if (u_strcmp(s, "dev/char/226:128") == 0) return VPROC_VDRM_SYS_PCI_REND_DIR;
+    if (u_strncmp(s, "dev/char/226:128/", 17U) == 0) return vproc_classify_vdrm_rend_rest(s + 17U);
+    if (u_strcmp(s, "class/drm") == 0) return VPROC_VDRM_SYS_CLASS_DRM_DIR;
+    if (u_strcmp(s, "class/drm/renderD128") == 0) return VPROC_VDRM_SYS_PCI_REND_DIR;
+    if (u_strncmp(s, "class/drm/renderD128/", 21U) == 0) return vproc_classify_vdrm_rend_rest(s + 21U);
+    if (u_strcmp(s, "bus/pci/devices") == 0) return VPROC_VDRM_SYS_PCI_BUS_DIR;
+    if (u_strcmp(s, "bus/pci/devices/0000:00:02.0") == 0) return VPROC_VDRM_SYS_PCI_DEV_DIR;
+    if (u_strncmp(s, "bus/pci/devices/0000:00:02.0/", 29U) == 0) return vproc_classify_vdrm_pci_rest(s + 29U);
+    if (u_strcmp(s, "devices/pci0000:00") == 0) return VPROC_VDRM_SYS_PCI_ROOT_DIR;
+    if (u_strcmp(s, "devices/pci0000:00/0000:00:02.0") == 0) return VPROC_VDRM_SYS_PCI_DEV_DIR;
+    if (u_strncmp(s, "devices/pci0000:00/0000:00:02.0/", 32U) == 0) return vproc_classify_vdrm_pci_rest(s + 32U);
+    return VPROC_NONE;
+}
+
 static vproc_kind_t vproc_classify(const char *vpath) {
     if (vpath == NULL || vpath[0] != '/') {
         return VPROC_NONE;
@@ -873,6 +1164,9 @@ static vproc_kind_t vproc_classify(const char *vpath) {
     if (vpath[1] == 'p') {
         if (u_strncmp(vpath, "/proc/", 6) != 0) {
             return VPROC_NONE;
+        }
+        if (g_state.virt_pid_ns_pending) {
+            sigsys_check_pid_ns_adopt();
         }
         const char *rest = NULL;
         if (is_proc_self_target(vpath, &rest)) {
@@ -894,6 +1188,42 @@ static vproc_kind_t vproc_classify(const char *vpath) {
             if (u_strcmp(rest, "mountinfo") == 0) {
                 return VPROC_SELF_MOUNTINFO;
             }
+            if (u_strcmp(rest, "mounts") == 0) {
+                return VPROC_SELF_MOUNTS;
+            }
+            if (u_strcmp(rest, "limits") == 0) {
+                return g_state.virt_nofile_active ? VPROC_SELF_LIMITS : VPROC_NONE;
+            }
+            if (u_strcmp(rest, "fd") == 0 || u_strcmp(rest, "fd/") == 0) {
+                return VPROC_SELF_FD_DIR;
+            }
+            if (u_strcmp(rest, "uid_map") == 0) {
+                return VPROC_SELF_UID_MAP;
+            }
+            if (u_strcmp(rest, "gid_map") == 0) {
+                return VPROC_SELF_GID_MAP;
+            }
+            if (u_strcmp(rest, "setgroups") == 0) {
+                return VPROC_SELF_SETGROUPS;
+            }
+            if (u_strcmp(rest, "ns") == 0 || u_strcmp(rest, "ns/") == 0) {
+                return VPROC_SELF_NS_DIR;
+            }
+        }
+        if (g_state.lmkd_min_oom_adj >= 0) {
+            int oom_leg = 0;
+            if (vproc_match_oom_path(vpath, NULL, NULL, &oom_leg)) {
+                return oom_leg ? VPROC_OOM_ADJ : VPROC_OOM_SCORE_ADJ;
+            }
+        }
+        if (g_state.lmkd_fake_ram > 0ULL && u_strcmp(vpath, "/proc/meminfo") == 0) {
+            return VPROC_PROC_MEMINFO;
+        }
+        if (g_state.lmkd_fake_cpus > 0U && u_strcmp(vpath, "/proc/cpuinfo") == 0) {
+            return VPROC_PROC_CPUINFO;
+        }
+        if (u_strcmp(vpath, "/proc/mounts") == 0) {
+            return VPROC_SELF_MOUNTS;
         }
         if (u_strcmp(vpath, "/proc/stat") == 0) {
             return VPROC_PROC_STAT;
@@ -908,13 +1238,84 @@ static vproc_kind_t vproc_classify(const char *vpath) {
             u_strcmp(vpath, "/proc/net/tcp6") == 0) {
             return VPROC_PROC_NET_TCP;
         }
+        if (u_strcmp(vpath, "/proc/net/dev") == 0) {
+            return VPROC_PROC_NET_DEV;
+        }
+        if (u_strcmp(vpath, "/proc/filesystems") == 0) {
+            return VPROC_PROC_FILESYSTEMS;
+        }
+        if (u_strcmp(vpath, "/proc/diskstats") == 0) {
+            return VPROC_PROC_DISKSTATS;
+        }
         if (u_strcmp(vpath, "/proc/sys/kernel/pid_max") == 0) {
             return VPROC_PROC_PID_MAX;
+        }
+        if (u_strcmp(vpath, "/proc/sys/kernel/overflowuid") == 0) {
+            return VPROC_SYS_OVERFLOW_UID;
+        }
+        if (u_strcmp(vpath, "/proc/sys/kernel/overflowgid") == 0) {
+            return VPROC_SYS_OVERFLOW_GID;
+        }
+        if (u_strcmp(vpath, "/proc/sys/kernel/unprivileged_userns_clone") == 0) {
+            return VPROC_SYS_UNPRIV_USERNS;
+        }
+        if (u_strcmp(vpath, "/proc/sys/user/max_user_namespaces") == 0) {
+            return VPROC_SYS_MAX_USER_NS;
+        }
+        if (u_strcmp(vpath, "/proc/sys/kernel/yama/ptrace_scope") == 0) {
+            return VPROC_SYS_PTRACE_SCOPE;
+        }
+        if (u_strcmp(vpath, "/proc/sys/fs/inotify/max_user_watches") == 0) {
+            return VPROC_SYS_INOTIFY_WATCHES;
         }
         if (u_strcmp(vpath, "/proc/bus/pci/devices") == 0) {
             return vproc_is_host_passthrough_mount(vpath) ? VPROC_PROC_BUS_PCI_DEVICES : VPROC_NONE;
         }
         return VPROC_NONE;
+    }
+
+    if (g_state.gpu_enabled != 0U) {
+        if (vpath[1] == 'e') {
+            if (g_state.gpu_egl_lib[0] == '/') {
+                if (u_strcmp(vpath, "/etc/glvnd") == 0 ||
+                    u_strcmp(vpath, "/etc/glvnd/") == 0) {
+                    return VPROC_GPU_GLVND_DIR;
+                }
+                if (u_strcmp(vpath, "/etc/glvnd/egl_vendor.d") == 0 ||
+                    u_strcmp(vpath, "/etc/glvnd/egl_vendor.d/") == 0) {
+                    return VPROC_GPU_EGL_VENDOR_DIR;
+                }
+                if (u_strcmp(vpath, "/etc/glvnd/egl_vendor.d/00_uproot.json") == 0) {
+                    return VPROC_GPU_EGL_JSON;
+                }
+            }
+            if (g_state.gpu_vk_icd[0] == '/') {
+                if (u_strcmp(vpath, "/etc/vulkan") == 0 ||
+                    u_strcmp(vpath, "/etc/vulkan/") == 0) {
+                    return VPROC_GPU_VK_DIR;
+                }
+                if (u_strcmp(vpath, "/etc/vulkan/icd.d") == 0 ||
+                    u_strcmp(vpath, "/etc/vulkan/icd.d/") == 0) {
+                    return VPROC_GPU_VK_ICD_DIR;
+                }
+                if (u_strcmp(vpath, "/etc/vulkan/icd.d/00_uproot_icd.json") == 0) {
+                    return VPROC_GPU_VK_JSON;
+                }
+            }
+            return VPROC_NONE;
+        }
+        if (vpath[1] == 'u' &&
+            (g_state.gpu_egl_lib[0] == '/' || g_state.gpu_vk_icd[0] == '/') &&
+            (u_strcmp(vpath, "/usr/lib/.uproot") == 0 ||
+             u_strcmp(vpath, "/usr/lib/.uproot/") == 0)) {
+            return VPROC_GPU_LIB_DIR;
+        }
+        if ((g_state.gpu_enabled & 12U) != 0U && (vpath[1] == 'd' || vpath[1] == 's')) {
+            vproc_kind_t vk = vproc_classify_vdrm_dir(vpath);
+            if (vk != VPROC_NONE) {
+                return vk;
+            }
+        }
     }
 
     if (vpath[1] == 'd') {
@@ -943,6 +1344,69 @@ static vproc_kind_t vproc_classify(const char *vpath) {
         if (u_strcmp(vpath, "/sys/bus/pci/devices") == 0 ||
             u_strcmp(vpath, "/sys/bus/pci/devices/") == 0) {
             return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_BUS_PCI_DEVICES_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/class") == 0 || u_strcmp(vpath, "/sys/class/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_CLASS_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/class/thermal") == 0 ||
+            u_strcmp(vpath, "/sys/class/thermal/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_CLASS_THERMAL_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/class/hwmon") == 0 ||
+            u_strcmp(vpath, "/sys/class/hwmon/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_CLASS_HWMON_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/class/power_supply") == 0 ||
+            u_strcmp(vpath, "/sys/class/power_supply/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_CLASS_POWER_SUPPLY_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/class/net") == 0 ||
+            u_strcmp(vpath, "/sys/class/net/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_CLASS_NET_DIR : VPROC_NONE;
+        }
+        if (u_strncmp(vpath, "/sys/class/net/", 15) == 0 &&
+            vproc_is_host_passthrough_mount(vpath)) {
+            const char *p = vpath + 15;
+            const char *sl = p;
+            while (*sl && *sl != '/') {
+                sl++;
+            }
+            if (sl > p && (u_strcmp(sl, "/statistics/rx_bytes") == 0 ||
+                           u_strcmp(sl, "/statistics/tx_bytes") == 0)) {
+                return VPROC_SYS_NET_STAT_ZERO;
+            }
+            if (sl > p && u_strcmp(sl, "/address") == 0) {
+                return VPROC_SYS_NET_ADDR;
+            }
+        }
+        if (u_strcmp(vpath, "/sys/block") == 0 || u_strcmp(vpath, "/sys/block/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_BLOCK_DIR : VPROC_NONE;
+        }
+        if (u_strncmp(vpath, "/sys/block/", 11) == 0 &&
+            vproc_is_host_passthrough_mount(vpath)) {
+            const char *p = vpath + 11;
+            const char *sl = p;
+            while (*sl && *sl != '/') {
+                sl++;
+            }
+            if (sl > p && u_strcmp(sl, "/stat") == 0) {
+                return VPROC_SYS_BLOCK_STAT;
+            }
+        }
+        if (u_strcmp(vpath, "/sys/devices") == 0 || u_strcmp(vpath, "/sys/devices/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_DEVICES_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/devices/system") == 0 ||
+            u_strcmp(vpath, "/sys/devices/system/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_DEVICES_SYSTEM_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/devices/virtual") == 0 ||
+            u_strcmp(vpath, "/sys/devices/virtual/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_DEVICES_VIRTUAL_DIR : VPROC_NONE;
+        }
+        if (u_strcmp(vpath, "/sys/devices/virtual/thermal") == 0 ||
+            u_strcmp(vpath, "/sys/devices/virtual/thermal/") == 0) {
+            return vproc_is_host_passthrough_mount(vpath) ? VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR : VPROC_NONE;
         }
         if (u_strncmp(vpath, "/sys/devices/system/cpu/", 24) == 0) {
             const char *leaf = vpath + 24;
@@ -1081,6 +1545,16 @@ static __attribute__((noinline)) int detect_cpu_count(void) {
     return count;
 }
 
+static int vproc_effective_ncpus(void) {
+    if (g_state.lmkd_fake_cpus > 0U) {
+        int n = (int)g_state.lmkd_fake_cpus;
+        if (n < 1) n = 1;
+        if (n > 64) n = 64;
+        return n;
+    }
+    return detect_cpu_count();
+}
+
 static size_t format_proc_uptime(char *buf, size_t cap) {
     u_timespec_t ts;
     ts.tv_sec = 0;
@@ -1112,14 +1586,109 @@ static size_t format_proc_uptime(char *buf, size_t cap) {
     return pos;
 }
 
+/* Dynamic /proc/loadavg EWMA state (hundredths of an active core, e.g. 150 = 1.50),
+ * fed by synth_proc_stat() deltas at 0 extra syscall cost (integer-only math for
+ * -mgeneral-regs-only). Falls back to 0.10 0.08 0.05 before two /proc/stat samples. */
+static uint64_t s_load_prev_busy  = 0ULL;
+static uint64_t s_load_prev_idle  = 0ULL;
+static uint64_t s_load_prev_ms    = 0ULL;
+static uint64_t s_load_avg1_x100  = 10ULL;
+static uint64_t s_load_avg5_x100  = 8ULL;
+static uint64_t s_load_avg15_x100 = 5ULL;
+static uint32_t s_load_running    = 1U;
+static int      s_load_state      = 0; /* 0=none, 1=have_prev, 2=have_ewma */
+
+static uint64_t vproc_loadavg_ewma_step(uint64_t cur, uint64_t target,
+                                        uint64_t dt_ms, uint64_t tau_ms) {
+    uint64_t denom = tau_ms + dt_ms;
+    if (denom == 0ULL) {
+        return cur;
+    }
+    if (target >= cur) {
+        uint64_t diff = target - cur;
+        uint64_t step = (diff * dt_ms + (denom / 2ULL)) / denom;
+        return cur + step;
+    }
+    uint64_t diff = cur - target;
+    uint64_t step = (diff * dt_ms + (denom / 2ULL)) / denom;
+    return (step >= cur) ? 0ULL : (cur - step);
+}
+
+static void vproc_loadavg_update(uint64_t sum_busy, uint64_t sum_idle,
+                                 uint64_t now_ms, int ncpus) {
+    if (ncpus < 1) {
+        ncpus = 1;
+    }
+    if (s_load_state == 0) {
+        s_load_prev_busy = sum_busy;
+        s_load_prev_idle = sum_idle;
+        s_load_prev_ms   = now_ms;
+        s_load_state     = 1;
+        return;
+    }
+    uint64_t db    = (sum_busy > s_load_prev_busy) ? (sum_busy - s_load_prev_busy) : 0ULL;
+    uint64_t di    = (sum_idle > s_load_prev_idle) ? (sum_idle - s_load_prev_idle) : 0ULL;
+    uint64_t dtot  = db + di;
+    uint64_t dt_ms = (now_ms > s_load_prev_ms) ? (now_ms - s_load_prev_ms) : 0ULL;
+    if (dtot == 0ULL || dt_ms < 50ULL) {
+        return;
+    }
+    if (dt_ms > 600000ULL) {
+        dt_ms = 600000ULL;
+    }
+    uint64_t cap_x100 = (uint64_t)ncpus * 100ULL;
+    uint64_t inst = (db * cap_x100 + (dtot / 2ULL)) / dtot;
+    if (inst > cap_x100) {
+        inst = cap_x100;
+    }
+    uint32_t run = (uint32_t)((inst + 50ULL) / 100ULL);
+    if (run < 1U) {
+        run = 1U;
+    } else if (run > (uint32_t)ncpus) {
+        run = (uint32_t)ncpus;
+    }
+    s_load_running = run;
+    if (s_load_state == 1) {
+        s_load_avg1_x100  = inst;
+        s_load_avg5_x100  = inst;
+        s_load_avg15_x100 = inst;
+        s_load_state      = 2;
+    } else {
+        s_load_avg1_x100  = vproc_loadavg_ewma_step(s_load_avg1_x100,  inst, dt_ms,  60000ULL);
+        s_load_avg5_x100  = vproc_loadavg_ewma_step(s_load_avg5_x100,  inst, dt_ms, 300000ULL);
+        s_load_avg15_x100 = vproc_loadavg_ewma_step(s_load_avg15_x100, inst, dt_ms, 900000ULL);
+    }
+    s_load_prev_busy = sum_busy;
+    s_load_prev_idle = sum_idle;
+    s_load_prev_ms   = now_ms;
+}
+
+static void buf_append_x100(char *buf, size_t cap, size_t *pos, uint64_t val_x100) {
+    buf_append_u64(buf, cap, pos, val_x100 / 100ULL);
+    buf_append_bytes(buf, cap, pos, ".", 1);
+    buf_append_2digits(buf, cap, pos, val_x100 % 100ULL);
+}
+
 static size_t format_proc_loadavg(char *buf, size_t cap) {
     long pid = raw_syscall(U_NR_getpid, 0, 0, 0, 0, 0, 0);
     if (pid <= 0) {
         pid = 1;
     }
 
+    uint32_t run   = s_load_running ? s_load_running : 1U;
+    uint32_t total = (run > 64U) ? run : 64U;
+
     size_t pos = 0;
-    buf_append_str(buf, cap, &pos, "0.10 0.08 0.05 1/64 ");
+    buf_append_x100(buf, cap, &pos, s_load_avg1_x100);
+    buf_append_bytes(buf, cap, &pos, " ", 1);
+    buf_append_x100(buf, cap, &pos, s_load_avg5_x100);
+    buf_append_bytes(buf, cap, &pos, " ", 1);
+    buf_append_x100(buf, cap, &pos, s_load_avg15_x100);
+    buf_append_bytes(buf, cap, &pos, " ", 1);
+    buf_append_u64(buf, cap, &pos, (uint64_t)run);
+    buf_append_bytes(buf, cap, &pos, "/", 1);
+    buf_append_u64(buf, cap, &pos, (uint64_t)total);
+    buf_append_bytes(buf, cap, &pos, " ", 1);
     buf_append_u64(buf, cap, &pos, (uint64_t)pid);
     buf_append_bytes(buf, cap, &pos, "\n", 1);
     return pos;
@@ -1128,6 +1697,18 @@ static size_t format_proc_loadavg(char *buf, size_t cap) {
 static const char k_tcp_hdr[] =
     "  sl  local_address rem_address   st tx_queue rx_queue "
     "tr tm->when retrnsmt   uid  timeout inode\n";
+static const char k_net_dev[] =
+    "Inter-|   Receive                                                |  Transmit\n"
+    " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+    "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n";
+static const char k_filesystems[] =
+    "nodev\tproc\n"
+    "nodev\tsysfs\n"
+    "nodev\ttmpfs\n"
+    "nodev\tdevtmpfs\n"
+    "nodev\toverlay\n"
+    "\text4\n"
+    "\tf2fs\n";
 static const char k_cg_ctrl[]   = "cpu memory pids\n";
 static const char k_cg_memmax[] = "max\n";
 static const char k_cg_memcur[] = "67108864\n";
@@ -1151,11 +1732,25 @@ static int vproc_is_sys_pci_dir(vproc_kind_t kind) {
             kind == VPROC_SYS_BUS_PCI_DEVICES_DIR) ? 1 : 0;
 }
 
+static int vproc_is_sys_tree_dir(vproc_kind_t kind) {
+    return (kind == VPROC_SYS_CLASS_DIR ||
+            kind == VPROC_SYS_CLASS_THERMAL_DIR ||
+            kind == VPROC_SYS_CLASS_HWMON_DIR ||
+            kind == VPROC_SYS_CLASS_POWER_SUPPLY_DIR ||
+            kind == VPROC_SYS_CLASS_NET_DIR ||
+            kind == VPROC_SYS_BLOCK_DIR ||
+            kind == VPROC_SYS_DEVICES_DIR ||
+            kind == VPROC_SYS_DEVICES_SYSTEM_DIR ||
+            kind == VPROC_SYS_DEVICES_VIRTUAL_DIR ||
+            kind == VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR) ? 1 : 0;
+}
+
 static int vproc_is_host_virtual_dir(vproc_kind_t kind) {
     return (kind == VPROC_DEV_DIR ||
             kind == VPROC_DEV_PTS_DIR ||
             kind == VPROC_SYS_DIR ||
-            vproc_is_sys_pci_dir(kind)) ? 1 : 0;
+            vproc_is_sys_pci_dir(kind) ||
+            vproc_is_sys_tree_dir(kind)) ? 1 : 0;
 }
 
 static int vproc_host_vdir_should_fallback(vproc_kind_t kind, long err) {
@@ -1168,15 +1763,41 @@ static int vproc_host_vdir_should_fallback(vproc_kind_t kind, long err) {
     return 0;
 }
 
+static int vproc_is_gpu_dir(vproc_kind_t kind) {
+    return (kind == VPROC_GPU_GLVND_DIR ||
+            kind == VPROC_GPU_EGL_VENDOR_DIR ||
+            kind == VPROC_GPU_VK_DIR ||
+            kind == VPROC_GPU_VK_ICD_DIR ||
+            kind == VPROC_GPU_LIB_DIR ||
+            kind == VPROC_VDRM_DEV_DRI_DIR ||
+            kind == VPROC_VDRM_SYS_DEV_DIR ||
+            kind == VPROC_VDRM_SYS_DEV_CHAR_DIR ||
+            kind == VPROC_VDRM_SYS_CLASS_DRM_DIR ||
+            kind == VPROC_VDRM_SYS_PCI_BUS_DIR ||
+            kind == VPROC_VDRM_SYS_PCI_ROOT_DIR ||
+            kind == VPROC_VDRM_SYS_PCI_DEV_DIR ||
+            kind == VPROC_VDRM_SYS_PCI_DRM_DIR ||
+            kind == VPROC_VDRM_SYS_PCI_REND_DIR) ? 1 : 0;
+}
+
 static int vproc_is_virtual_dir(vproc_kind_t kind) {
     return (vproc_is_cgroup_dir(kind) ||
-            vproc_is_host_virtual_dir(kind)) ? 1 : 0;
+            vproc_is_host_virtual_dir(kind) ||
+            vproc_is_gpu_dir(kind) ||
+            kind == VPROC_SELF_NS_DIR) ? 1 : 0;
 }
 
 static int vproc_is_tracked_fd_kind(vproc_kind_t kind) {
     return (vproc_is_virtual_dir(kind) ||
             kind == VPROC_DEV_FULL ||
-            kind == VPROC_PROC_STAT) ? 1 : 0;
+            kind == VPROC_PROC_STAT ||
+            kind == VPROC_SELF_FD_DIR ||
+            kind == VPROC_SELF_UID_MAP ||
+            kind == VPROC_SELF_GID_MAP ||
+            kind == VPROC_SELF_SETGROUPS ||
+            kind == VPROC_SELF_NS_FD ||
+            kind == VPROC_OOM_SCORE_ADJ ||
+            kind == VPROC_OOM_ADJ) ? 1 : 0;
 }
 
 static int vproc_is_cgroup_file(vproc_kind_t kind) {
@@ -1673,7 +2294,7 @@ _Static_assert(VPROC_STAT_SIZE_MAX <= sizeof(((ulexec_scratch_t *)0)->misc),
  * (64 * 999,999,999,999) are hard bounds. A 20-digit bound would not fit:
  * 64 * 65 + 64 + 84 = 4368 B > 4096 B. */
 static size_t measure_proc_stat_size(void) {
-    int ncpus = detect_cpu_count();
+    int ncpus = vproc_effective_ncpus();
     size_t total = VPROC_STAT_AGG_LINE_MAX + VPROC_STAT_TAIL_MAX;
     for (int i = 0; i < ncpus; i++) {
         total += VPROC_STAT_CORE_LINE_MAX;
@@ -1689,7 +2310,7 @@ static __attribute__((noinline)) long synth_proc_stat(int flags) {
 
     char  *out = sc->misc;
     size_t cap = sizeof(sc->misc);
-    int    ncpus = detect_cpu_count();
+    int    ncpus = vproc_effective_ncpus();
     if (ncpus > VPROC_STAT_MAX_CORES) {
         ncpus = VPROC_STAT_MAX_CORES;
     }
@@ -1783,6 +2404,7 @@ static __attribute__((noinline)) long synth_proc_stat(int flags) {
         sum_idle += idle_j;
     }
     s_stat_have_last = 1;
+    vproc_loadavg_update(sum_busy, sum_idle, now_ms, ncpus);
 
     size_t pos = 0;
     buf_append_str(out, cap, &pos, "cpu  ");
@@ -1804,7 +2426,7 @@ static __attribute__((noinline)) long synth_proc_stat(int flags) {
 }
 
 static size_t format_sys_cpu_range(char *buf, size_t cap) {
-    int ncpus = detect_cpu_count();
+    int ncpus = vproc_effective_ncpus();
     size_t pos = 0;
     if (ncpus <= 1) {
         buf_append_bytes(buf, cap, &pos, "0\n", 2U);
@@ -1814,6 +2436,312 @@ static size_t format_sys_cpu_range(char *buf, size_t cap) {
         buf_append_bytes(buf, cap, &pos, "\n", 1U);
     }
     return pos;
+}
+
+/* Wave 3A #27: Filter host /proc/stat to lmkd_fake_cpus cores when readable
+ * (desktop Linux / permissive Android); falls back to synth_proc_stat() when
+ * SELinux returns EACCES (Android). */
+static __attribute__((noinline)) long synth_proc_stat_or_filtered(int flags) {
+    if (g_state.lmkd_fake_cpus == 0U) {
+        return synth_proc_stat(flags);
+    }
+    long hfd = raw_syscall(U_NR_openat, U_AT_FDCWD,
+                           (long)(uintptr_t)"/proc/stat",
+                           U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (hfd < 0) {
+        return synth_proc_stat(flags);
+    }
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+        return -U_ENOMEM;
+    }
+    /* Read host /proc/stat line-by-line into sc->misc (capped to sizeof(sc->misc)). */
+    char   *in_buf = sc->path_a;
+    char   *out    = sc->misc;
+    size_t  out_cap = sizeof(sc->misc);
+    size_t  out_pos = 0U;
+    size_t  in_len  = 0U;
+    uint32_t max_c  = g_state.lmkd_fake_cpus;
+    int eof = 0;
+    while (!eof) {
+        if (in_len < sizeof(sc->path_a)) {
+            long nr = raw_syscall(U_NR_read, hfd,
+                                  (long)(uintptr_t)(in_buf + in_len),
+                                  (long)(sizeof(sc->path_a) - in_len), 0, 0, 0);
+            if (nr == -U_EINTR) continue;
+            if (nr <= 0) {
+                eof = 1;
+            } else {
+                in_len += (size_t)nr;
+            }
+        }
+        size_t consumed = 0U;
+        while (consumed < in_len) {
+            size_t nl = consumed;
+            while (nl < in_len && in_buf[nl] != '\n') nl++;
+            if (nl == in_len && !eof && in_len < sizeof(sc->path_a)) {
+                break;
+            }
+            size_t llen = (nl < in_len) ? (nl - consumed + 1U) : (in_len - consumed);
+            const char *line = in_buf + consumed;
+            int keep = 1;
+            if (llen >= 4U && line[0] == 'c' && line[1] == 'p' && line[2] == 'u' &&
+                line[3] >= '0' && line[3] <= '9') {
+                uint32_t cid = 0U;
+                size_t k = 3U;
+                while (k < llen && line[k] >= '0' && line[k] <= '9') {
+                    if (cid < 10000U) cid = cid * 10U + (uint32_t)(line[k] - '0');
+                    k++;
+                }
+                if (cid >= max_c) {
+                    keep = 0;
+                }
+            }
+            if (keep && out_pos < out_cap) {
+                size_t cp = (llen <= out_cap - out_pos) ? llen : (out_cap - out_pos);
+                u_memcpy(out + out_pos, line, cp);
+                out_pos += cp;
+            }
+            consumed += llen;
+        }
+        if (consumed > 0U && consumed < in_len) {
+            u_memmove(in_buf, in_buf + consumed, in_len - consumed);
+            in_len -= consumed;
+        } else if (consumed >= in_len) {
+            in_len = 0U;
+        }
+    }
+    raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+    long rfd = create_memfd_with_content("stat", out, out_pos, flags);
+    ulexec_release_scratch(sc);
+    return rfd;
+}
+
+static int vproc_meminfo_should_scale_key(const char *line, size_t klen) {
+    static const char *const keys[] = {
+        "MemFree:", "MemAvailable:", "Buffers:", "Cached:", "SwapCached:",
+        "Active:", "Inactive:", "Active(anon):", "Inactive(anon):",
+        "Active(file):", "Inactive(file):", "Shmem:", "Slab:",
+        "SReclaimable:", "SUnreclaim:", "Committed_AS:", "CommitLimit:"
+    };
+    for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        size_t kl = u_strlen(keys[i]);
+        if (klen == kl && u_memcmp(line, keys[i], kl) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void vproc_append_meminfo_line(
+    char *out, size_t cap, size_t *pos, const char *key, size_t klen, uint64_t kb
+) {
+    char num[32];
+    size_t nlen = 0U;
+    buf_append_u64(num, sizeof(num), &nlen, kb);
+    buf_append_bytes(out, cap, pos, key, klen);
+    size_t pad = (klen + nlen < 24U) ? (24U - klen - nlen) : 1U;
+    for (size_t i = 0U; i < pad; i++) {
+        buf_append_bytes(out, cap, pos, " ", 1U);
+    }
+    buf_append_bytes(out, cap, pos, num, nlen);
+    buf_append_str(out, cap, pos, " kB\n");
+}
+
+/* Wave 3A #27: Virtual /proc/meminfo scaled cleanly to g_state.lmkd_fake_ram. */
+static __attribute__((noinline)) long synth_proc_meminfo(int flags) {
+    uint64_t fake_kb = g_state.lmkd_fake_ram / 1024ULL;
+    if (fake_kb < 4096ULL) {
+        fake_kb = 4096ULL;
+    }
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        return -U_ENOMEM;
+    }
+    char  *in_buf  = sc->path_a;
+    char  *out     = sc->misc;
+    size_t out_cap = sizeof(sc->misc);
+    size_t out_pos = 0U;
+
+    long hfd = raw_syscall(U_NR_openat, U_AT_FDCWD,
+                           (long)(uintptr_t)"/proc/meminfo",
+                           U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (hfd < 0) {
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "MemTotal:", 9U, fake_kb);
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "MemFree:", 8U, fake_kb / 2ULL);
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "MemAvailable:", 13U, (fake_kb * 3ULL) / 4ULL);
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "Buffers:", 8U, fake_kb / 16ULL);
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "Cached:", 7U, fake_kb / 8ULL);
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "SwapTotal:", 10U, 0ULL);
+        vproc_append_meminfo_line(out, out_cap, &out_pos, "SwapFree:", 9U, 0ULL);
+        long rfd = create_memfd_with_content("meminfo", out, out_pos, flags);
+        ulexec_release_scratch(sc);
+        return rfd;
+    }
+
+    size_t in_len = 0U;
+    int eof = 0;
+    uint64_t host_total_kb = 0ULL;
+    uint64_t scaled_free_kb = 0ULL;
+    while (!eof) {
+        if (in_len < sizeof(sc->path_a)) {
+            long nr = raw_syscall(U_NR_read, hfd,
+                                  (long)(uintptr_t)(in_buf + in_len),
+                                  (long)(sizeof(sc->path_a) - in_len), 0, 0, 0);
+            if (nr == -U_EINTR) continue;
+            if (nr <= 0) {
+                eof = 1;
+            } else {
+                in_len += (size_t)nr;
+            }
+        }
+        size_t consumed = 0U;
+        while (consumed < in_len) {
+            size_t nl = consumed;
+            while (nl < in_len && in_buf[nl] != '\n') nl++;
+            if (nl == in_len && !eof && in_len < sizeof(sc->path_a)) {
+                break;
+            }
+            size_t llen = (nl < in_len) ? (nl - consumed + 1U) : (in_len - consumed);
+            const char *line = in_buf + consumed;
+            size_t colon = 0U;
+            while (colon < llen && line[colon] != ':') colon++;
+            if (colon < llen && line[colon] == ':') {
+                size_t klen = colon + 1U;
+                const char *vp = line + klen;
+                const char *vend = line + llen;
+                while (vp < vend && (*vp == ' ' || *vp == '\t')) vp++;
+                uint64_t val = 0ULL;
+                int has_num = 0;
+                while (vp < vend && *vp >= '0' && *vp <= '9') {
+                    has_num = 1;
+                    if (val < (UINT64_MAX / 10ULL)) {
+                        val = val * 10ULL + (uint64_t)(*vp - '0');
+                    }
+                    vp++;
+                }
+                if (has_num && klen == 9U && u_memcmp(line, "MemTotal:", 9U) == 0) {
+                    host_total_kb = val;
+                    vproc_append_meminfo_line(out, out_cap, &out_pos, "MemTotal:", 9U, fake_kb);
+                    consumed += llen;
+                    continue;
+                }
+                if (has_num && vproc_meminfo_should_scale_key(line, klen)) {
+                    uint64_t nv = val;
+                    if (host_total_kb > 0ULL && val > 0ULL) {
+                        /* Overflow-safe proportional scale (val <= 10^9 kB). */
+                        if (val <= 0xFFFFFFFFULL && fake_kb <= 0xFFFFFFFFULL) {
+                            nv = (val * fake_kb) / host_total_kb;
+                        } else {
+                            nv = (val / 1024ULL) * fake_kb / (host_total_kb / 1024ULL + 1ULL);
+                        }
+                        if (nv == 0ULL) nv = 1ULL;
+                    }
+                    if (nv > fake_kb) nv = fake_kb;
+                    if (klen == 8U && u_memcmp(line, "MemFree:", 8U) == 0) {
+                        scaled_free_kb = nv;
+                    } else if (klen == 13U && u_memcmp(line, "MemAvailable:", 13U) == 0) {
+                        if (nv < scaled_free_kb) nv = scaled_free_kb;
+                    }
+                    vproc_append_meminfo_line(out, out_cap, &out_pos, line, klen, nv);
+                    consumed += llen;
+                    continue;
+                }
+            }
+            buf_append_bytes(out, out_cap, &out_pos, line, llen);
+            consumed += llen;
+        }
+        if (consumed > 0U && consumed < in_len) {
+            u_memmove(in_buf, in_buf + consumed, in_len - consumed);
+            in_len -= consumed;
+        } else if (consumed >= in_len) {
+            in_len = 0U;
+        }
+    }
+    raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+    long rfd = create_memfd_with_content("meminfo", out, out_pos, flags);
+    ulexec_release_scratch(sc);
+    return rfd;
+}
+
+/* Wave 3A #27: Virtual /proc/cpuinfo capped to g_state.lmkd_fake_cpus processor blocks. */
+static __attribute__((noinline)) long synth_proc_cpuinfo(int flags) {
+    uint32_t max_c = g_state.lmkd_fake_cpus;
+    if (max_c == 0U) {
+        max_c = 1U;
+    }
+    long hfd = raw_syscall(U_NR_openat, U_AT_FDCWD,
+                           (long)(uintptr_t)"/proc/cpuinfo",
+                           U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (hfd < 0) {
+        return hfd;
+    }
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+        return -U_ENOMEM;
+    }
+    char  *in_buf  = sc->path_a;
+    char  *out     = sc->misc;
+    size_t out_cap = sizeof(sc->misc);
+    size_t out_pos = 0U;
+    size_t in_len  = 0U;
+    uint32_t seen  = 0U;
+    int skipping   = 0;
+    int eof        = 0;
+
+    while (!eof) {
+        if (in_len < sizeof(sc->path_a)) {
+            long nr = raw_syscall(U_NR_read, hfd,
+                                  (long)(uintptr_t)(in_buf + in_len),
+                                  (long)(sizeof(sc->path_a) - in_len), 0, 0, 0);
+            if (nr == -U_EINTR) continue;
+            if (nr <= 0) {
+                eof = 1;
+            } else {
+                in_len += (size_t)nr;
+            }
+        }
+        size_t consumed = 0U;
+        while (consumed < in_len) {
+            size_t nl = consumed;
+            while (nl < in_len && in_buf[nl] != '\n') nl++;
+            if (nl == in_len && !eof && in_len < sizeof(sc->path_a)) {
+                break;
+            }
+            size_t llen = (nl < in_len) ? (nl - consumed + 1U) : (in_len - consumed);
+            const char *line = in_buf + consumed;
+            if (llen >= 9U && u_memcmp(line, "processor", 9U) == 0 &&
+                (line[9] == '\t' || line[9] == ' ' || line[9] == ':')) {
+                if (seen < max_c) {
+                    skipping = 0;
+                    seen++;
+                } else {
+                    skipping = 1;
+                }
+            } else if (skipping &&
+                       ((llen >= 8U && u_memcmp(line, "Hardware", 8U) == 0) ||
+                        (llen >= 8U && u_memcmp(line, "Revision", 8U) == 0) ||
+                        (llen >= 6U && u_memcmp(line, "Serial", 6U) == 0))) {
+                skipping = 0;
+            }
+            if (!skipping) {
+                buf_append_bytes(out, out_cap, &out_pos, line, llen);
+            }
+            consumed += llen;
+        }
+        if (consumed > 0U && consumed < in_len) {
+            u_memmove(in_buf, in_buf + consumed, in_len - consumed);
+            in_len -= consumed;
+        } else if (consumed >= in_len) {
+            in_len = 0U;
+        }
+    }
+    raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+    long rfd = create_memfd_with_content("cpuinfo", out, out_pos, flags);
+    ulexec_release_scratch(sc);
+    return rfd;
 }
 
 static int vproc_str_contains(const char *haystack, const char *needle) {
@@ -2124,11 +3052,17 @@ static void status_emit_cap_line(vproc_outbuf_t *ob, const char *prefix,
     outbuf_write(ob, tmp, pos);
 }
 
-/* Rewrite virtualized Uid/Gid/Groups/Cap* and Pid/Tgid/PPid lines in /proc/self/status. */
+/* Rewrite virtualized Uid/Gid/Groups/Cap* and Pid/Tgid/PPid/NSpid lines in /proc/self/status. */
 static void status_emit_line(vproc_outbuf_t *ob, const char *line, size_t llen,
-                             char *tmp, size_t tmp_cap) {
-    int fake_root = (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) ? 1 : 0;
+                             char *tmp, size_t tmp_cap,
+                             int *io_seen_nspid, int *io_emitted_pid1) {
+    int fake_root = ((g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) ||
+                     (g_state.virt_ns_mask & U_CLONE_NEWUSER)) ? 1 : 0;
     int32_t init_pid = g_state.init_pid;
+
+    if (io_seen_nspid && llen >= 6U && u_memcmp(line, "NSpid:", 6U) == 0) {
+        *io_seen_nspid = 1;
+    }
 
     if (fake_root) {
         if (llen >= 4U && u_memcmp(line, "Uid:", 4U) == 0) {
@@ -2200,7 +3134,9 @@ static void status_emit_line(vproc_outbuf_t *ob, const char *line, size_t llen,
             return;
         }
         if (llen >= 7U && u_memcmp(line, "CapBnd:", 7U) == 0) {
-            outbuf_write_str(ob, "CapBnd:\t000001ffffffffff\n");
+            uint64_t cap_bnd = g_state.virt_cap_bnd_custom
+                               ? g_state.virt_cap_bnd : 0x000001ffffffffffULL;
+            status_emit_cap_line(ob, "CapBnd:\t", cap_bnd, tmp, tmp_cap);
             return;
         }
         if (llen >= 7U && u_memcmp(line, "CapAmb:", 7U) == 0) {
@@ -2214,6 +3150,9 @@ static void status_emit_line(vproc_outbuf_t *ob, const char *line, size_t llen,
         if (llen >= 4U && u_memcmp(line, "Pid:", 4U) == 0 &&
             parse_status_pid_value(line + 4U, llen - 4U, &pv) &&
             pv == (uint64_t)(uint32_t)init_pid) {
+            if (io_emitted_pid1) {
+                *io_emitted_pid1 = 1;
+            }
             outbuf_write_str(ob, "Pid:\t1\n");
             return;
         }
@@ -2227,6 +3166,12 @@ static void status_emit_line(vproc_outbuf_t *ob, const char *line, size_t llen,
             parse_status_pid_value(line + 5U, llen - 5U, &pv) &&
             pv == (uint64_t)(uint32_t)init_pid) {
             outbuf_write_str(ob, "PPid:\t1\n");
+            return;
+        }
+        if (llen >= 6U && u_memcmp(line, "NSpid:", 6U) == 0 &&
+            parse_status_pid_value(line + 6U, llen - 6U, &pv) &&
+            pv == (uint64_t)(uint32_t)init_pid) {
+            outbuf_write_str(ob, "NSpid:\t1\n");
             return;
         }
     }
@@ -2273,6 +3218,8 @@ long synth_proc_stream_core(const char *host_primary, const char *host_fallback,
     char  *line  = sc->path_b;
     size_t llen  = 0U;
     int    line_overflow = 0;
+    int    seen_nspid    = 0;
+    int    emitted_pid1  = 0;
     long   read_err = 0;
     const size_t line_max = sizeof(sc->path_b) - 1U;
 
@@ -2323,7 +3270,8 @@ long synth_proc_stream_core(const char *host_primary, const char *host_fallback,
                         maps_emit_line(&ob, line, llen, sc->path_c, sizeof(sc->path_c),
                                        exe_vpath, exe_uphl_vpath, is_self);
                     } else {
-                        status_emit_line(&ob, line, llen, sc->path_c, sizeof(sc->path_c));
+                        status_emit_line(&ob, line, llen, sc->path_c, sizeof(sc->path_c),
+                                         &seen_nspid, &emitted_pid1);
                     }
                     llen = 0U;
                 }
@@ -2340,8 +3288,15 @@ long synth_proc_stream_core(const char *host_primary, const char *host_fallback,
             maps_emit_line(&ob, line, llen, sc->path_c, sizeof(sc->path_c),
                            exe_vpath, exe_uphl_vpath, is_self);
         } else {
-            status_emit_line(&ob, line, llen, sc->path_c, sizeof(sc->path_c));
+            status_emit_line(&ob, line, llen, sc->path_c, sizeof(sc->path_c),
+                             &seen_nspid, &emitted_pid1);
         }
+    }
+    /* Android kernels built without CONFIG_PID_NS omit NSpid:/NStgid: from
+     * host /proc/<pid>/status; synthesize them when running as virtual PID 1. */
+    if (!is_maps && read_err == 0 && ob.err == 0 &&
+        g_state.init_pid > 1 && emitted_pid1 && !seen_nspid) {
+        outbuf_write_str(&ob, "NStgid:\t1\nNSpid:\t1\n");
     }
 
     outbuf_flush(&ob);
@@ -3039,7 +3994,12 @@ static int vproc_is_standalone_2arg_opt(const char *arg, size_t len) {
            (len == 16U && u_memcmp(arg, "--kernel-release", 16U) == 0) ||
            (len == 5U && u_memcmp(arg, "--env", 5U) == 0) ||
            (len == 10U && u_memcmp(arg, "--hostname", 10U) == 0) ||
-           (len == 7U && u_memcmp(arg, "--upper", 7U) == 0);
+           (len == 7U && u_memcmp(arg, "--upper", 7U) == 0) ||
+           (len == 7U && u_memcmp(arg, "--lower", 7U) == 0) ||
+           (len == 13U && u_memcmp(arg, "--export-diff", 13U) == 0) ||
+           (len == 10U && u_memcmp(arg, "--gpu-sock", 10U) == 0) ||
+           (len == 9U && u_memcmp(arg, "--gpu-lib", 9U) == 0) ||
+           (len == 12U && u_memcmp(arg, "--gpu-vk-icd", 12U) == 0);
 }
 
 static int vproc_is_standalone_1arg_opt(const char *arg, size_t len) {
@@ -3054,13 +4014,22 @@ static int vproc_is_standalone_1arg_opt(const char *arg, size_t len) {
            (len == 10U && u_memcmp(arg, "--keep-env", 10U) == 0) ||
            (len == 9U && u_memcmp(arg, "--verbose", 9U) == 0) ||
            (len == 6U && u_memcmp(arg, "--help", 6U) == 0) ||
+           (len == 11U && u_memcmp(arg, "--ephemeral", 11U) == 0) ||
+           (len == 6U && u_memcmp(arg, "--diff", 6U) == 0) ||
+           (len == 5U && u_memcmp(arg, "--gpu", 5U) == 0) ||
+           (len > 6U && u_memcmp(arg, "--gpu=", 6U) == 0) ||
+           (len > 11U && u_memcmp(arg, "--gpu-sock=", 11U) == 0) ||
+           (len > 10U && u_memcmp(arg, "--gpu-lib=", 10U) == 0) ||
+           (len > 13U && u_memcmp(arg, "--gpu-vk-icd=", 13U) == 0) ||
            (len > 9U && u_memcmp(arg, "--rootfs=", 9U) == 0) ||
            (len > 10U && u_memcmp(arg, "--workdir=", 10U) == 0) ||
            (len > 7U && u_memcmp(arg, "--bind=", 7U) == 0) ||
            (len > 17U && u_memcmp(arg, "--kernel-release=", 17U) == 0) ||
            (len > 11U && u_memcmp(arg, "--hostname=", 11U) == 0) ||
            (len > 6U && u_memcmp(arg, "--env=", 6U) == 0) ||
-           (len > 8U && u_memcmp(arg, "--upper=", 8U) == 0);
+           (len > 8U && u_memcmp(arg, "--upper=", 8U) == 0) ||
+           (len > 8U && u_memcmp(arg, "--lower=", 8U) == 0) ||
+           (len > 14U && u_memcmp(arg, "--export-diff=", 14U) == 0);
 }
 
 /* Resolve another host PID's guest metadata using a 3-tier strategy:
@@ -3776,67 +4745,171 @@ static __attribute__((noinline)) long synth_proc_self_mountinfo(int flags) {
     } else {
         outbuf_write_str(&ob, "1 1 0:1 / / rw,relatime - ext4 rootfs rw\n");
     }
-    outbuf_write_str(&ob, "2 1 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
-    outbuf_write_str(&ob, "3 1 0:5 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
-    outbuf_write_str(&ob, "4 3 0:6 / /dev/shm rw,nosuid,nodev,relatime - tmpfs tmpfs rw\n");
-    outbuf_write_str(&ob, "5 1 0:7 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n");
-
-    uint32_t mc = g_state.cfg.mount_count;
-    if (mc > ULEXEC_MAX_MOUNTS) {
-        mc = ULEXEC_MAX_MOUNTS;
-    }
     uint64_t mnt_id = 6ULL;
     uint64_t minor  = 8ULL;
+    if (!g_state.virt_chroot_active) {
+        outbuf_write_str(&ob, "2 1 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+        outbuf_write_str(&ob, "3 1 0:5 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+        outbuf_write_str(&ob, "4 3 0:6 / /dev/shm rw,nosuid,nodev,relatime - tmpfs tmpfs rw\n");
+        outbuf_write_str(&ob, "5 1 0:7 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n");
 
-    for (uint32_t i = 0U; i < mc && ob.err == 0; i++) {
-        const ulexec_mount_t *m = &g_state.cfg.mounts[i];
-        const char *dst = m->dst;
-        if (dst[0] != '/') {
-            continue;
+        uint32_t mc = g_state.cfg.mount_count;
+        if (mc > ULEXEC_MAX_MOUNTS) {
+            mc = ULEXEC_MAX_MOUNTS;
         }
-        size_t dlen = u_strlen(dst);
-        while (dlen > 1U && dst[dlen - 1U] == '/') {
-            dlen--;
-        }
-        if (dlen == 1U ||
-            (dlen == 5U && u_memcmp(dst, "/proc", 5U) == 0) ||
-            (dlen == 4U && u_memcmp(dst, "/dev", 4U) == 0) ||
-            (dlen == 8U && u_memcmp(dst, "/dev/shm", 8U) == 0) ||
-            (dlen == 4U && u_memcmp(dst, "/sys", 4U) == 0)) {
-            continue;
-        }
-        int dup = 0;
-        for (uint32_t j = 0U; j < i; j++) {
-            const char *pd = g_state.cfg.mounts[j].dst;
-            size_t plen = u_strlen(pd);
-            while (plen > 1U && pd[plen - 1U] == '/') {
-                plen--;
+
+        for (uint32_t i = 0U; i < mc && ob.err == 0; i++) {
+            const ulexec_mount_t *m = &g_state.cfg.mounts[i];
+            const char *dst = m->dst;
+            if (dst[0] != '/') {
+                continue;
             }
-            if (plen == dlen && u_memcmp(pd, dst, dlen) == 0) {
-                dup = 1;
-                break;
+            size_t dlen = u_strlen(dst);
+            while (dlen > 1U && dst[dlen - 1U] == '/') {
+                dlen--;
             }
-        }
-        if (dup) {
-            continue;
-        }
+            if (dlen == 1U ||
+                (dlen == 5U && u_memcmp(dst, "/proc", 5U) == 0) ||
+                (dlen == 4U && u_memcmp(dst, "/dev", 4U) == 0) ||
+                (dlen == 8U && u_memcmp(dst, "/dev/shm", 8U) == 0) ||
+                (dlen == 4U && u_memcmp(dst, "/sys", 4U) == 0)) {
+                continue;
+            }
+            int dup = 0;
+            for (uint32_t j = 0U; j < i; j++) {
+                const char *pd = g_state.cfg.mounts[j].dst;
+                size_t plen = u_strlen(pd);
+                while (plen > 1U && pd[plen - 1U] == '/') {
+                    plen--;
+                }
+                if (plen == dlen && u_memcmp(pd, dst, dlen) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
 
-        size_t elen = mountinfo_escape_path(dst, dlen, sc->path_c, sizeof(sc->path_c));
-        int is_ro = (m->flags & ULEXEC_MOUNT_RO) ? 1 : 0;
+            size_t elen = mountinfo_escape_path(dst, dlen, sc->path_c, sizeof(sc->path_c));
+            int is_ro = (m->flags & ULEXEC_MOUNT_RO) ? 1 : 0;
 
-        outbuf_write_u64(&ob, mnt_id++);
-        outbuf_write_str(&ob, " 1 0:");
-        outbuf_write_u64(&ob, minor++);
-        outbuf_write_str(&ob, " / ");
-        outbuf_write(&ob, sc->path_c, elen);
-        if (is_ro) {
-            outbuf_write_str(&ob, " ro,relatime - ext4 bind ro\n");
-        } else {
-            outbuf_write_str(&ob, " rw,relatime - ext4 bind rw\n");
+            outbuf_write_u64(&ob, mnt_id++);
+            outbuf_write_str(&ob, " 1 0:");
+            outbuf_write_u64(&ob, minor++);
+            outbuf_write_str(&ob, " / ");
+            outbuf_write(&ob, sc->path_c, elen);
+            if (is_ro) {
+                outbuf_write_str(&ob, " ro,relatime - ext4 bind ro\n");
+            } else {
+                outbuf_write_str(&ob, " rw,relatime - ext4 bind rw\n");
+            }
         }
     }
 
     outbuf_flush(&ob);
+    if (ob.err == 0 && vmnt_has_mounts()) {
+        vmnt_emit_proc_mounts(1, (int)out_fd, sc->path_c, sizeof(sc->path_c), &mnt_id, &minor);
+    }
+    ulexec_release_scratch(sc);
+
+    if (ob.err < 0) {
+        raw_syscall(U_NR_close, out_fd, 0, 0, 0, 0, 0);
+        return ob.err;
+    }
+
+    long lr = raw_syscall(U_NR_lseek, out_fd, 0, U_SEEK_SET, 0, 0, 0);
+    if (lr < 0) {
+        raw_syscall(U_NR_close, out_fd, 0, 0, 0, 0, 0);
+        return lr;
+    }
+    return vproc_reopen_memfd_with_flags(out_fd, flags);
+}
+
+static __attribute__((noinline)) long synth_proc_self_mounts(int flags) {
+    long out_fd = create_empty_memfd("mounts", flags | U_O_CLOEXEC);
+    if (out_fd < 0) {
+        return out_fd;
+    }
+
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        raw_syscall(U_NR_close, out_fd, 0, 0, 0, 0, 0);
+        return -U_ENOMEM;
+    }
+
+    vproc_outbuf_t ob;
+    ob.fd  = out_fd;
+    ob.buf = sc->misc;
+    ob.cap = sizeof(sc->misc);
+    ob.len = 0U;
+    ob.err = 0;
+
+    if (vfs_overlay_active()) {
+        outbuf_write_str(&ob, "rootfs / overlay rw,relatime 0 0\n");
+    } else {
+        outbuf_write_str(&ob, "rootfs / ext4 rw,relatime 0 0\n");
+    }
+    if (!g_state.virt_chroot_active) {
+        outbuf_write_str(&ob, "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+        outbuf_write_str(&ob, "devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0\n");
+        outbuf_write_str(&ob, "tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime 0 0\n");
+        outbuf_write_str(&ob, "sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n");
+
+        uint32_t mc = g_state.cfg.mount_count;
+        if (mc > ULEXEC_MAX_MOUNTS) {
+            mc = ULEXEC_MAX_MOUNTS;
+        }
+        for (uint32_t i = 0U; i < mc && ob.err == 0; i++) {
+            const ulexec_mount_t *m = &g_state.cfg.mounts[i];
+            const char *dst = m->dst;
+            if (dst[0] != '/') {
+                continue;
+            }
+            size_t dlen = u_strlen(dst);
+            while (dlen > 1U && dst[dlen - 1U] == '/') {
+                dlen--;
+            }
+            if (dlen == 1U ||
+                (dlen == 5U && u_memcmp(dst, "/proc", 5U) == 0) ||
+                (dlen == 4U && u_memcmp(dst, "/dev", 4U) == 0) ||
+                (dlen == 8U && u_memcmp(dst, "/dev/shm", 8U) == 0) ||
+                (dlen == 4U && u_memcmp(dst, "/sys", 4U) == 0)) {
+                continue;
+            }
+            int dup = 0;
+            for (uint32_t j = 0U; j < i; j++) {
+                const char *pd = g_state.cfg.mounts[j].dst;
+                size_t plen = u_strlen(pd);
+                while (plen > 1U && pd[plen - 1U] == '/') {
+                    plen--;
+                }
+                if (plen == dlen && u_memcmp(pd, dst, dlen) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+
+            size_t elen = mountinfo_escape_path(dst, dlen, sc->path_c, sizeof(sc->path_c));
+            int is_ro = (m->flags & ULEXEC_MOUNT_RO) ? 1 : 0;
+            outbuf_write_str(&ob, "bind ");
+            outbuf_write(&ob, sc->path_c, elen);
+            if (is_ro) {
+                outbuf_write_str(&ob, " ext4 ro,relatime 0 0\n");
+            } else {
+                outbuf_write_str(&ob, " ext4 rw,relatime 0 0\n");
+            }
+        }
+    }
+
+    outbuf_flush(&ob);
+    if (ob.err == 0 && vmnt_has_mounts()) {
+        uint64_t dummy_id = 6ULL, dummy_min = 8ULL;
+        vmnt_emit_proc_mounts(0, (int)out_fd, sc->path_c, sizeof(sc->path_c), &dummy_id, &dummy_min);
+    }
     ulexec_release_scratch(sc);
 
     if (ob.err < 0) {
@@ -3859,12 +4932,16 @@ static size_t vproc_synth_size(vproc_kind_t kind) {
     case VPROC_SELF_AUXV:            return g_guest_auxv_len;
     case VPROC_SELF_MAPS:
     case VPROC_SELF_STATUS:
-    case VPROC_SELF_MOUNTINFO:       return 0U;
+    case VPROC_SELF_MOUNTINFO:
+    case VPROC_SELF_MOUNTS:          return 0U;
     case VPROC_SELF_CGROUP:          return sizeof(k_proc_cg) - 1U;
     case VPROC_PROC_STAT:            return measure_proc_stat_size();
     case VPROC_PROC_UPTIME:          return format_proc_uptime(tmp, sizeof(tmp));
     case VPROC_PROC_LOADAVG:         return format_proc_loadavg(tmp, sizeof(tmp));
     case VPROC_PROC_NET_TCP:         return sizeof(k_tcp_hdr) - 1U;
+    case VPROC_PROC_NET_DEV:         return sizeof(k_net_dev) - 1U;
+    case VPROC_PROC_FILESYSTEMS:     return sizeof(k_filesystems) - 1U;
+    case VPROC_PROC_DISKSTATS:       return 0U;
     case VPROC_PROC_PID_MAX:         return sizeof(k_pid_max) - 1U;
     case VPROC_SYS_CPU_ONLINE:
     case VPROC_SYS_CPU_PRESENT:
@@ -3880,7 +4957,20 @@ static size_t vproc_synth_size(vproc_kind_t kind) {
     case VPROC_SYS_BUS_DIR:
     case VPROC_SYS_BUS_PCI_DIR:
     case VPROC_SYS_BUS_PCI_DEVICES_DIR:
+    case VPROC_SYS_CLASS_DIR:
+    case VPROC_SYS_CLASS_THERMAL_DIR:
+    case VPROC_SYS_CLASS_HWMON_DIR:
+    case VPROC_SYS_CLASS_POWER_SUPPLY_DIR:
+    case VPROC_SYS_DEVICES_DIR:
+    case VPROC_SYS_DEVICES_SYSTEM_DIR:
+    case VPROC_SYS_DEVICES_VIRTUAL_DIR:
+    case VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR:
+    case VPROC_SYS_CLASS_NET_DIR:
+    case VPROC_SYS_BLOCK_DIR:
     case VPROC_PROC_BUS_PCI_DEVICES: return 0U;
+    case VPROC_SYS_NET_STAT_ZERO:    return 2U;
+    case VPROC_SYS_NET_ADDR:         return 18U;
+    case VPROC_SYS_BLOCK_STAT:       return 22U;
     case VPROC_CGROUP_CONTROLLERS:   return sizeof(k_cg_ctrl) - 1U;
     case VPROC_CGROUP_MEM_MAX:       return format_cg_mem_max(tmp, sizeof(tmp));
     case VPROC_CGROUP_MEM_V1_LIMIT:  return format_cg_mem_v1_limit(tmp, sizeof(tmp));
@@ -3890,6 +4980,8 @@ static size_t vproc_synth_size(vproc_kind_t kind) {
     case VPROC_CGROUP_CPU_V1_PERIOD: return sizeof(k_cg_period) - 1U;
     case VPROC_CGROUP_PIDS_MAX:
     case VPROC_CGROUP_PIDS_V1_MAX:   return format_cg_pids_max(tmp, sizeof(tmp));
+    case VPROC_GPU_EGL_JSON:         return sizeof(k_gpu_egl_json) - 1U;
+    case VPROC_GPU_VK_JSON:          return sizeof(k_gpu_vk_json) - 1U;
     default:                         return 0U;
     }
 }
@@ -3900,11 +4992,27 @@ static int vproc_always_synth_stat(vproc_kind_t kind) {
         kind == VPROC_SELF_MAPS ||
         kind == VPROC_SELF_STATUS ||
         kind == VPROC_SELF_MOUNTINFO ||
+        kind == VPROC_SELF_MOUNTS ||
+        kind == VPROC_SELF_UID_MAP ||
+        kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS ||
+        kind == VPROC_SELF_NS_DIR ||
+        kind == VPROC_GPU_EGL_JSON ||
+        kind == VPROC_GPU_VK_JSON ||
+        vproc_is_gpu_dir(kind) ||
         vproc_is_cgroup_dir(kind) ||
         vproc_is_cgroup_file(kind)) {
         return 1;
     }
     if (kind == VPROC_SELF_CGROUP && vproc_should_synth_cgroup()) {
+        return 1;
+    }
+    if (kind == VPROC_PROC_MEMINFO || kind == VPROC_PROC_CPUINFO) {
+        return 1;
+    }
+    if (g_state.lmkd_fake_cpus > 0U &&
+        (kind == VPROC_SYS_CPU_ONLINE || kind == VPROC_SYS_CPU_PRESENT ||
+         kind == VPROC_SYS_CPU_POSSIBLE || kind == VPROC_PROC_STAT)) {
         return 1;
     }
     return 0;
@@ -4080,13 +5188,17 @@ long vproc_track_stat_fd(long fd, int flags) {
     if (fd < 0 || (flags & U_O_PATH)) {
         return fd;
     }
+    if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+        return -U_EMFILE;
+    }
     int cloexec = (flags & U_O_CLOEXEC) ? 1 : 0;
     long rfd = vproc_relocate_cg_fd(fd, cloexec);
-    if (rfd < (long)ULEXEC_CG_FD_BASE || rfd > (long)ULEXEC_CG_FD_END) {
+    if (!ulexec_is_cg_fd((int)rfd)) {
         vproc_reap_stale_cg_dirs();
         rfd = vproc_relocate_cg_fd(rfd, cloexec);
     }
-    if (rfd < (long)ULEXEC_CG_FD_BASE || rfd > (long)ULEXEC_CG_FD_END) {
+    if (!ulexec_is_cg_fd((int)rfd)) {
         return rfd;
     }
     vproc_stat_t st;
@@ -4170,12 +5282,348 @@ long vproc_alloc_virtual_dirfd(vproc_kind_t kind, int flags) {
     if (fd < 0) {
         return fd;
     }
+    if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+        return -U_EMFILE;
+    }
     fd = vproc_relocate_cg_fd(fd, cloexec);
-    if (fd < (long)ULEXEC_CG_FD_BASE || fd > (long)ULEXEC_CG_FD_END) {
+    if (!ulexec_is_cg_fd((int)fd)) {
         vproc_reap_stale_cg_dirs();
         fd = vproc_relocate_cg_fd(fd, cloexec);
     }
     return vproc_register_tracked_fd(fd, kind, is_opath, 0, -1);
+}
+
+/* Outlined /proc/self/limits virtualizer using a scratch slot so vproc_try_open()
+ * stays tiny-stack safe for small-stack threads (e.g. LSan StopTheWorld tracer). */
+static __attribute__((noinline)) long vproc_open_self_limits(int flags) {
+    if (flags & U_O_DIRECTORY) {
+        return -U_ENOTDIR;
+    }
+    if (!(flags & U_O_PATH)) {
+        if ((flags & U_O_ACCMODE) != U_O_RDONLY || (flags & U_O_TRUNC)) {
+            return -U_EACCES;
+        }
+        if ((flags & (U_O_CREAT | U_O_EXCL)) == (U_O_CREAT | U_O_EXCL)) {
+            return -U_EEXIST;
+        }
+    }
+    long hfd = try_host_open("/proc/self/limits", U_O_RDONLY | U_O_CLOEXEC);
+    if (hfd < 0) {
+        return hfd;
+    }
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+        return -U_ENOMEM;
+    }
+    char *inbuf  = sc->path_a;
+    char *outbuf = sc->path_b;
+    size_t in_len = 0U;
+    while (in_len + 1U < sizeof(sc->path_a)) {
+        long nr = raw_syscall(U_NR_read, hfd,
+                              (long)(uintptr_t)(inbuf + in_len),
+                              (long)(sizeof(sc->path_a) - 1U - in_len), 0, 0, 0);
+        if (nr <= 0) {
+            break;
+        }
+        in_len += (size_t)nr;
+    }
+    raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+    inbuf[in_len] = '\0';
+
+    size_t opos = 0U;
+    size_t i = 0U;
+    while (i < in_len) {
+        size_t ls = i;
+        while (i < in_len && inbuf[i] != '\n') {
+            i++;
+        }
+        size_t le = (i < in_len) ? (i + 1U) : i;
+        i = le;
+        size_t llen = le - ls;
+        if (llen >= 14U && u_memcmp(inbuf + ls, "Max open files", 14U) == 0) {
+            char s_cur[24];
+            char s_max[24];
+            if (g_state.virt_nofile_cur == U_RLIM64_INFINITY) {
+                u_strcpy_safe(s_cur, sizeof(s_cur), "unlimited");
+            } else {
+                u_fmt_u64(g_state.virt_nofile_cur, s_cur, sizeof(s_cur));
+            }
+            if (g_state.virt_nofile_max == U_RLIM64_INFINITY) {
+                u_strcpy_safe(s_max, sizeof(s_max), "unlimited");
+            } else {
+                u_fmt_u64(g_state.virt_nofile_max, s_max, sizeof(s_max));
+            }
+            buf_append_str(outbuf, sizeof(sc->path_b), &opos, "Max open files            ");
+            buf_append_str(outbuf, sizeof(sc->path_b), &opos, s_cur);
+            size_t cl = u_strlen(s_cur);
+            for (size_t sp = cl; sp < 21U; sp++) {
+                buf_append_bytes(outbuf, sizeof(sc->path_b), &opos, " ", 1U);
+            }
+            buf_append_str(outbuf, sizeof(sc->path_b), &opos, s_max);
+            size_t ml = u_strlen(s_max);
+            for (size_t sp = ml; sp < 21U; sp++) {
+                buf_append_bytes(outbuf, sizeof(sc->path_b), &opos, " ", 1U);
+            }
+            buf_append_str(outbuf, sizeof(sc->path_b), &opos, "files     \n");
+        } else {
+            buf_append_bytes(outbuf, sizeof(sc->path_b), &opos, inbuf + ls, llen);
+        }
+    }
+    long out_fd = create_memfd_with_content("limits", outbuf, opos, flags);
+    ulexec_release_scratch(sc);
+    return out_fd;
+}
+
+/* =========================================================================
+ * Wave 2 #8: Virtual /proc/self/{uid_map,gid_map,setgroups,ns} & /proc/sys
+ * ========================================================================= */
+
+static int vproc_match_self_ns_link(
+    const char  *vpath,
+    int         *out_idx,
+    const char **out_prefix,
+    uint32_t    *out_flag
+) {
+    if (!vpath || vpath[0] != '/' || vpath[1] != 'p') {
+        return 0;
+    }
+    if (g_state.virt_pid_ns_pending) {
+        sigsys_check_pid_ns_adopt();
+    }
+    const char *rest = NULL;
+    if (!is_proc_self_target(vpath, &rest)) {
+        return 0;
+    }
+    if (u_strncmp(rest, "ns/", 3U) != 0) {
+        return 0;
+    }
+    return vproc_parse_ns_name(rest + 3U, out_idx, out_prefix, out_flag);
+}
+
+static size_t vproc_format_ns_link_str(int idx, const char *prefix, char *buf, size_t cap) {
+    size_t pos = 0U;
+    buf_append_str(buf, cap, &pos, prefix);
+    buf_append_str(buf, cap, &pos, ":[");
+    buf_append_u64(buf, cap, &pos, vproc_ns_virt_ino(idx));
+    buf_append_bytes(buf, cap, &pos, "]", 1U);
+    return pos;
+}
+
+static size_t vproc_format_id_map(int is_gid, char *buf, size_t cap) {
+    size_t pos = 0U;
+    uint32_t id_in  = 0U;
+    uint32_t id_out = 0U;
+    uint32_t id_len = 0xffffffffU;
+    if (g_state.virt_ns_mask & U_CLONE_NEWUSER) {
+        int is_set = is_gid ? g_state.virt_gid_map_set : g_state.virt_uid_map_set;
+        if (!is_set) {
+            return 0U; /* Unmapped new user namespace reads as empty */
+        }
+        id_in  = is_gid ? g_state.virt_gid_map_in  : g_state.virt_uid_map_in;
+        id_out = is_gid ? g_state.virt_gid_map_out : g_state.virt_uid_map_out;
+        id_len = is_gid ? g_state.virt_gid_map_len : g_state.virt_uid_map_len;
+    }
+    uint32_t vals[3] = { id_in, id_out, id_len };
+    for (int i = 0; i < 3; i++) {
+        char num[16];
+        u_fmt_uint(vals[i], num, sizeof(num));
+        size_t nl = u_strlen(num);
+        if (i > 0) {
+            buf_append_bytes(buf, cap, &pos, " ", 1U);
+        }
+        for (size_t sp = nl; sp < 10U; sp++) {
+            buf_append_bytes(buf, cap, &pos, " ", 1U);
+        }
+        buf_append_bytes(buf, cap, &pos, num, nl);
+    }
+    buf_append_bytes(buf, cap, &pos, "\n", 1U);
+    return pos;
+}
+
+static void vproc_fill_ns_stat(void *statbuf, int idx, int nofollow, size_t link_len) {
+    vproc_stat_t *st = (vproc_stat_t *)statbuf;
+    u_memset(st, 0, sizeof(*st));
+    uint32_t uid = 0, gid = 0;
+    vproc_get_uid_gid(&uid, &gid);
+    int64_t now = vproc_now_sec();
+    uint64_t ino = nofollow ? (0x70001000ULL + (uint64_t)(unsigned int)idx)
+                            : vproc_ns_virt_ino(idx);
+    st->st_dev     = nofollow ? 0x0005U : 0x0004U;
+    st->st_ino     = ino;
+    st->st_mode    = nofollow ? (U_S_IFLNK | 0777U) : (U_S_IFREG | 0444U);
+    st->st_nlink   = 1U;
+    st->st_uid     = uid;
+    st->st_gid     = gid;
+    st->st_size    = nofollow ? (int64_t)link_len : 0;
+    st->st_blksize = 4096;
+#if defined(__arm__)
+    st->__st_ino   = (uint32_t)ino;
+    st->st_atime   = (uint32_t)now;
+    st->st_mtime   = (uint32_t)now;
+    st->st_ctime   = (uint32_t)now;
+#else
+    st->st_atime   = now;
+    st->st_mtime   = now;
+    st->st_ctime   = now;
+#endif
+}
+
+static void vproc_fill_ns_statx(void *statxbuf, unsigned int mask, int idx,
+                                int nofollow, size_t link_len) {
+    u_statx_t *sx = (u_statx_t *)statxbuf;
+    u_memset(sx, 0, sizeof(*sx));
+    uint32_t uid = 0, gid = 0;
+    vproc_get_uid_gid(&uid, &gid);
+    int64_t now = vproc_now_sec();
+    uint64_t ino = nofollow ? (0x70001000ULL + (uint64_t)(unsigned int)idx)
+                            : vproc_ns_virt_ino(idx);
+    sx->stx_mask         = (mask & U_STATX_BASIC_STATS) ? (mask & U_STATX_BASIC_STATS)
+                                                        : U_STATX_BASIC_STATS;
+    sx->stx_blksize      = 4096U;
+    sx->stx_nlink        = 1U;
+    sx->stx_uid          = uid;
+    sx->stx_gid          = gid;
+    sx->stx_mode         = (uint16_t)(nofollow ? (U_S_IFLNK | 0777U) : (U_S_IFREG | 0444U));
+    sx->stx_ino          = ino;
+    sx->stx_size         = nofollow ? (uint64_t)link_len : 0ULL;
+    sx->stx_atime.tv_sec = now;
+    sx->stx_mtime.tv_sec = now;
+    sx->stx_ctime.tv_sec = now;
+    sx->stx_dev_minor    = nofollow ? 0x05U : 0x04U;
+}
+
+static int vproc_build_host_ns_path(const char *vpath, char *out, size_t cap) {
+    const char *rest = NULL;
+    if (!is_proc_self_target(vpath, &rest) || u_strncmp(rest, "ns/", 3U) != 0) {
+        return 0;
+    }
+    if (cap < 2U) {
+        return 0;
+    }
+    size_t pos = 0U;
+    buf_append_str(out, cap - 1U, &pos, "/proc/self/ns/");
+    buf_append_str(out, cap - 1U, &pos, rest + 3U);
+    out[pos] = '\0';
+    return 1;
+}
+
+int vproc_try_readlink_ns(const char *vpath, long buf_ptr, long bufsz, long *out_ret) {
+    if ((g_state.gpu_enabled & 12U) != 0U && vpath && vdrm_try_readlink(vpath, buf_ptr, bufsz, out_ret)) {
+        return 1;
+    }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts() && vpath) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
+    int idx = 0;
+    const char *prefix = NULL;
+    if (!(g_state.cfg.flags & ULEXEC_FLAG_VPROC) ||
+        !vproc_match_self_ns_link(vpath, &idx, &prefix, NULL)) {
+        return 0;
+    }
+    if (buf_ptr == 0) {
+        *out_ret = -U_EFAULT;
+        return 1;
+    }
+    if (bufsz <= 0) {
+        *out_ret = -U_EINVAL;
+        return 1;
+    }
+    if (vproc_ns_gen_for_idx(idx) == 0U) {
+        char host_p[48];
+        if (vproc_build_host_ns_path(vpath, host_p, sizeof(host_p))) {
+            long hr = raw_syscall(U_NR_readlinkat, U_AT_FDCWD, (long)(uintptr_t)host_p,
+                                  buf_ptr, bufsz, 0, 0);
+            if (hr >= 0) {
+                *out_ret = hr;
+                return 1;
+            }
+        }
+    }
+    char link_str[64];
+    size_t llen = vproc_format_ns_link_str(idx, prefix, link_str, sizeof(link_str));
+    size_t cp = (llen < (size_t)bufsz) ? llen : (size_t)bufsz;
+    u_memcpy((void *)(uintptr_t)buf_ptr, link_str, cp);
+    *out_ret = (long)cp;
+    return 1;
+}
+
+long vproc_try_stat_ns(const char *vpath, int nofollow, void *statbuf) {
+    if ((g_state.gpu_enabled & 12U) != 0U && vpath) {
+        long vr = vdrm_try_stat(vpath, nofollow, statbuf);
+        if (vr != -U_ENOENT) {
+            return vr;
+        }
+    }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts() && vpath) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
+    int idx = 0;
+    const char *prefix = NULL;
+    if (!(g_state.cfg.flags & ULEXEC_FLAG_VPROC) ||
+        !vproc_match_self_ns_link(vpath, &idx, &prefix, NULL)) {
+        return -U_ENOENT;
+    }
+    if (!statbuf) {
+        return -U_EFAULT;
+    }
+    if (vproc_ns_gen_for_idx(idx) == 0U) {
+        char host_p[48];
+        if (vproc_build_host_ns_path(vpath, host_p, sizeof(host_p))) {
+            long hr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)host_p,
+                                  (long)(uintptr_t)statbuf,
+                                  nofollow ? (long)U_AT_SYMLINK_NOFOLLOW : 0L, 0, 0);
+            if (hr == 0) {
+                return 0;
+            }
+        }
+    }
+    char link_str[64];
+    size_t llen = vproc_format_ns_link_str(idx, prefix, link_str, sizeof(link_str));
+    vproc_fill_ns_stat(statbuf, idx, nofollow, llen);
+    return 0;
+}
+
+long vproc_try_statx_ns(const char *vpath, int nofollow, unsigned int mask, void *statxbuf) {
+    if ((g_state.gpu_enabled & 12U) != 0U && vpath) {
+        long vr = vdrm_try_statx(vpath, nofollow, mask, statxbuf);
+        if (vr != -U_ENOENT) {
+            return vr;
+        }
+    }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts() && vpath) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
+    int idx = 0;
+    const char *prefix = NULL;
+    if (!(g_state.cfg.flags & ULEXEC_FLAG_VPROC) ||
+        !vproc_match_self_ns_link(vpath, &idx, &prefix, NULL)) {
+        return -U_ENOENT;
+    }
+    if (!statxbuf) {
+        return -U_EFAULT;
+    }
+    if (vproc_ns_gen_for_idx(idx) == 0U) {
+        char host_p[48];
+        if (vproc_build_host_ns_path(vpath, host_p, sizeof(host_p))) {
+            vproc_stat_t hst;
+            long hr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)host_p,
+                                  (long)(uintptr_t)&hst,
+                                  nofollow ? (long)U_AT_SYMLINK_NOFOLLOW : 0L, 0, 0);
+            if (hr == 0) {
+                u_stat_to_statx(&hst, (u_statx_t *)statxbuf);
+                return 0;
+            }
+        }
+    }
+    char link_str[64];
+    size_t llen = vproc_format_ns_link_str(idx, prefix, link_str, sizeof(link_str));
+    vproc_fill_ns_statx(statxbuf, mask, idx, nofollow, llen);
+    return 0;
 }
 
 /* =========================================================================
@@ -4186,14 +5634,70 @@ long vproc_try_open(const char *vpath, int flags) {
     if (vpath == NULL || !(g_state.cfg.flags & ULEXEC_FLAG_VPROC)) {
         return -U_ENOENT;
     }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
 
     if (vpath[0] != '/') {
         return -U_ENOENT;
     }
 
+    if ((g_state.gpu_enabled & 12U) != 0U) {
+        long vr = vdrm_try_open(vpath, flags);
+        if (vr != -U_ENOENT) {
+            return vr;
+        }
+    }
+
     vproc_kind_t kind = vproc_classify(vpath);
     if (kind == VPROC_NONE) {
         if (vpath[1] == 'p') {
+            int ns_idx = 0;
+            const char *ns_pfx = NULL;
+            if (vproc_match_self_ns_link(vpath, &ns_idx, &ns_pfx, NULL)) {
+                if (flags & U_O_DIRECTORY) {
+                    return -U_ENOTDIR;
+                }
+                if (vproc_ns_gen_for_idx(ns_idx) == 0U) {
+                    char host_p[48];
+                    if (vproc_build_host_ns_path(vpath, host_p, sizeof(host_p))) {
+                        long hfd = try_host_open(host_p, flags);
+                        if (hfd >= 0) {
+                            return hfd;
+                        }
+                    }
+                }
+                int cloexec  = (flags & U_O_CLOEXEC) ? 1 : 0;
+                int is_opath = (flags & U_O_PATH) ? 1 : 0;
+                long fd = create_empty_memfd(ns_pfx, flags);
+                if (fd < 0) {
+                    return fd;
+                }
+                if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+                    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+                    return -U_EMFILE;
+                }
+                fd = vproc_relocate_cg_fd(fd, cloexec);
+                if (!ulexec_is_cg_fd((int)fd)) {
+                    vproc_reap_stale_cg_dirs();
+                    fd = vproc_relocate_cg_fd(fd, cloexec);
+                }
+                long rfd = vproc_register_tracked_fd(fd, VPROC_SELF_NS_FD, is_opath, 0, 0);
+                if (rfd >= 0) {
+                    uint64_t saved_mask;
+                    u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+                    for (int i = 0; i < VPROC_CG_DIR_SLOTS; i++) {
+                        if (g_vproc_cg_dirs[i].in_use && g_vproc_cg_dirs[i].fd == (int)rfd) {
+                            g_vproc_cg_dirs[i].ns_idx = (uint8_t)ns_idx;
+                            g_vproc_cg_dirs[i].ns_ino = vproc_ns_virt_ino(ns_idx);
+                            break;
+                        }
+                    }
+                    u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+                }
+                return rfd;
+            }
             /* Virtualize /proc/<other_pid>/{maps,cmdline} (and task/<tid>/{maps,cmdline},
              * including /proc/1/{maps,cmdline} -> init_pid) BEFORE raw vproc_map_proc1(). */
             int32_t host_pid = 0;
@@ -4261,7 +5765,7 @@ long vproc_try_open(const char *vpath, int flags) {
         return -U_ENOENT;
     }
 
-    if (vproc_is_cgroup_dir(kind)) {
+    if (vproc_is_cgroup_dir(kind) || vproc_is_gpu_dir(kind)) {
         if (!(flags & U_O_PATH)) {
             if ((flags & U_O_ACCMODE) != U_O_RDONLY || (flags & U_O_TRUNC)) {
                 return -U_EACCES;
@@ -4302,6 +5806,180 @@ long vproc_try_open(const char *vpath, int flags) {
         return vproc_alloc_virtual_dirfd(kind, flags);
     }
 
+    if (kind == VPROC_SELF_FD_DIR) {
+        long fd = try_host_open("/proc/self/fd", flags);
+        if (fd < 0) {
+            return fd;
+        }
+        if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+            return -U_EMFILE;
+        }
+        int is_opath = (flags & U_O_PATH) ? 1 : 0;
+        if (is_opath) {
+            return fd;
+        }
+        int cloexec = (flags & U_O_CLOEXEC) ? 1 : 0;
+        fd = vproc_relocate_cg_fd(fd, cloexec);
+        if (!ulexec_is_cg_fd((int)fd)) {
+            vproc_reap_stale_cg_dirs();
+            fd = vproc_relocate_cg_fd(fd, cloexec);
+        }
+        return vproc_register_tracked_fd(fd, VPROC_SELF_FD_DIR, 0, 0, 0);
+    }
+
+    if (kind == VPROC_SELF_NS_DIR) {
+        if (!(flags & U_O_PATH)) {
+            if ((flags & (U_O_CREAT | U_O_EXCL)) == (U_O_CREAT | U_O_EXCL)) {
+                return -U_EEXIST;
+            }
+            if ((flags & U_O_ACCMODE) != U_O_RDONLY ||
+                (flags & (U_O_TRUNC | U_O_CREAT))) {
+                return -U_EISDIR;
+            }
+        }
+        return vproc_alloc_virtual_dirfd(VPROC_SELF_NS_DIR, flags);
+    }
+
+    if (kind == VPROC_OOM_SCORE_ADJ || kind == VPROC_OOM_ADJ) {
+        if (flags & U_O_DIRECTORY) {
+            return -U_ENOTDIR;
+        }
+        uint32_t oom_pid = 0U, oom_tid = 0U;
+        int oom_leg = (kind == VPROC_OOM_ADJ) ? 1 : 0;
+        (void)vproc_match_oom_path(vpath, &oom_pid, &oom_tid, &oom_leg);
+        char hpath[96];
+        vproc_build_oom_host_path(oom_pid, oom_tid, oom_leg, hpath, sizeof(hpath));
+        int is_opath = (flags & U_O_PATH) ? 1 : 0;
+        int accmode  = flags & U_O_ACCMODE;
+        int is_writable = (!is_opath && (accmode == U_O_WRONLY || accmode == U_O_RDWR)) ? 1 : 0;
+        if (!is_writable) {
+            return raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)hpath,
+                               (long)flags, 0, 0, 0);
+        }
+        char cur_buf[32];
+        size_t cur_len = 0U;
+        long rfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)hpath,
+                               U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+        if (rfd < 0) {
+            if (rfd == -U_ENOENT || rfd == -U_ESRCH) {
+                return rfd;
+            }
+        } else {
+            if (accmode == U_O_RDWR && !(flags & U_O_TRUNC)) {
+                long nr = raw_syscall(U_NR_read, rfd, (long)(uintptr_t)cur_buf,
+                                      (long)(sizeof(cur_buf) - 1U), 0, 0, 0);
+                if (nr > 0) {
+                    cur_len = (size_t)nr;
+                }
+            }
+            raw_syscall(U_NR_close, rfd, 0, 0, 0, 0, 0);
+        }
+        int cloexec = (flags & U_O_CLOEXEC) ? 1 : 0;
+        long fd = create_empty_memfd(oom_leg ? "oom_adj" : "oom_score_adj",
+                                     cloexec ? U_O_CLOEXEC : 0);
+        if (fd < 0) {
+            return fd;
+        }
+        if (cur_len > 0U) {
+            (void)write_all_fd(fd, cur_buf, cur_len);
+            (void)vproc_fd_lseek_raw((int)fd, 0, U_SEEK_SET);
+        }
+        if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+            return -U_EMFILE;
+        }
+        fd = vproc_relocate_cg_fd(fd, cloexec);
+        if (!ulexec_is_cg_fd((int)fd)) {
+            vproc_reap_stale_cg_dirs();
+            fd = vproc_relocate_cg_fd(fd, cloexec);
+        }
+        long reg = vproc_register_tracked_fd(fd, kind, 0, 1, 0);
+        if (reg >= 0) {
+            uint64_t saved_mask;
+            u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+            for (int si = 0; si < VPROC_CG_DIR_SLOTS; si++) {
+                if (g_vproc_cg_dirs[si].in_use && g_vproc_cg_dirs[si].fd == (int)reg) {
+                    g_vproc_cg_dirs[si].oom_pid = oom_pid;
+                    g_vproc_cg_dirs[si].oom_tid = oom_tid;
+                    break;
+                }
+            }
+            u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+        }
+        return reg;
+    }
+
+    if (kind == VPROC_SELF_UID_MAP ||
+        kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS) {
+        if (flags & U_O_DIRECTORY) {
+            return -U_ENOTDIR;
+        }
+        int is_opath = (flags & U_O_PATH) ? 1 : 0;
+        int accmode  = flags & U_O_ACCMODE;
+        int is_writable = (!is_opath && (accmode == U_O_WRONLY || accmode == U_O_RDWR)) ? 1 : 0;
+        char cbuf[64];
+        size_t clen = 0U;
+        const char *mname = "uid_map";
+        if (kind == VPROC_SELF_UID_MAP) {
+            clen = vproc_format_id_map(0, cbuf, sizeof(cbuf));
+            mname = "uid_map";
+        } else if (kind == VPROC_SELF_GID_MAP) {
+            clen = vproc_format_id_map(1, cbuf, sizeof(cbuf));
+            mname = "gid_map";
+        } else {
+            const char *sg = g_state.virt_setgroups_deny ? "deny\n" : "allow\n";
+            clen = u_strlen(sg);
+            u_memcpy(cbuf, sg, clen);
+            mname = "setgroups";
+        }
+        if (!is_writable) {
+            return create_memfd_with_content(mname, cbuf, clen, flags);
+        }
+        int cloexec = (flags & U_O_CLOEXEC) ? 1 : 0;
+        long fd = create_memfd_with_content(mname, cbuf, clen,
+                                            (flags & ~(U_O_ACCMODE | U_O_TRUNC | U_O_CREAT | U_O_EXCL)) | U_O_RDWR);
+        if (fd < 0) {
+            return fd;
+        }
+        if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+            return -U_EMFILE;
+        }
+        fd = vproc_relocate_cg_fd(fd, cloexec);
+        if (!ulexec_is_cg_fd((int)fd)) {
+            vproc_reap_stale_cg_dirs();
+            fd = vproc_relocate_cg_fd(fd, cloexec);
+        }
+        return vproc_register_tracked_fd(fd, kind, 0, 1, 0);
+    }
+
+    if (vproc_is_proc_sys_fallback_kind(kind)) {
+        long hfd = try_host_open(vpath, flags);
+        if (hfd >= 0 || (hfd != -U_EACCES && hfd != -U_EPERM && hfd != -U_ENOENT)) {
+            return hfd;
+        }
+        if (flags & U_O_DIRECTORY) {
+            return -U_ENOTDIR;
+        }
+        if (!(flags & U_O_PATH)) {
+            if ((flags & (U_O_CREAT | U_O_EXCL)) == (U_O_CREAT | U_O_EXCL)) {
+                return -U_EEXIST;
+            }
+            if ((flags & U_O_ACCMODE) != U_O_RDONLY ||
+                (flags & (U_O_TRUNC | U_O_CREAT))) {
+                return -U_EACCES;
+            }
+        }
+        const char *val = vproc_proc_sys_fallback_val(kind);
+        return create_memfd_with_content("sysctl", val, u_strlen(val), flags);
+    }
+
+    if (kind == VPROC_SELF_LIMITS) {
+        return vproc_open_self_limits(flags);
+    }
+
     if (kind == VPROC_DEV_FULL) {
         long hfd = try_host_open("/dev/full", flags);
         if (hfd >= 0 || (hfd != -U_EACCES && hfd != -U_EPERM && hfd != -U_ENOENT)) {
@@ -4322,8 +6000,12 @@ long vproc_try_open(const char *vpath, int flags) {
         if (fd < 0) {
             return fd;
         }
+        if (g_state.virt_nofile_active && (uint64_t)fd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+            return -U_EMFILE;
+        }
         fd = vproc_relocate_cg_fd(fd, cloexec);
-        if (fd < (long)ULEXEC_CG_FD_BASE || fd > (long)ULEXEC_CG_FD_END) {
+        if (!ulexec_is_cg_fd((int)fd)) {
             vproc_reap_stale_cg_dirs();
             fd = vproc_relocate_cg_fd(fd, cloexec);
         }
@@ -4353,6 +6035,34 @@ long vproc_try_open(const char *vpath, int flags) {
             }
         }
         return create_memfd_with_content("devices", "", 0U, flags);
+    }
+
+    if (kind == VPROC_SYS_NET_STAT_ZERO ||
+        kind == VPROC_SYS_NET_ADDR ||
+        kind == VPROC_SYS_BLOCK_STAT) {
+        long hfd = try_host_open(vpath, flags);
+        if (hfd >= 0 || (hfd != -U_EACCES && hfd != -U_EPERM)) {
+            return hfd;
+        }
+        if (flags & U_O_DIRECTORY) {
+            return -U_ENOTDIR;
+        }
+        if (!(flags & U_O_PATH)) {
+            if ((flags & (U_O_CREAT | U_O_EXCL)) == (U_O_CREAT | U_O_EXCL)) {
+                return -U_EEXIST;
+            }
+            if ((flags & U_O_ACCMODE) != U_O_RDONLY ||
+                (flags & (U_O_TRUNC | U_O_CREAT))) {
+                return -U_EACCES;
+            }
+        }
+        if (kind == VPROC_SYS_NET_ADDR) {
+            return create_memfd_with_content("address", "00:00:00:00:00:00\n", 18U, flags);
+        }
+        if (kind == VPROC_SYS_BLOCK_STAT) {
+            return create_memfd_with_content("stat", "0 0 0 0 0 0 0 0 0 0 0\n", 22U, flags);
+        }
+        return create_memfd_with_content("bytes", "0\n", 2U, flags);
     }
 
     /* All other vproc entries are read-only regular virtual files. */
@@ -4397,6 +6107,13 @@ long vproc_try_open(const char *vpath, int flags) {
         return synth_proc_self_mountinfo(flags);
     }
 
+    if (kind == VPROC_SELF_MOUNTS) {
+        if ((flags & U_O_NOFOLLOW) && u_strcmp(vpath, "/proc/mounts") == 0) {
+            return -U_ENOENT;
+        }
+        return synth_proc_self_mounts(flags);
+    }
+
     if (kind == VPROC_SELF_CGROUP) {
         if (vproc_should_synth_cgroup()) {
             return create_memfd_with_content("cgroup", k_proc_cg,
@@ -4410,10 +6127,33 @@ long vproc_try_open(const char *vpath, int flags) {
                                          sizeof(k_proc_cg) - 1U, flags);
     }
 
+    if (kind == VPROC_PROC_MEMINFO) {
+        return synth_proc_meminfo(flags);
+    }
+
+    if (kind == VPROC_PROC_CPUINFO) {
+        return synth_proc_cpuinfo(flags);
+    }
+
+    if (kind == VPROC_GPU_EGL_JSON) {
+        return create_memfd_with_content("00_uproot.json", k_gpu_egl_json,
+                                         sizeof(k_gpu_egl_json) - 1U, flags);
+    }
+
+    if (kind == VPROC_GPU_VK_JSON) {
+        return create_memfd_with_content("00_uproot_icd.json", k_gpu_vk_json,
+                                         sizeof(k_gpu_vk_json) - 1U, flags);
+    }
+
     /* Synthesize virtual cgroup files directly so container resource limits
      * are never shadowed by host /sys/fs/cgroup entries. For /proc and /sys/cpu
-     * entries, prefer live host procfs/sysfs when readable and synthesize on fallback. */
-    if (!vproc_is_cgroup_file(kind)) {
+     * entries, prefer live host procfs/sysfs when readable and synthesize on fallback
+     * (unless --fake-cpus is active, which forces virtualized CPU views). */
+    int skip_host_try = vproc_is_cgroup_file(kind) ||
+        (g_state.lmkd_fake_cpus > 0U &&
+         (kind == VPROC_PROC_STAT || kind == VPROC_SYS_CPU_ONLINE ||
+          kind == VPROC_SYS_CPU_PRESENT || kind == VPROC_SYS_CPU_POSSIBLE));
+    if (!skip_host_try) {
         long hfd = try_host_open(vpath, flags);
         if (hfd >= 0) {
             return hfd;
@@ -4423,7 +6163,7 @@ long vproc_try_open(const char *vpath, int flags) {
     char buf[64];
     switch (kind) {
     case VPROC_PROC_STAT:
-        return vproc_track_stat_fd(synth_proc_stat(flags), flags);
+        return vproc_track_stat_fd(synth_proc_stat_or_filtered(flags), flags);
     case VPROC_PROC_UPTIME: {
         size_t n = format_proc_uptime(buf, sizeof(buf));
         return create_memfd_with_content("uptime", buf, n, flags);
@@ -4435,6 +6175,14 @@ long vproc_try_open(const char *vpath, int flags) {
     case VPROC_PROC_NET_TCP:
         return create_memfd_with_content("tcp", k_tcp_hdr,
                                          sizeof(k_tcp_hdr) - 1U, flags);
+    case VPROC_PROC_NET_DEV:
+        return create_memfd_with_content("dev", k_net_dev,
+                                         sizeof(k_net_dev) - 1U, flags);
+    case VPROC_PROC_FILESYSTEMS:
+        return create_memfd_with_content("filesystems", k_filesystems,
+                                         sizeof(k_filesystems) - 1U, flags);
+    case VPROC_PROC_DISKSTATS:
+        return create_memfd_with_content("diskstats", "", 0U, flags);
     case VPROC_PROC_PID_MAX:
         return create_memfd_with_content("pid_max", k_pid_max,
                                          sizeof(k_pid_max) - 1U, flags);
@@ -4486,11 +6234,18 @@ long vproc_try_stat(const char *vpath, void *statbuf) {
     if (vpath == NULL || !(g_state.cfg.flags & ULEXEC_FLAG_VPROC)) {
         return -U_ENOENT;
     }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
     if (vpath[0] != '/') {
         return -U_ENOENT;
     }
 
     vproc_kind_t kind = vproc_classify(vpath);
+    if (kind == VPROC_SELF_FD_DIR || kind == VPROC_SELF_LIMITS) {
+        return -U_ENOENT;
+    }
     if (kind == VPROC_NONE) {
         if (vpath[1] == 'p') {
             char host_p1[256];
@@ -4537,8 +6292,15 @@ long vproc_try_stat(const char *vpath, void *statbuf) {
             sr != -U_EACCES && sr != -U_EPERM && sr != -U_ENOENT) {
             return sr;
         }
-        if (kind == VPROC_PROC_BUS_PCI_DEVICES &&
+        if ((kind == VPROC_PROC_BUS_PCI_DEVICES ||
+             kind == VPROC_SYS_NET_STAT_ZERO ||
+             kind == VPROC_SYS_NET_ADDR ||
+             kind == VPROC_SYS_BLOCK_STAT) &&
             sr != -U_EACCES && sr != -U_EPERM) {
+            return sr;
+        }
+        if (vproc_is_proc_sys_fallback_kind(kind) &&
+            sr != -U_EACCES && sr != -U_EPERM && sr != -U_ENOENT) {
             return sr;
         }
         if (vproc_is_host_virtual_dir(kind) &&
@@ -4551,14 +6313,21 @@ long vproc_try_stat(const char *vpath, void *statbuf) {
         vproc_fill_dev_full_stat(statbuf);
         return 0;
     }
-    if (kind == VPROC_PROC_STAT) {
-        return -U_ENOENT;
-    }
 
     if (kind == VPROC_PROC_BUS_PCI_DEVICES) {
         vproc_fill_stat(statbuf, 0x70000000ULL + (uint64_t)kind, 0, 0U);
         ((vproc_stat_t *)statbuf)->st_uid = 0U;
         ((vproc_stat_t *)statbuf)->st_gid = 0U;
+        return 0;
+    }
+
+    if (kind == VPROC_SELF_UID_MAP ||
+        kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS ||
+        kind == VPROC_OOM_SCORE_ADJ ||
+        kind == VPROC_OOM_ADJ) {
+        vproc_fill_stat(statbuf, 0x70000000ULL + (uint64_t)kind, 0, 0U);
+        ((vproc_stat_t *)statbuf)->st_mode = U_S_IFREG | 0644U;
         return 0;
     }
 
@@ -4600,11 +6369,18 @@ long vproc_try_statx(const char *vpath, unsigned int mask, void *statxbuf) {
     if (vpath == NULL || !(g_state.cfg.flags & ULEXEC_FLAG_VPROC)) {
         return -U_ENOENT;
     }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
     if (vpath[0] != '/') {
         return -U_ENOENT;
     }
 
     vproc_kind_t kind = vproc_classify(vpath);
+    if (kind == VPROC_SELF_FD_DIR || kind == VPROC_SELF_LIMITS) {
+        return -U_ENOENT;
+    }
     if (kind == VPROC_NONE) {
         if (vpath[1] == 'p') {
             char host_p1[256];
@@ -4649,8 +6425,15 @@ long vproc_try_statx(const char *vpath, unsigned int mask, void *statxbuf) {
             sr != -U_EACCES && sr != -U_EPERM && sr != -U_ENOENT) {
             return sr;
         }
-        if (kind == VPROC_PROC_BUS_PCI_DEVICES &&
+        if ((kind == VPROC_PROC_BUS_PCI_DEVICES ||
+             kind == VPROC_SYS_NET_STAT_ZERO ||
+             kind == VPROC_SYS_NET_ADDR ||
+             kind == VPROC_SYS_BLOCK_STAT) &&
             sr != -U_EACCES && sr != -U_EPERM) {
+            return sr;
+        }
+        if (vproc_is_proc_sys_fallback_kind(kind) &&
+            sr != -U_EACCES && sr != -U_EPERM && sr != -U_ENOENT) {
             return sr;
         }
         if (vproc_is_host_virtual_dir(kind) &&
@@ -4663,14 +6446,21 @@ long vproc_try_statx(const char *vpath, unsigned int mask, void *statxbuf) {
         vproc_fill_dev_full_statx(statxbuf, mask);
         return 0;
     }
-    if (kind == VPROC_PROC_STAT) {
-        return -U_ENOENT;
-    }
 
     if (kind == VPROC_PROC_BUS_PCI_DEVICES) {
         vproc_fill_statx(statxbuf, mask, 0x70000000ULL + (uint64_t)kind, 0, 0U);
         ((u_statx_t *)statxbuf)->stx_uid = 0U;
         ((u_statx_t *)statxbuf)->stx_gid = 0U;
+        return 0;
+    }
+
+    if (kind == VPROC_SELF_UID_MAP ||
+        kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS ||
+        kind == VPROC_OOM_SCORE_ADJ ||
+        kind == VPROC_OOM_ADJ) {
+        vproc_fill_statx(statxbuf, mask, 0x70000000ULL + (uint64_t)kind, 0, 0U);
+        ((u_statx_t *)statxbuf)->stx_mode = (uint16_t)(U_S_IFREG | 0644U);
         return 0;
     }
 
@@ -4684,13 +6474,34 @@ long vproc_try_access(const char *vpath, int mode) {
     if (vpath == NULL || !(g_state.cfg.flags & ULEXEC_FLAG_VPROC)) {
         return -U_ENOENT;
     }
+    char alias_buf[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
     if (vpath[0] != '/') {
         return -U_ENOENT;
     }
 
+    if ((g_state.gpu_enabled & 12U) != 0U) {
+        long vr = vdrm_try_access(vpath, mode);
+        if (vr != -U_ENOENT) {
+            return vr;
+        }
+    }
+
     vproc_kind_t kind = vproc_classify(vpath);
+    if (kind == VPROC_SELF_FD_DIR || kind == VPROC_SELF_LIMITS) {
+        return -U_ENOENT;
+    }
     if (kind == VPROC_NONE) {
         if (vpath[1] == 'p') {
+            int ns_idx = 0;
+            if (vproc_match_self_ns_link(vpath, &ns_idx, NULL, NULL)) {
+                if ((mode & ~(U_R_OK | U_W_OK | U_X_OK)) != 0) {
+                    return -U_EINVAL;
+                }
+                return ((mode & U_W_OK) != 0) ? -U_EACCES : 0;
+            }
             char host_p1[256];
             int p1 = vproc_map_proc1(vpath, host_p1, sizeof(host_p1));
             if (p1 < 0) {
@@ -4733,9 +6544,12 @@ long vproc_try_access(const char *vpath, int mode) {
         return ((mode & U_X_OK) != 0) ? -U_EACCES : 0;
     }
 
-    if (kind == VPROC_PROC_BUS_PCI_DEVICES) {
+    if (kind == VPROC_PROC_BUS_PCI_DEVICES ||
+        kind == VPROC_SYS_NET_STAT_ZERO ||
+        kind == VPROC_SYS_NET_ADDR ||
+        kind == VPROC_SYS_BLOCK_STAT) {
         long ar = raw_syscall(U_NR_faccessat, U_AT_FDCWD,
-                              (long)(uintptr_t)"/proc/bus/pci/devices",
+                              (long)(uintptr_t)vpath,
                               (long)mode, 0, 0, 0);
         if (ar == 0 || (ar != -U_EACCES && ar != -U_EPERM)) {
             return ar;
@@ -4752,7 +6566,28 @@ long vproc_try_access(const char *vpath, int mode) {
         return ((mode & U_W_OK) != 0) ? -U_EACCES : 0;
     }
 
-    if (vproc_is_cgroup_dir(kind)) {
+    if (kind == VPROC_SELF_UID_MAP ||
+        kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS ||
+        kind == VPROC_OOM_SCORE_ADJ ||
+        kind == VPROC_OOM_ADJ) {
+        return ((mode & U_X_OK) != 0) ? -U_EACCES : 0;
+    }
+
+    if (vproc_is_proc_sys_fallback_kind(kind)) {
+        long ar = raw_syscall(U_NR_faccessat, U_AT_FDCWD,
+                              (long)(uintptr_t)vpath, (long)mode, 0, 0, 0);
+        if (ar == 0 || (ar != -U_EACCES && ar != -U_EPERM && ar != -U_ENOENT)) {
+            return ar;
+        }
+        return ((mode & (U_W_OK | U_X_OK)) != 0) ? -U_EACCES : 0;
+    }
+
+    if (kind == VPROC_SELF_NS_DIR) {
+        return ((mode & U_W_OK) != 0) ? -U_EACCES : 0;
+    }
+
+    if (vproc_is_cgroup_dir(kind) || vproc_is_gpu_dir(kind)) {
         if ((mode & U_W_OK) != 0) {
             return -U_EACCES;
         }
@@ -4960,9 +6795,35 @@ static const char *vproc_cg_dir_vpath_str(vproc_kind_t kind) {
     case VPROC_DEV_PTS_DIR:             return "/dev/pts";
     case VPROC_SYS_DIR:                 return "/sys";
     case VPROC_SYS_BUS_DIR:             return "/sys/bus";
-    case VPROC_SYS_BUS_PCI_DIR:         return "/sys/bus/pci";
-    case VPROC_SYS_BUS_PCI_DEVICES_DIR: return "/sys/bus/pci/devices";
-    case VPROC_DEV_FULL:                return NULL;
+    case VPROC_SYS_BUS_PCI_DIR:                 return "/sys/bus/pci";
+    case VPROC_SYS_BUS_PCI_DEVICES_DIR:         return "/sys/bus/pci/devices";
+    case VPROC_SYS_CLASS_DIR:                   return "/sys/class";
+    case VPROC_SYS_CLASS_THERMAL_DIR:           return "/sys/class/thermal";
+    case VPROC_SYS_CLASS_HWMON_DIR:             return "/sys/class/hwmon";
+    case VPROC_SYS_CLASS_POWER_SUPPLY_DIR:      return "/sys/class/power_supply";
+    case VPROC_SYS_DEVICES_DIR:                 return "/sys/devices";
+    case VPROC_SYS_DEVICES_SYSTEM_DIR:          return "/sys/devices/system";
+    case VPROC_SYS_DEVICES_VIRTUAL_DIR:         return "/sys/devices/virtual";
+    case VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR: return "/sys/devices/virtual/thermal";
+    case VPROC_SYS_CLASS_NET_DIR:               return "/sys/class/net";
+    case VPROC_SYS_BLOCK_DIR:                   return "/sys/block";
+    case VPROC_SELF_FD_DIR:                     return "/proc/self/fd";
+    case VPROC_SELF_NS_DIR:                     return "/proc/self/ns";
+    case VPROC_GPU_GLVND_DIR:                   return "/etc/glvnd";
+    case VPROC_GPU_EGL_VENDOR_DIR:              return "/etc/glvnd/egl_vendor.d";
+    case VPROC_GPU_VK_DIR:                      return "/etc/vulkan";
+    case VPROC_GPU_VK_ICD_DIR:                  return "/etc/vulkan/icd.d";
+    case VPROC_GPU_LIB_DIR:                     return "/usr/lib/.uproot";
+    case VPROC_VDRM_DEV_DRI_DIR:                return "/dev/dri";
+    case VPROC_VDRM_SYS_DEV_DIR:                return "/sys/dev";
+    case VPROC_VDRM_SYS_DEV_CHAR_DIR:           return "/sys/dev/char";
+    case VPROC_VDRM_SYS_CLASS_DRM_DIR:          return "/sys/class/drm";
+    case VPROC_VDRM_SYS_PCI_BUS_DIR:            return "/sys/bus/pci/devices";
+    case VPROC_VDRM_SYS_PCI_ROOT_DIR:           return "/sys/devices/pci0000:00";
+    case VPROC_VDRM_SYS_PCI_DEV_DIR:            return "/sys/devices/pci0000:00/0000:00:02.0";
+    case VPROC_VDRM_SYS_PCI_DRM_DIR:            return "/sys/devices/pci0000:00/0000:00:02.0/drm";
+    case VPROC_VDRM_SYS_PCI_REND_DIR:           return "/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128";
+    case VPROC_DEV_FULL:                        return NULL;
     default:                            return NULL;
     }
 }
@@ -5018,6 +6879,89 @@ static int vproc_cg_dir_entries(
         ".", ".."
     };
     static const uint8_t k_sys_bus_pci_dev_types[] = { 4, 4 };
+    static const char *const k_sys_class_names[] = {
+        ".", "..", "power_supply", "thermal"
+    };
+    static const uint8_t k_sys_class_types[] = { 4, 4, 4, 4 };
+    static const char *const k_sys_devices_names[] = {
+        ".", "..", "system", "virtual"
+    };
+    static const uint8_t k_sys_devices_types[] = { 4, 4, 4, 4 };
+    static const char *const k_sys_devices_system_names[] = {
+        ".", "..", "cpu"
+    };
+    static const uint8_t k_sys_devices_system_types[] = { 4, 4, 4 };
+    static const char *const k_sys_devices_virtual_names[] = {
+        ".", "..", "thermal"
+    };
+    static const uint8_t k_sys_devices_virtual_types[] = { 4, 4, 4 };
+    static const char *const k_self_ns_names[] = {
+        ".", "..", "cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "user", "uts"
+    };
+    static const uint8_t k_self_ns_types[] = {
+        4, 4, 10, 10, 10, 10, 10, 10, 10, 10, 10
+    };
+    static const char *const k_gpu_glvnd_names[] = { ".", "..", "egl_vendor.d" };
+    static const uint8_t k_gpu_glvnd_types[] = { 4, 4, 4 };
+    static const char *const k_gpu_egl_names[] = { ".", "..", "00_uproot.json" };
+    static const uint8_t k_gpu_egl_types[] = { 4, 4, 8 };
+    static const char *const k_gpu_vk_names[] = { ".", "..", "icd.d" };
+    static const uint8_t k_gpu_vk_types[] = { 4, 4, 4 };
+    static const char *const k_gpu_vk_icd_names[] = { ".", "..", "00_uproot_icd.json" };
+    static const uint8_t k_gpu_vk_icd_types[] = { 4, 4, 8 };
+    static const char *const k_gpu_lib_names[] = {
+        ".", "..", "libEGL_uproot.so.0", "uproot_drv_video.so", "libuproot_mediacodec.so"
+    };
+    static const uint8_t k_gpu_lib_types[] = { 4, 4, 8, 8, 8 };
+    static const char *const k_gpu_lib_vk_names[] = {
+        ".", "..", "libEGL_uproot.so.0", "libvulkan_uproot.so",
+        "uproot_drv_video.so", "libuproot_mediacodec.so"
+    };
+    static const uint8_t k_gpu_lib_vk_types[] = { 4, 4, 8, 8, 8, 8 };
+    static const char *const k_dev_vdrm_names[] = {
+        ".", "..", "null", "zero", "full", "random", "urandom", "tty", "ptmx",
+        "pts", "shm", "dri", "fd", "stdin", "stdout", "stderr"
+    };
+    static const uint8_t k_dev_vdrm_types[] = {
+        4, 4, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 10, 10, 10, 10
+    };
+    static const char *const k_sys_vdrm_names[] = {
+        ".", "..", "block", "bus", "class", "dev", "devices", "fs", "kernel"
+    };
+    static const uint8_t k_sys_vdrm_types[] = { 4, 4, 4, 4, 4, 4, 4, 4, 4 };
+    static const char *const k_sys_class_vdrm_names[] = {
+        ".", "..", "drm", "power_supply", "thermal"
+    };
+    static const uint8_t k_sys_class_vdrm_types[] = { 4, 4, 4, 4, 4 };
+    static const char *const k_sys_devices_vdrm_names[] = {
+        ".", "..", "pci0000:00", "system", "virtual"
+    };
+    static const uint8_t k_sys_devices_vdrm_types[] = { 4, 4, 4, 4, 4 };
+    static const char *const k_vdrm_dev_dri_names[] = { ".", "..", "renderD128" };
+    static const uint8_t k_vdrm_dev_dri_types[] = { 4, 4, 2 };
+    static const char *const k_vdrm_sys_dev_names[] = { ".", "..", "char" };
+    static const uint8_t k_vdrm_sys_dev_types[] = { 4, 4, 4 };
+    static const char *const k_vdrm_sys_char_names[] = { ".", "..", "226:128" };
+    static const uint8_t k_vdrm_sys_char_types[] = { 4, 4, 10 };
+    static const char *const k_vdrm_sys_cdrm_names[] = { ".", "..", "renderD128" };
+    static const uint8_t k_vdrm_sys_cdrm_types[] = { 4, 4, 10 };
+    static const char *const k_vdrm_sys_pcibus_names[] = { ".", "..", "0000:00:02.0" };
+    static const uint8_t k_vdrm_sys_pcibus_types[] = { 4, 4, 10 };
+    static const char *const k_vdrm_sys_pciroot_names[] = { ".", "..", "0000:00:02.0" };
+    static const uint8_t k_vdrm_sys_pciroot_types[] = { 4, 4, 4 };
+    static const char *const k_vdrm_sys_pcidev_names[] = {
+        ".", "..", "class", "config", "device", "drm", "revision",
+        "subsystem", "subsystem_device", "subsystem_vendor", "uevent", "vendor"
+    };
+    static const uint8_t k_vdrm_sys_pcidev_types[] = {
+        4, 4, 8, 8, 8, 4, 8, 10, 8, 8, 8, 8
+    };
+    static const char *const k_vdrm_sys_pcidrm_names[] = { ".", "..", "renderD128" };
+    static const uint8_t k_vdrm_sys_pcidrm_types[] = { 4, 4, 4 };
+    static const char *const k_vdrm_sys_pcirend_names[] = {
+        ".", "..", "dev", "device", "subsystem", "uevent"
+    };
+    static const uint8_t k_vdrm_sys_pcirend_types[] = { 4, 4, 8, 10, 10, 8 };
 
     switch (kind) {
     case VPROC_CGROUP_DIR:
@@ -5037,6 +6981,11 @@ static int vproc_cg_dir_entries(
         *out_types = k_pids_types;
         return (int)(sizeof(k_pids_names) / sizeof(k_pids_names[0]));
     case VPROC_DEV_DIR:
+        if ((g_state.gpu_enabled & 12U) != 0U) {
+            *out_names = (const char **)k_dev_vdrm_names;
+            *out_types = k_dev_vdrm_types;
+            return (int)(sizeof(k_dev_vdrm_names) / sizeof(k_dev_vdrm_names[0]));
+        }
         *out_names = (const char **)k_dev_names;
         *out_types = k_dev_types;
         return (int)(sizeof(k_dev_names) / sizeof(k_dev_names[0]));
@@ -5045,6 +6994,11 @@ static int vproc_cg_dir_entries(
         *out_types = k_pts_types;
         return (int)(sizeof(k_pts_names) / sizeof(k_pts_names[0]));
     case VPROC_SYS_DIR:
+        if ((g_state.gpu_enabled & 12U) != 0U) {
+            *out_names = (const char **)k_sys_vdrm_names;
+            *out_types = k_sys_vdrm_types;
+            return (int)(sizeof(k_sys_vdrm_names) / sizeof(k_sys_vdrm_names[0]));
+        }
         *out_names = (const char **)k_sys_names;
         *out_types = k_sys_types;
         return (int)(sizeof(k_sys_names) / sizeof(k_sys_names[0]));
@@ -5057,9 +7011,106 @@ static int vproc_cg_dir_entries(
         *out_types = k_sys_bus_pci_types;
         return (int)(sizeof(k_sys_bus_pci_names) / sizeof(k_sys_bus_pci_names[0]));
     case VPROC_SYS_BUS_PCI_DEVICES_DIR:
+    case VPROC_SYS_CLASS_THERMAL_DIR:
+    case VPROC_SYS_CLASS_HWMON_DIR:
+    case VPROC_SYS_CLASS_POWER_SUPPLY_DIR:
+    case VPROC_SYS_CLASS_NET_DIR:
+    case VPROC_SYS_BLOCK_DIR:
+    case VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR:
         *out_names = (const char **)k_sys_bus_pci_dev_names;
         *out_types = k_sys_bus_pci_dev_types;
         return (int)(sizeof(k_sys_bus_pci_dev_names) / sizeof(k_sys_bus_pci_dev_names[0]));
+    case VPROC_SYS_CLASS_DIR:
+        if ((g_state.gpu_enabled & 12U) != 0U) {
+            *out_names = (const char **)k_sys_class_vdrm_names;
+            *out_types = k_sys_class_vdrm_types;
+            return (int)(sizeof(k_sys_class_vdrm_names) / sizeof(k_sys_class_vdrm_names[0]));
+        }
+        *out_names = (const char **)k_sys_class_names;
+        *out_types = k_sys_class_types;
+        return (int)(sizeof(k_sys_class_names) / sizeof(k_sys_class_names[0]));
+    case VPROC_SYS_DEVICES_DIR:
+        if ((g_state.gpu_enabled & 12U) != 0U) {
+            *out_names = (const char **)k_sys_devices_vdrm_names;
+            *out_types = k_sys_devices_vdrm_types;
+            return (int)(sizeof(k_sys_devices_vdrm_names) / sizeof(k_sys_devices_vdrm_names[0]));
+        }
+        *out_names = (const char **)k_sys_devices_names;
+        *out_types = k_sys_devices_types;
+        return (int)(sizeof(k_sys_devices_names) / sizeof(k_sys_devices_names[0]));
+    case VPROC_SYS_DEVICES_SYSTEM_DIR:
+        *out_names = (const char **)k_sys_devices_system_names;
+        *out_types = k_sys_devices_system_types;
+        return (int)(sizeof(k_sys_devices_system_names) / sizeof(k_sys_devices_system_names[0]));
+    case VPROC_SYS_DEVICES_VIRTUAL_DIR:
+        *out_names = (const char **)k_sys_devices_virtual_names;
+        *out_types = k_sys_devices_virtual_types;
+        return (int)(sizeof(k_sys_devices_virtual_names) / sizeof(k_sys_devices_virtual_names[0]));
+    case VPROC_SELF_NS_DIR:
+        *out_names = (const char **)k_self_ns_names;
+        *out_types = k_self_ns_types;
+        return (int)(sizeof(k_self_ns_names) / sizeof(k_self_ns_names[0]));
+    case VPROC_GPU_GLVND_DIR:
+        *out_names = (const char **)k_gpu_glvnd_names;
+        *out_types = k_gpu_glvnd_types;
+        return (int)(sizeof(k_gpu_glvnd_names) / sizeof(k_gpu_glvnd_names[0]));
+    case VPROC_GPU_EGL_VENDOR_DIR:
+        *out_names = (const char **)k_gpu_egl_names;
+        *out_types = k_gpu_egl_types;
+        return (int)(sizeof(k_gpu_egl_names) / sizeof(k_gpu_egl_names[0]));
+    case VPROC_GPU_VK_DIR:
+        *out_names = (const char **)k_gpu_vk_names;
+        *out_types = k_gpu_vk_types;
+        return (int)(sizeof(k_gpu_vk_names) / sizeof(k_gpu_vk_names[0]));
+    case VPROC_GPU_VK_ICD_DIR:
+        *out_names = (const char **)k_gpu_vk_icd_names;
+        *out_types = k_gpu_vk_icd_types;
+        return (int)(sizeof(k_gpu_vk_icd_names) / sizeof(k_gpu_vk_icd_names[0]));
+    case VPROC_GPU_LIB_DIR:
+        if (g_state.gpu_vk_icd[0] == '/') {
+            *out_names = (const char **)k_gpu_lib_vk_names;
+            *out_types = k_gpu_lib_vk_types;
+            return (int)(sizeof(k_gpu_lib_vk_names) / sizeof(k_gpu_lib_vk_names[0]));
+        }
+        *out_names = (const char **)k_gpu_lib_names;
+        *out_types = k_gpu_lib_types;
+        return (int)(sizeof(k_gpu_lib_names) / sizeof(k_gpu_lib_names[0]));
+    case VPROC_VDRM_DEV_DRI_DIR:
+        *out_names = (const char **)k_vdrm_dev_dri_names;
+        *out_types = k_vdrm_dev_dri_types;
+        return (int)(sizeof(k_vdrm_dev_dri_names) / sizeof(k_vdrm_dev_dri_names[0]));
+    case VPROC_VDRM_SYS_DEV_DIR:
+        *out_names = (const char **)k_vdrm_sys_dev_names;
+        *out_types = k_vdrm_sys_dev_types;
+        return (int)(sizeof(k_vdrm_sys_dev_names) / sizeof(k_vdrm_sys_dev_names[0]));
+    case VPROC_VDRM_SYS_DEV_CHAR_DIR:
+        *out_names = (const char **)k_vdrm_sys_char_names;
+        *out_types = k_vdrm_sys_char_types;
+        return (int)(sizeof(k_vdrm_sys_char_names) / sizeof(k_vdrm_sys_char_names[0]));
+    case VPROC_VDRM_SYS_CLASS_DRM_DIR:
+        *out_names = (const char **)k_vdrm_sys_cdrm_names;
+        *out_types = k_vdrm_sys_cdrm_types;
+        return (int)(sizeof(k_vdrm_sys_cdrm_names) / sizeof(k_vdrm_sys_cdrm_names[0]));
+    case VPROC_VDRM_SYS_PCI_BUS_DIR:
+        *out_names = (const char **)k_vdrm_sys_pcibus_names;
+        *out_types = k_vdrm_sys_pcibus_types;
+        return (int)(sizeof(k_vdrm_sys_pcibus_names) / sizeof(k_vdrm_sys_pcibus_names[0]));
+    case VPROC_VDRM_SYS_PCI_ROOT_DIR:
+        *out_names = (const char **)k_vdrm_sys_pciroot_names;
+        *out_types = k_vdrm_sys_pciroot_types;
+        return (int)(sizeof(k_vdrm_sys_pciroot_names) / sizeof(k_vdrm_sys_pciroot_names[0]));
+    case VPROC_VDRM_SYS_PCI_DEV_DIR:
+        *out_names = (const char **)k_vdrm_sys_pcidev_names;
+        *out_types = k_vdrm_sys_pcidev_types;
+        return (int)(sizeof(k_vdrm_sys_pcidev_names) / sizeof(k_vdrm_sys_pcidev_names[0]));
+    case VPROC_VDRM_SYS_PCI_DRM_DIR:
+        *out_names = (const char **)k_vdrm_sys_pcidrm_names;
+        *out_types = k_vdrm_sys_pcidrm_types;
+        return (int)(sizeof(k_vdrm_sys_pcidrm_names) / sizeof(k_vdrm_sys_pcidrm_names[0]));
+    case VPROC_VDRM_SYS_PCI_REND_DIR:
+        *out_names = (const char **)k_vdrm_sys_pcirend_names;
+        *out_types = k_vdrm_sys_pcirend_types;
+        return (int)(sizeof(k_vdrm_sys_pcirend_names) / sizeof(k_vdrm_sys_pcirend_names[0]));
     default:
         *out_names = NULL;
         *out_types = NULL;
@@ -5103,7 +7154,55 @@ static uint64_t vproc_cg_dir_entry_ino(vproc_kind_t dir_kind, int64_t idx) {
         break;
     case VPROC_SYS_DIR:
         if (idx == 0)      child_kind = VPROC_SYS_DIR;
+        else if (idx == 2) child_kind = VPROC_SYS_BLOCK_DIR;
         else if (idx == 3) child_kind = VPROC_SYS_BUS_DIR;
+        else if (idx == 4) child_kind = VPROC_SYS_CLASS_DIR;
+        else if (idx == 5) child_kind = VPROC_SYS_DEVICES_DIR;
+        break;
+    case VPROC_SYS_BLOCK_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_BLOCK_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_DIR;
+        break;
+    case VPROC_SYS_CLASS_NET_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_CLASS_NET_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_CLASS_DIR;
+        break;
+    case VPROC_SYS_CLASS_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_CLASS_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_DIR;
+        else if (idx == 2) child_kind = VPROC_SYS_CLASS_POWER_SUPPLY_DIR;
+        else if (idx == 3) child_kind = VPROC_SYS_CLASS_THERMAL_DIR;
+        break;
+    case VPROC_SYS_CLASS_THERMAL_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_CLASS_THERMAL_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_CLASS_DIR;
+        break;
+    case VPROC_SYS_CLASS_HWMON_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_CLASS_HWMON_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_CLASS_DIR;
+        break;
+    case VPROC_SYS_CLASS_POWER_SUPPLY_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_CLASS_POWER_SUPPLY_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_CLASS_DIR;
+        break;
+    case VPROC_SYS_DEVICES_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_DEVICES_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_DIR;
+        else if (idx == 2) child_kind = VPROC_SYS_DEVICES_SYSTEM_DIR;
+        else if (idx == 3) child_kind = VPROC_SYS_DEVICES_VIRTUAL_DIR;
+        break;
+    case VPROC_SYS_DEVICES_SYSTEM_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_DEVICES_SYSTEM_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_DEVICES_DIR;
+        break;
+    case VPROC_SYS_DEVICES_VIRTUAL_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_DEVICES_VIRTUAL_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_DEVICES_DIR;
+        else if (idx == 2) child_kind = VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR;
+        break;
+    case VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR:
+        if (idx == 0)      child_kind = VPROC_SYS_DEVICES_VIRTUAL_THERMAL_DIR;
+        else if (idx == 1) child_kind = VPROC_SYS_DEVICES_VIRTUAL_DIR;
         break;
     case VPROC_SYS_BUS_DIR:
         if (idx == 0)      child_kind = VPROC_SYS_BUS_DIR;
@@ -5482,12 +7581,18 @@ static int vproc_find_cg_dir_slot(
 }
 
 int vproc_has_active_cg_dirs(void) {
-    return (g_vproc_cg_count > 0) ? 1 : 0;
+    return (g_vproc_cg_count > 0 || (g_state.gpu_enabled & 12U) != 0U) ? 1 : 0;
 }
 
 int vproc_lookup_cg_dir_vpath(int dirfd, char *out_vpath, size_t out_sz) {
     if (!out_vpath || out_sz == 0U) {
         return -U_EINVAL;
+    }
+    if (vdrm_is_fd(dirfd)) {
+        static const char k_rend[] = "/dev/dri/renderD128";
+        if (sizeof(k_rend) > out_sz) return -U_ENAMETOOLONG;
+        u_memcpy(out_vpath, k_rend, sizeof(k_rend));
+        return 0;
     }
     vproc_kind_t kind = VPROC_NONE;
     if (vproc_find_cg_dir_slot(dirfd, &kind, NULL, NULL, NULL, NULL, NULL, NULL) < 0) {
@@ -5506,8 +7611,12 @@ int vproc_lookup_cg_dir_vpath(int dirfd, char *out_vpath, size_t out_sz) {
 }
 
 long vproc_try_fstat(int fd, void *statbuf) {
+    if (vdrm_is_fd(fd)) {
+        return vdrm_try_fstat(fd, statbuf);
+    }
     vproc_kind_t kind = VPROC_NONE;
-    if (vproc_find_cg_dir_slot(fd, &kind, NULL, NULL, NULL, NULL, NULL, NULL) < 0) {
+    int slot = vproc_find_cg_dir_slot(fd, &kind, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (slot < 0) {
         return -U_ENOENT;
     }
     if (statbuf == NULL) {
@@ -5517,8 +7626,34 @@ long vproc_try_fstat(int fd, void *statbuf) {
         vproc_fill_dev_full_stat(statbuf);
         return 0;
     }
-    if (kind == VPROC_PROC_STAT) {
+    if (kind == VPROC_PROC_STAT || kind == VPROC_SELF_FD_DIR) {
         return -U_ENOENT;
+    }
+    if (kind == VPROC_SELF_UID_MAP || kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS || kind == VPROC_OOM_SCORE_ADJ ||
+        kind == VPROC_OOM_ADJ) {
+        vproc_fill_stat(statbuf, 0x70000000ULL + (uint64_t)kind, 0, 0U);
+        ((vproc_stat_t *)statbuf)->st_mode = U_S_IFREG | 0644U;
+        return 0;
+    }
+    if (kind == VPROC_SELF_NS_FD) {
+        uint8_t nidx = 0U;
+        uint64_t nino = 0ULL;
+        uint64_t saved_mask;
+        u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+        if (g_vproc_cg_dirs[slot].in_use && g_vproc_cg_dirs[slot].fd == fd) {
+            nidx = g_vproc_cg_dirs[slot].ns_idx;
+            nino = g_vproc_cg_dirs[slot].ns_ino;
+        }
+        u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+        vproc_fill_ns_stat(statbuf, (int)nidx, 0, 0U);
+        if (nino != 0ULL) {
+            ((vproc_stat_t *)statbuf)->st_ino = nino;
+#if defined(__arm__)
+            ((vproc_stat_t *)statbuf)->__st_ino = (uint32_t)nino;
+#endif
+        }
+        return 0;
     }
     if (vproc_is_host_virtual_dir(kind)) {
         const char *vp = vproc_cg_dir_vpath_str(kind);
@@ -5533,8 +7668,12 @@ long vproc_try_fstat(int fd, void *statbuf) {
 }
 
 long vproc_try_fstatx(int fd, unsigned int mask, void *statxbuf) {
+    if (vdrm_is_fd(fd)) {
+        return vdrm_try_fstatx(fd, mask, statxbuf);
+    }
     vproc_kind_t kind = VPROC_NONE;
-    if (vproc_find_cg_dir_slot(fd, &kind, NULL, NULL, NULL, NULL, NULL, NULL) < 0) {
+    int slot = vproc_find_cg_dir_slot(fd, &kind, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (slot < 0) {
         return -U_ENOENT;
     }
     if (statxbuf == NULL) {
@@ -5544,8 +7683,31 @@ long vproc_try_fstatx(int fd, unsigned int mask, void *statxbuf) {
         vproc_fill_dev_full_statx(statxbuf, mask);
         return 0;
     }
-    if (kind == VPROC_PROC_STAT) {
+    if (kind == VPROC_PROC_STAT || kind == VPROC_SELF_FD_DIR) {
         return -U_ENOENT;
+    }
+    if (kind == VPROC_SELF_UID_MAP || kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS || kind == VPROC_OOM_SCORE_ADJ ||
+        kind == VPROC_OOM_ADJ) {
+        vproc_fill_statx(statxbuf, mask, 0x70000000ULL + (uint64_t)kind, 0, 0U);
+        ((u_statx_t *)statxbuf)->stx_mode = (uint16_t)(U_S_IFREG | 0644U);
+        return 0;
+    }
+    if (kind == VPROC_SELF_NS_FD) {
+        uint8_t nidx = 0U;
+        uint64_t nino = 0ULL;
+        uint64_t saved_mask;
+        u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+        if (g_vproc_cg_dirs[slot].in_use && g_vproc_cg_dirs[slot].fd == fd) {
+            nidx = g_vproc_cg_dirs[slot].ns_idx;
+            nino = g_vproc_cg_dirs[slot].ns_ino;
+        }
+        u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+        vproc_fill_ns_statx(statxbuf, mask, (int)nidx, 0, 0U);
+        if (nino != 0ULL) {
+            ((u_statx_t *)statxbuf)->stx_ino = nino;
+        }
+        return 0;
     }
     if (vproc_is_host_virtual_dir(kind)) {
         const char *vp = vproc_cg_dir_vpath_str(kind);
@@ -5602,12 +7764,17 @@ int vproc_try_listxattr(const char *vpath, int trailing_slash,
     if (!(g_state.cfg.flags & ULEXEC_FLAG_VPROC) || !vpath || vpath[0] != '/' || !out_ret) {
         return 0;
     }
+    char vmnt_alias[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, vmnt_alias, sizeof(vmnt_alias));
+    }
     int has_slash = 0;
     vproc_kind_t kind = vproc_classify_cgroup_slash(vpath, trailing_slash, &has_slash);
-    if (!vproc_is_cgroup_dir(kind) && !vproc_is_cgroup_file(kind)) {
+    if (!vproc_is_cgroup_dir(kind) && !vproc_is_cgroup_file(kind) &&
+        !vproc_is_gpu_dir(kind) && kind != VPROC_GPU_EGL_JSON && kind != VPROC_GPU_VK_JSON) {
         return 0;
     }
-    if (has_slash && vproc_is_cgroup_file(kind)) {
+    if (has_slash && (vproc_is_cgroup_file(kind) || kind == VPROC_GPU_EGL_JSON || kind == VPROC_GPU_VK_JSON)) {
         *out_ret = -U_ENOTDIR;
         return 1;
     }
@@ -5620,12 +7787,17 @@ int vproc_try_getxattr(const char *vpath, int trailing_slash,
     if (!(g_state.cfg.flags & ULEXEC_FLAG_VPROC) || !vpath || vpath[0] != '/' || !out_ret) {
         return 0;
     }
+    char vmnt_alias[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, vmnt_alias, sizeof(vmnt_alias));
+    }
     int has_slash = 0;
     vproc_kind_t kind = vproc_classify_cgroup_slash(vpath, trailing_slash, &has_slash);
-    if (!vproc_is_cgroup_dir(kind) && !vproc_is_cgroup_file(kind)) {
+    if (!vproc_is_cgroup_dir(kind) && !vproc_is_cgroup_file(kind) &&
+        !vproc_is_gpu_dir(kind) && kind != VPROC_GPU_EGL_JSON && kind != VPROC_GPU_VK_JSON) {
         return 0;
     }
-    if (has_slash && vproc_is_cgroup_file(kind)) {
+    if (has_slash && (vproc_is_cgroup_file(kind) || kind == VPROC_GPU_EGL_JSON || kind == VPROC_GPU_VK_JSON)) {
         *out_ret = -U_ENOTDIR;
         return 1;
     }
@@ -5753,6 +7925,10 @@ int vproc_try_statfs(const char *vpath, int trailing_slash, void *buf,
     if (!(g_state.cfg.flags & ULEXEC_FLAG_VPROC) || !vpath || vpath[0] != '/' || !out_ret) {
         return 0;
     }
+    char vmnt_alias[256];
+    if (vmnt_has_vproc_mounts()) {
+        vpath = vmnt_vproc_alias(vpath, vmnt_alias, sizeof(vmnt_alias));
+    }
     int has_slash = 0;
     vproc_kind_t kind = vproc_classify_cgroup_slash(vpath, trailing_slash, &has_slash);
     if (vproc_is_cgroup_dir(kind) || vproc_is_cgroup_file(kind)) {
@@ -5790,6 +7966,11 @@ int vproc_try_fstatfs(int fd, void *buf, size_t buf_sz, int is_arm32, long *out_
                                      VPROC_CGROUP2_SUPER_MAGIC, VPROC_STATFS_FLAGS);
         return 1;
     }
+    if (vproc_is_gpu_dir(kind)) {
+        *out_ret = vproc_fill_statfs(buf, buf_sz, is_arm32,
+                                     VPROC_TMPFS_MAGIC, VPROC_STATFS_FLAGS);
+        return 1;
+    }
     if (vproc_is_host_virtual_dir(kind)) {
         const char *vp = vproc_cg_dir_vpath_str(kind);
         if (vp) {
@@ -5806,15 +7987,254 @@ int vproc_try_fstatfs(int fd, void *buf, size_t buf_sz, int is_arm32, long *out_
     return 0;
 }
 
+static int parse_u32_tok(const char **pp, const char *end, uint32_t *out) {
+    const char *p = *pp;
+    while (p < end && (*p == ' ' || *p == '\t')) {
+        p++;
+    }
+    if (p >= end || *p < '0' || *p > '9') {
+        return -1;
+    }
+    uint64_t v = 0ULL;
+    while (p < end && *p >= '0' && *p <= '9') {
+        v = v * 10ULL + (uint64_t)(*p - '0');
+        if (v > 0xffffffffULL) {
+            return -1;
+        }
+        p++;
+    }
+    *out = (uint32_t)v;
+    *pp = p;
+    return 0;
+}
+
+static __attribute__((noinline)) long vproc_write_id_map(int is_gid, const char *src, size_t len) {
+    if (!(g_state.virt_ns_mask & U_CLONE_NEWUSER)) {
+        return -U_EPERM;
+    }
+    if (is_gid ? g_state.virt_gid_map_set : g_state.virt_uid_map_set) {
+        return -U_EPERM; /* Linux uid_map/gid_map is write-once per user namespace */
+    }
+    if (len == 0U || len > 4096U) {
+        return -U_EINVAL;
+    }
+
+    char copy[512];
+    size_t clen = (len < sizeof(copy)) ? len : (sizeof(copy) - 1U);
+    u_memcpy(copy, src, clen);
+    copy[clen] = '\0';
+
+    uint32_t saved_in = 0U, saved_out = 0U, saved_len = 0U;
+    int have_entry = 0;
+    int matched_cur = 0;
+    uint32_t cur_e = is_gid ? g_state.virt_egid : g_state.virt_euid;
+
+    /* Snapshot current IDs to remap consistently across all lines. */
+    uint32_t orig_ids[4];
+    uint32_t new_ids[4];
+    if (is_gid) {
+        orig_ids[0] = g_state.virt_gid;   orig_ids[1] = g_state.virt_egid;
+        orig_ids[2] = g_state.virt_sgid;  orig_ids[3] = g_state.virt_fsgid;
+    } else {
+        orig_ids[0] = g_state.virt_uid;   orig_ids[1] = g_state.virt_euid;
+        orig_ids[2] = g_state.virt_suid;  orig_ids[3] = g_state.virt_fsuid;
+    }
+    for (int i = 0; i < 4; i++) {
+        new_ids[i] = orig_ids[i];
+    }
+
+    const char *p = copy;
+    const char *end = copy + clen;
+    while (p < end) {
+        const char *eol = p;
+        while (eol < end && *eol != '\n') {
+            eol++;
+        }
+        const char *lp = p;
+        while (lp < eol && (*lp == ' ' || *lp == '\t' || *lp == '\r')) {
+            lp++;
+        }
+        if (lp < eol) {
+            uint32_t id_in = 0U, id_out = 0U, id_len = 0U;
+            if (parse_u32_tok(&lp, eol, &id_in) < 0 ||
+                parse_u32_tok(&lp, eol, &id_out) < 0 ||
+                parse_u32_tok(&lp, eol, &id_len) < 0 ||
+                id_len == 0U ||
+                (uint64_t)id_in + (uint64_t)id_len - 1ULL > 0xffffffffULL ||
+                (uint64_t)id_out + (uint64_t)id_len - 1ULL > 0xffffffffULL) {
+                return -U_EINVAL;
+            }
+            while (lp < eol && (*lp == ' ' || *lp == '\t' || *lp == '\r')) {
+                lp++;
+            }
+            if (lp != eol) {
+                return -U_EINVAL;
+            }
+            if (!have_entry || (!matched_cur && cur_e >= id_out && (cur_e - id_out) < id_len)) {
+                saved_in  = id_in;
+                saved_out = id_out;
+                saved_len = id_len;
+                have_entry = 1;
+                if (cur_e >= id_out && (cur_e - id_out) < id_len) {
+                    matched_cur = 1;
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                if (orig_ids[i] >= id_out && (orig_ids[i] - id_out) < id_len) {
+                    new_ids[i] = id_in + (orig_ids[i] - id_out);
+                }
+            }
+        }
+        p = (eol < end) ? (eol + 1) : end;
+    }
+
+    if (!have_entry) {
+        return -U_EINVAL;
+    }
+
+    if (is_gid) {
+        g_state.virt_gid_map_in  = saved_in;
+        g_state.virt_gid_map_out = saved_out;
+        g_state.virt_gid_map_len = saved_len;
+        g_state.virt_gid_map_set = 1U;
+        g_state.virt_gid   = new_ids[0];
+        g_state.virt_egid  = new_ids[1];
+        g_state.virt_sgid  = new_ids[2];
+        g_state.virt_fsgid = new_ids[3];
+    } else {
+        g_state.virt_uid_map_in  = saved_in;
+        g_state.virt_uid_map_out = saved_out;
+        g_state.virt_uid_map_len = saved_len;
+        g_state.virt_uid_map_set = 1U;
+        g_state.virt_uid   = new_ids[0];
+        g_state.virt_euid  = new_ids[1];
+        g_state.virt_suid  = new_ids[2];
+        g_state.virt_fsuid = new_ids[3];
+    }
+    return (long)len;
+}
+
+int vproc_is_dev_full_fd(int fd) {
+    vproc_kind_t kind = VPROC_NONE;
+    if (vproc_find_cg_dir_slot(fd, &kind, NULL, NULL, NULL, NULL, NULL, NULL) < 0) {
+        return 0;
+    }
+    return (kind == VPROC_DEV_FULL) ? 1 : 0;
+}
+
+long vproc_try_setns(int fd, int nstype) {
+    static const uint32_t k_ns_flags[9] = {
+        (uint32_t)U_CLONE_NEWUSER,
+        (uint32_t)U_CLONE_NEWPID,
+        (uint32_t)U_CLONE_NEWPID,
+        (uint32_t)U_CLONE_NEWNET,
+        (uint32_t)U_CLONE_NEWNS,
+        (uint32_t)U_CLONE_NEWIPC,
+        (uint32_t)U_CLONE_NEWUTS,
+        (uint32_t)U_CLONE_NEWCGROUP,
+        (uint32_t)U_CLONE_NEWTIME,
+    };
+    vproc_kind_t kind = VPROC_NONE;
+    int slot = vproc_find_cg_dir_slot(fd, &kind, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (slot < 0 || kind != VPROC_SELF_NS_FD) {
+        return -U_ENOENT;
+    }
+    uint8_t nidx = 0U;
+    uint64_t saved_mask;
+    u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+    if (g_vproc_cg_dirs[slot].in_use && g_vproc_cg_dirs[slot].fd == fd) {
+        nidx = g_vproc_cg_dirs[slot].ns_idx;
+    }
+    u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+    if (nidx >= 9U) {
+        return -U_EINVAL;
+    }
+    uint32_t fd_flag = k_ns_flags[nidx];
+    if (nstype != 0 && (uint32_t)nstype != fd_flag) {
+        return -U_EINVAL;
+    }
+    sigsys_apply_virt_ns((unsigned long)fd_flag, 0);
+    return 0;
+}
+
+static __attribute__((noinline)) long vproc_apply_oom_clamp_write(
+    uint32_t oom_pid, uint32_t oom_tid, int is_legacy, const char *raw_in, size_t sl
+) {
+    char raw[48];
+    if (sl >= sizeof(raw)) {
+        sl = sizeof(raw) - 1U;
+    }
+    if (sl > 0U) {
+        u_memcpy(raw, raw_in, sl);
+    }
+    raw[sl] = '\0';
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t') p++;
+    int neg = 0;
+    if (*p == '-') {
+        neg = 1;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        return -U_EINVAL;
+    }
+    int64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val < 1000000LL) {
+            val = val * 10LL + (int64_t)(*p - '0');
+        }
+        p++;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '\0') {
+        return -U_EINVAL;
+    }
+    if (neg) val = -val;
+    if (is_legacy) {
+        if (val < -17LL || val > 15LL) return -U_EINVAL;
+        int64_t min_leg = ((int64_t)g_state.lmkd_min_oom_adj * 15LL + 999LL) / 1000LL;
+        if (min_leg > 15LL) min_leg = 15LL;
+        if (g_state.lmkd_min_oom_adj >= 0 && val < min_leg) {
+            val = min_leg;
+        }
+    } else {
+        if (val < -1000LL || val > 1000LL) return -U_EINVAL;
+        if (g_state.lmkd_min_oom_adj >= 0 && val < (int64_t)g_state.lmkd_min_oom_adj) {
+            val = (int64_t)g_state.lmkd_min_oom_adj;
+        }
+    }
+    char hpath[96];
+    vproc_build_oom_host_path(oom_pid, oom_tid, is_legacy, hpath, sizeof(hpath));
+    long hfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)hpath,
+                           U_O_WRONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (hfd < 0) {
+        return hfd;
+    }
+    char out[32];
+    u_fmt_int((int)val, out, sizeof(out));
+    size_t olen = u_strlen(out);
+    long wr = raw_syscall(U_NR_write, hfd, (long)(uintptr_t)out, (long)olen, 0, 0, 0);
+    raw_syscall(U_NR_close, hfd, 0, 0, 0, 0, 0);
+    return (wr < 0) ? wr : 0;
+}
+
 long vproc_try_write(int fd, long buf, long len) {
     vproc_kind_t kind = VPROC_NONE;
     int is_opath = 0;
     int is_writable = 0;
-    if (vproc_find_cg_dir_slot(fd, &kind, &is_opath, &is_writable,
-                               NULL, NULL, NULL, NULL) < 0) {
+    int slot = vproc_find_cg_dir_slot(fd, &kind, &is_opath, &is_writable,
+                                      NULL, NULL, NULL, NULL);
+    if (slot < 0) {
         return -U_ENOENT;
     }
-    if (kind != VPROC_DEV_FULL) {
+    if (kind != VPROC_DEV_FULL &&
+        kind != VPROC_SELF_UID_MAP &&
+        kind != VPROC_SELF_GID_MAP &&
+        kind != VPROC_SELF_SETGROUPS &&
+        kind != VPROC_OOM_SCORE_ADJ &&
+        kind != VPROC_OOM_ADJ) {
         return -U_ENOENT;
     }
     if (is_opath || !is_writable) {
@@ -5823,7 +8243,54 @@ long vproc_try_write(int fd, long buf, long len) {
     if (buf == 0 && len > 0) {
         return -U_EFAULT;
     }
-    return -U_ENOSPC;
+    if (kind == VPROC_DEV_FULL) {
+        return -U_ENOSPC;
+    }
+    if (len < 0) {
+        return -U_EINVAL;
+    }
+    if (kind == VPROC_OOM_SCORE_ADJ || kind == VPROC_OOM_ADJ) {
+        uint32_t oom_pid = 0U, oom_tid = 0U;
+        uint64_t saved_mask;
+        u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+        if (g_vproc_cg_dirs[slot].in_use && g_vproc_cg_dirs[slot].fd == fd) {
+            oom_pid = g_vproc_cg_dirs[slot].oom_pid;
+            oom_tid = g_vproc_cg_dirs[slot].oom_tid;
+        }
+        u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+        long r = vproc_apply_oom_clamp_write(oom_pid, oom_tid,
+                                             (kind == VPROC_OOM_ADJ) ? 1 : 0,
+                                             (const char *)(uintptr_t)buf, (size_t)len);
+        return (r < 0) ? r : len;
+    }
+    if (kind == VPROC_SELF_SETGROUPS) {
+        char sg[32];
+        size_t sl = ((size_t)len < sizeof(sg) - 1U) ? (size_t)len : (sizeof(sg) - 1U);
+        if (sl > 0U) {
+            u_memcpy(sg, (const void *)(uintptr_t)buf, sl);
+        }
+        while (sl > 0U && (sg[sl - 1U] == '\n' || sg[sl - 1U] == '\r' ||
+                           sg[sl - 1U] == ' '  || sg[sl - 1U] == '\t')) {
+            sl--;
+        }
+        sg[sl] = '\0';
+        if (u_strcmp(sg, "deny") == 0) {
+            if (g_state.virt_gid_map_set) {
+                return -U_EPERM;
+            }
+            g_state.virt_setgroups_deny = 1U;
+            return len;
+        }
+        if (u_strcmp(sg, "allow") == 0) {
+            if (g_state.virt_setgroups_deny) {
+                return -U_EPERM;
+            }
+            return len;
+        }
+        return -U_EINVAL;
+    }
+    return vproc_write_id_map((kind == VPROC_SELF_GID_MAP) ? 1 : 0,
+                              (const char *)(uintptr_t)buf, (size_t)len);
 }
 
 long vproc_try_getdents64(int fd, void *dirp, size_t count) {
@@ -5840,11 +8307,65 @@ long vproc_try_getdents64(int fd, void *dirp, size_t count) {
     if (is_opath) {
         return -U_EBADF;
     }
-    if (kind == VPROC_DEV_FULL || kind == VPROC_PROC_STAT) {
+    if (kind == VPROC_DEV_FULL || kind == VPROC_PROC_STAT ||
+        kind == VPROC_SELF_UID_MAP || kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS || kind == VPROC_SELF_NS_FD ||
+        kind == VPROC_OOM_SCORE_ADJ || kind == VPROC_OOM_ADJ) {
         return -U_ENOTDIR;
     }
     if (!dirp) {
         return -U_EFAULT;
+    }
+    if (kind == VPROC_SELF_FD_DIR) {
+        for (;;) {
+            long n = raw_syscall(U_NR_getdents64, (long)fd,
+                                 (long)(uintptr_t)dirp, (long)count, 0, 0, 0);
+            if (n <= 0) {
+                return n;
+            }
+            uint8_t *buf = (uint8_t *)dirp;
+            size_t off = 0U;
+            size_t out_off = 0U;
+            while (off + 19U <= (size_t)n) {
+                uint16_t reclen = 0U;
+                u_memcpy(&reclen, buf + off + 16U, 2U);
+                if (reclen < 19U || off + (size_t)reclen > (size_t)n) {
+                    break;
+                }
+                const char *nm = (const char *)(buf + off + 19U);
+                size_t max_nl = (size_t)reclen - 19U;
+                int hide = 0;
+                if (max_nl > 0U && nm[0] >= '0' && nm[0] <= '9') {
+                    uint64_t val = 0ULL;
+                    size_t k = 0U;
+                    int all_digits = 1;
+                    while (k < max_nl && nm[k] != '\0') {
+                        if (nm[k] < '0' || nm[k] > '9') {
+                            all_digits = 0;
+                            break;
+                        }
+                        if (val <= 0x7fffffffULL) {
+                            val = val * 10ULL + (uint64_t)(nm[k] - '0');
+                        }
+                        k++;
+                    }
+                    if (all_digits && k > 0U && k < max_nl && val <= 0x7fffffffULL &&
+                        ulexec_is_internal_fd((int)val)) {
+                        hide = 1;
+                    }
+                }
+                if (!hide) {
+                    if (out_off != off) {
+                        u_memmove(buf + out_off, buf + off, reclen);
+                    }
+                    out_off += reclen;
+                }
+                off += reclen;
+            }
+            if (out_off > 0U) {
+                return (long)out_off;
+            }
+        }
     }
     if (seekable) {
         int64_t kpos = vproc_fd_lseek_raw(fd, 0, U_SEEK_CUR);
@@ -5929,11 +8450,67 @@ long vproc_try_getdents(int fd, void *dirp, size_t count) {
     if (is_opath) {
         return -U_EBADF;
     }
-    if (kind == VPROC_DEV_FULL || kind == VPROC_PROC_STAT) {
+    if (kind == VPROC_DEV_FULL || kind == VPROC_PROC_STAT ||
+        kind == VPROC_SELF_UID_MAP || kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS || kind == VPROC_SELF_NS_FD ||
+        kind == VPROC_OOM_SCORE_ADJ || kind == VPROC_OOM_ADJ) {
         return -U_ENOTDIR;
     }
     if (!dirp) {
         return -U_EFAULT;
+    }
+    if (kind == VPROC_SELF_FD_DIR) {
+        const size_t reclen_off = 2U * sizeof(unsigned long);
+        const size_t name_off   = reclen_off + sizeof(uint16_t);
+        for (;;) {
+            long n = raw_syscall(U_NR_getdents, (long)fd,
+                                 (long)(uintptr_t)dirp, (long)count, 0, 0, 0);
+            if (n <= 0) {
+                return n;
+            }
+            uint8_t *buf = (uint8_t *)dirp;
+            size_t off = 0U;
+            size_t out_off = 0U;
+            while (off + name_off < (size_t)n) {
+                uint16_t reclen = 0U;
+                u_memcpy(&reclen, buf + off + reclen_off, 2U);
+                if (reclen <= name_off || off + (size_t)reclen > (size_t)n) {
+                    break;
+                }
+                const char *nm = (const char *)(buf + off + name_off);
+                size_t max_nl = (size_t)reclen - name_off;
+                int hide = 0;
+                if (max_nl > 0U && nm[0] >= '0' && nm[0] <= '9') {
+                    uint64_t val = 0ULL;
+                    size_t k = 0U;
+                    int all_digits = 1;
+                    while (k < max_nl && nm[k] != '\0') {
+                        if (nm[k] < '0' || nm[k] > '9') {
+                            all_digits = 0;
+                            break;
+                        }
+                        if (val <= 0x7fffffffULL) {
+                            val = val * 10ULL + (uint64_t)(nm[k] - '0');
+                        }
+                        k++;
+                    }
+                    if (all_digits && k > 0U && k < max_nl && val <= 0x7fffffffULL &&
+                        ulexec_is_internal_fd((int)val)) {
+                        hide = 1;
+                    }
+                }
+                if (!hide) {
+                    if (out_off != off) {
+                        u_memmove(buf + out_off, buf + off, reclen);
+                    }
+                    out_off += reclen;
+                }
+                off += reclen;
+            }
+            if (out_off > 0U) {
+                return (long)out_off;
+            }
+        }
     }
     if (seekable) {
         int64_t kpos = vproc_fd_lseek_raw(fd, 0, U_SEEK_CUR);
@@ -6028,7 +8605,10 @@ int64_t vproc_try_lseek(int fd, int64_t offset, int whence) {
     if (is_opath) {
         return -U_EBADF;
     }
-    if (kind == VPROC_DEV_FULL) {
+    if (kind == VPROC_DEV_FULL || kind == VPROC_SELF_FD_DIR ||
+        kind == VPROC_SELF_UID_MAP || kind == VPROC_SELF_GID_MAP ||
+        kind == VPROC_SELF_SETGROUPS || kind == VPROC_SELF_NS_FD ||
+        kind == VPROC_OOM_SCORE_ADJ || kind == VPROC_OOM_ADJ) {
         return vproc_fd_lseek_raw(fd, offset, whence);
     }
     if (kind == VPROC_PROC_STAT) {
@@ -6038,7 +8618,7 @@ int64_t vproc_try_lseek(int fd, int64_t offset, int whence) {
             int cloexec = (fd_flags >= 0 && (fd_flags & 1L /* FD_CLOEXEC */)) ? 1 : 0;
             int sflags = (cloexec ? U_O_CLOEXEC : 0) |
                          ((fl_flags >= 0 && (fl_flags & U_O_NONBLOCK)) ? U_O_NONBLOCK : 0);
-            long nfd = synth_proc_stat(sflags);
+            long nfd = synth_proc_stat_or_filtered(sflags);
             if (nfd >= 0) {
                 long dr = (nfd == (long)fd)
                           ? nfd
@@ -6123,10 +8703,26 @@ int vproc_try_close_fd(int fd, long *out_ret) {
     }
     int handled = 0;
     long r = 0;
+    int flush_oom = 0;
+    int flush_leg = 0;
+    uint32_t flush_pid = 0U, flush_tid = 0U;
+    char flush_buf[48];
+    long flush_n = 0;
     uint64_t saved_mask;
     u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
     for (int i = 0; i < VPROC_CG_DIR_SLOTS; i++) {
         if (g_vproc_cg_dirs[i].in_use && g_vproc_cg_dirs[i].fd == fd) {
+            if ((g_vproc_cg_dirs[i].kind == VPROC_OOM_SCORE_ADJ ||
+                 g_vproc_cg_dirs[i].kind == VPROC_OOM_ADJ) &&
+                g_vproc_cg_dirs[i].is_writable && !ulexec_is_cg_fd(fd)) {
+                flush_n = u_sys_pread64(fd, flush_buf, sizeof(flush_buf) - 1U, 0ULL);
+                if (flush_n > 0) {
+                    flush_oom = 1;
+                    flush_leg = (g_vproc_cg_dirs[i].kind == VPROC_OOM_ADJ) ? 1 : 0;
+                    flush_pid = g_vproc_cg_dirs[i].oom_pid;
+                    flush_tid = g_vproc_cg_dirs[i].oom_tid;
+                }
+            }
             g_vproc_cg_dirs[i].in_use = 0;
             if (g_vproc_cg_count > 0) g_vproc_cg_count--;
             r = raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
@@ -6135,10 +8731,47 @@ int vproc_try_close_fd(int fd, long *out_ret) {
         }
     }
     u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+    if (flush_oom) {
+        (void)vproc_apply_oom_clamp_write(flush_pid, flush_tid, flush_leg,
+                                          flush_buf, (size_t)flush_n);
+    }
     if (handled && out_ret) {
         *out_ret = r;
     }
     return handled;
+}
+
+void vproc_before_fd_overwrite(int fd) {
+    if (g_vproc_cg_count <= 0 || fd < 0 || ulexec_is_cg_fd(fd)) {
+        return;
+    }
+    int flush_oom = 0, flush_leg = 0;
+    uint32_t flush_pid = 0U, flush_tid = 0U;
+    char flush_buf[48];
+    long flush_n = 0;
+    uint64_t saved_mask;
+    u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+    for (int i = 0; i < VPROC_CG_DIR_SLOTS; i++) {
+        if (g_vproc_cg_dirs[i].in_use && g_vproc_cg_dirs[i].fd == fd) {
+            if ((g_vproc_cg_dirs[i].kind == VPROC_OOM_SCORE_ADJ ||
+                 g_vproc_cg_dirs[i].kind == VPROC_OOM_ADJ) &&
+                g_vproc_cg_dirs[i].is_writable) {
+                flush_n = u_sys_pread64(fd, flush_buf, sizeof(flush_buf) - 1U, 0ULL);
+                if (flush_n > 0) {
+                    flush_oom = 1;
+                    flush_leg = (g_vproc_cg_dirs[i].kind == VPROC_OOM_ADJ) ? 1 : 0;
+                    flush_pid = g_vproc_cg_dirs[i].oom_pid;
+                    flush_tid = g_vproc_cg_dirs[i].oom_tid;
+                }
+            }
+            break;
+        }
+    }
+    u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+    if (flush_oom) {
+        (void)vproc_apply_oom_clamp_write(flush_pid, flush_tid, flush_leg,
+                                          flush_buf, (size_t)flush_n);
+    }
 }
 
 void vproc_on_fd_close(int fd) {
@@ -6201,6 +8834,10 @@ void vproc_on_fd_dup(int oldfd, int newfd) {
                     g_vproc_cg_dirs[dst].st_dev      = g_vproc_cg_dirs[src].st_dev;
                     g_vproc_cg_dirs[dst].st_ino      = g_vproc_cg_dirs[src].st_ino;
                     g_vproc_cg_dirs[dst].pos         = g_vproc_cg_dirs[src].pos;
+                    g_vproc_cg_dirs[dst].ns_ino      = g_vproc_cg_dirs[src].ns_ino;
+                    g_vproc_cg_dirs[dst].ns_idx      = g_vproc_cg_dirs[src].ns_idx;
+                    g_vproc_cg_dirs[dst].oom_pid     = g_vproc_cg_dirs[src].oom_pid;
+                    g_vproc_cg_dirs[dst].oom_tid     = g_vproc_cg_dirs[src].oom_tid;
                     g_vproc_cg_count++;
                 } else if (attempt == 0) {
                     need_reap = 1;

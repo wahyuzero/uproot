@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 ifeq ($(origin CC),default)
     CC := clang
 endif
@@ -16,7 +20,7 @@ endif
 
 ARCH    ?= $(HOST_ARCH)
 TARGET  := ../uproot
-C_SRCS  := util.c elf_loader.c vfs_cache.c vfs.c vproc.c vshm.c vnet.c seccomp_bpf.c sigsys.c main.c
+C_SRCS  := util.c elf_loader.c vfs_cache.c vfs.c vmount.c vproc.c vdrm.c vshm.c vnet.c seccomp_bpf.c seccomp_chain.c sigsys.c ovl_diff.c main.c
 
 ifeq ($(ARCH),aarch64)
     START_SRC   := start.S

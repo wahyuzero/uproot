@@ -67,6 +67,9 @@ typedef struct {
     uint32_t          gen;
     uint8_t           valid;
     uint8_t           val;
+    uint16_t          lmask;
+    uint8_t           lmask_valid;
+    uint8_t           _pad[3];
 } vc_root_opq_t;
 
 typedef struct {
@@ -92,6 +95,7 @@ static volatile uint32_t g_cwd_gen;
 static volatile uint32_t g_openat2_probe_lock;
 static volatile uint32_t g_root_fd_lock;
 static volatile uint32_t g_upper_fd_lock;
+static volatile uint32_t g_lower_fd_locks[ULEXEC_MAX_OVL_LOWERS];
 static vc_cwd_cache_t    g_cwd;
 static vc_pfx_bucket_t   g_pfx_cache[VC_PFX_BUCKETS];
 static vc_root_opq_t     g_root_opq;
@@ -414,7 +418,8 @@ int vfs_cache_lookup_prefix(
     if (out_gen) {
         *out_gen = cur_gen;
     }
-    if (!raw_dir || raw_len <= 1U || raw_len >= VC_PFX_RAW_CAP ||
+    if (g_state.virt_chroot_active || vmnt_has_mounts() ||
+        !raw_dir || raw_len <= 1U || raw_len >= VC_PFX_RAW_CAP ||
         raw_dir[0] != '/' || vc_is_proc_or_dev(raw_dir, raw_len)) {
         return 0;
     }
@@ -450,6 +455,9 @@ void vfs_cache_store_prefix(
     uint32_t                snap_gen,
     const vfs_prefix_hit_t *val
 ) {
+    if (g_state.virt_chroot_active || vmnt_has_mounts()) {
+        return;
+    }
     if (!raw_dir || !val || raw_len <= 1U || raw_len >= VC_PFX_RAW_CAP ||
         raw_dir[0] != '/' || val->canon_len <= 1U ||
         val->canon_len >= sizeof(val->canon_vpath) ||
@@ -495,12 +503,13 @@ void vfs_cache_store_prefix(
         dst->raw_dir[raw_len] = '\0';
         u_memcpy(dst->val.canon_vpath, val->canon_vpath, (size_t)val->canon_len);
         dst->val.canon_vpath[val->canon_len] = '\0';
-        dst->val.canon_len   = val->canon_len;
-        dst->val.in_ovl      = val->in_ovl;
-        dst->val.upper_alive = val->upper_alive;
-        dst->val.self_opq    = val->self_opq;
-        dst->val.root_opq    = val->root_opq;
-        dst->val.hops        = val->hops;
+        dst->val.canon_len        = val->canon_len;
+        dst->val.lower_alive_mask = val->lower_alive_mask;
+        dst->val.in_ovl           = val->in_ovl;
+        dst->val.upper_alive      = val->upper_alive;
+        dst->val.self_opq         = val->self_opq;
+        dst->val.root_opq         = val->root_opq;
+        dst->val.hops             = val->hops;
         dst->valid = 1U;
     }
     u_atomic_store32_rel(&b->lock, 0U);
@@ -531,9 +540,48 @@ void vfs_cache_set_root_opq(uint32_t snap_gen, int val) {
     }
     if (vfs_cache_opq_gen() == snap_gen) {
         g_root_opq.valid = 0U;
+        if (g_root_opq.gen != snap_gen) {
+            g_root_opq.lmask_valid = 0U;
+        }
         g_root_opq.gen   = snap_gen;
         g_root_opq.val   = val ? 1U : 0U;
         g_root_opq.valid = 1U;
+    }
+    u_atomic_store32_rel(&g_root_opq.lock, 0U);
+}
+
+int vfs_cache_get_root_lower_mask(uint32_t snap_gen, uint16_t *out_mask) {
+    if (!out_mask || vfs_cache_opq_gen() != snap_gen) {
+        return 0;
+    }
+    if (u_atomic_cas32(&g_root_opq.lock, 0U, 1U) != 0U) {
+        return 0;
+    }
+    int hit = 0;
+    if (g_root_opq.lmask_valid && g_root_opq.gen == snap_gen &&
+        vfs_cache_opq_gen() == snap_gen) {
+        *out_mask = g_root_opq.lmask;
+        hit = 1;
+    }
+    u_atomic_store32_rel(&g_root_opq.lock, 0U);
+    return hit;
+}
+
+void vfs_cache_set_root_lower_mask(uint32_t snap_gen, uint16_t mask) {
+    if (vfs_cache_opq_gen() != snap_gen) {
+        return;
+    }
+    if (u_atomic_cas32(&g_root_opq.lock, 0U, 1U) != 0U) {
+        return;
+    }
+    if (vfs_cache_opq_gen() == snap_gen) {
+        if (g_root_opq.gen != snap_gen) {
+            g_root_opq.valid = 0U;
+        }
+        g_root_opq.lmask_valid = 0U;
+        g_root_opq.gen         = snap_gen;
+        g_root_opq.lmask       = mask;
+        g_root_opq.lmask_valid = 1U;
     }
     u_atomic_store32_rel(&g_root_opq.lock, 0U);
 }
@@ -687,6 +735,26 @@ int vfs_cache_get_upper_fd(void) {
     );
 }
 
+int vfs_cache_get_lower_fd(uint32_t idx) {
+    if (idx == 0U) {
+        return vfs_cache_get_root_fd();
+    }
+    uint32_t cnt = g_state.ovl_lower_count;
+    if (cnt > ULEXEC_MAX_OVL_LOWERS) {
+        cnt = ULEXEC_MAX_OVL_LOWERS;
+    }
+    if (!vfs_overlay_active() || idx >= cnt || g_state.ovl_lowers[idx][0] != '/') {
+        return -1;
+    }
+    return vc_open_protected_dirfd(
+        g_state.ovl_lowers[idx],
+        ULEXEC_OVL_LOWER_FD_BASE + (int)idx,
+        &g_state.ovl_lower_fd_state[idx],
+        &g_state.ovl_lower_fds[idx],
+        &g_lower_fd_locks[idx]
+    );
+}
+
 static inline const char *vc_match_prefix_rel(
     const char *host_path,
     const char *dir_path,
@@ -718,6 +786,51 @@ void vfs_cache_host_rel(const char *host_path, int *out_dirfd, const char **out_
     int    ovl  = vfs_overlay_active();
     size_t rlen = g_state.rootfs_len;
     size_t ulen = ovl ? g_state.upper_dir_len : 0U;
+
+    /* Multi-layer OverlayFS: pick longest matching prefix across upper + L0..L{N-1}. */
+    if (ovl && g_state.ovl_lower_count > 1U) {
+        uint32_t nlow = g_state.ovl_lower_count;
+        if (nlow > ULEXEC_MAX_OVL_LOWERS) {
+            nlow = ULEXEC_MAX_OVL_LOWERS;
+        }
+        int         best_kind = -1; /* -2 = upper, >=0 = lower idx */
+        size_t      best_len  = 0U;
+        const char *best_rel  = NULL;
+
+        const char *rel = vc_match_prefix_rel(host_path, g_state.cfg.upper_dir, ulen);
+        if (rel && ulen >= best_len) {
+            best_kind = -2;
+            best_len  = ulen;
+            best_rel  = rel;
+        }
+        rel = vc_match_prefix_rel(host_path, g_state.cfg.rootfs, rlen);
+        if (rel && rlen > best_len) {
+            best_kind = 0;
+            best_len  = rlen;
+            best_rel  = rel;
+        }
+        for (uint32_t i = 1U; i < nlow; i++) {
+            size_t llen = g_state.ovl_lower_lens[i];
+            if (llen > best_len) {
+                rel = vc_match_prefix_rel(host_path, g_state.ovl_lowers[i], llen);
+                if (rel) {
+                    best_kind = (int)i;
+                    best_len  = llen;
+                    best_rel  = rel;
+                }
+            }
+        }
+        if (best_rel) {
+            int dfd = (best_kind == -2) ? vfs_cache_get_upper_fd()
+                                        : vfs_cache_get_lower_fd((uint32_t)best_kind);
+            if (dfd >= 0) {
+                *out_dirfd = dfd;
+                *out_rel   = best_rel;
+                return;
+            }
+        }
+        return;
+    }
 
     /* Check longer prefix first (upper_dir wins ties) so nested upper_dir/rootfs never misroutes. */
     if (ovl && ulen >= rlen) {
@@ -781,6 +894,15 @@ int vfs_cache_is_internal_fd(int fd) {
     if (ost == 1 && fd == g_state.openat2_root_fd) {
         return 1;
     }
+    uint32_t nlow = g_state.ovl_lower_count;
+    if (nlow > ULEXEC_MAX_OVL_LOWERS) {
+        nlow = ULEXEC_MAX_OVL_LOWERS;
+    }
+    for (uint32_t i = 1U; i < nlow; i++) {
+        if (g_state.ovl_lower_fd_state[i] == 1 && fd == g_state.ovl_lower_fds[i]) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -793,7 +915,7 @@ int vfs_cache_collect_internal_fds(
     if (!out_fds || cap <= 0 || first > last) {
         return 0;
     }
-    int cands[3];
+    int cands[3 + ULEXEC_MAX_OVL_LOWERS];
     int nc = 0;
 
     int rst = g_state.root_dir_state;
@@ -809,6 +931,15 @@ int vfs_cache_collect_internal_fds(
     }
     if (ost == 1 && g_state.openat2_root_fd >= 0) {
         cands[nc++] = g_state.openat2_root_fd;
+    }
+    uint32_t nlow = g_state.ovl_lower_count;
+    if (nlow > ULEXEC_MAX_OVL_LOWERS) {
+        nlow = ULEXEC_MAX_OVL_LOWERS;
+    }
+    for (uint32_t i = 1U; i < nlow; i++) {
+        if (g_state.ovl_lower_fd_state[i] == 1 && g_state.ovl_lower_fds[i] >= 0) {
+            cands[nc++] = g_state.ovl_lower_fds[i];
+        }
     }
 
     int n = 0;
@@ -837,7 +968,9 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
     }
     /* Mandatory safety gate: only probe/run after sigsys_handler is installed
      * (so Zygote seccomp SIGSYS traps on syscall 437 convert to -ENOSYS). */
-    if (!g_state.sigsys_ready || g_state.openat2_state < 0 || vfs_overlay_active()) {
+    vmnt_sync_pivot_root();
+    if (!g_state.sigsys_ready || g_state.openat2_state < 0 || vfs_overlay_active() ||
+        g_state.virt_chroot_active || vmnt_has_mounts()) {
         return 0L;
     }
     if (!g_meta.ready || !path || path[0] == '\0') {
@@ -910,6 +1043,19 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
         vlen >= 14U && u_memcmp(vpath, "/sys/fs/cgroup", 14U) == 0 &&
         (vlen == 14U || vpath[14] == '/')) {
         return 0L;
+    }
+    if (g_state.gpu_enabled != 0U) {
+        if ((vlen >= 10U && u_memcmp(vpath, "/etc/glvnd", 10U) == 0) ||
+            (vlen >= 11U && u_memcmp(vpath, "/etc/vulkan", 11U) == 0) ||
+            (vlen >= 16U && u_memcmp(vpath, "/usr/lib/.uproot", 16U) == 0) ||
+            (vlen == 21U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock", 21U) == 0) ||
+            ((g_state.gpu_enabled & 2U) != 0U && vlen >= 11U &&
+             ((vlen >= 15U && u_memcmp(vpath, "/usr/lib/libEGL", 15U) == 0) ||
+              (vlen >= 18U && u_memcmp(vpath, "/usr/lib/libGLESv2", 18U) == 0) ||
+              (u_memcmp(vpath, "/lib/libEGL", 11U) == 0) ||
+              (vlen >= 14U && u_memcmp(vpath, "/lib/libGLESv2", 14U) == 0)))) {
+            return 0L;
+        }
     }
     if (vfs_cache_find_mount(vpath, vlen, NULL) >= 0) {
         return 0L;

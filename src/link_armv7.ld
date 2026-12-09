@@ -15,10 +15,11 @@
 ENTRY(_start)
 
 PHDRS {
-    text  PT_LOAD FLAGS(5); /* PF_R | PF_X */
-    ro    PT_LOAD FLAGS(4); /* PF_R        */
-    data  PT_LOAD FLAGS(6); /* PF_R | PF_W */
-    tramp PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    text      PT_LOAD      FLAGS(5); /* PF_R | PF_X */
+    ro        PT_LOAD      FLAGS(4); /* PF_R        */
+    data      PT_LOAD      FLAGS(6); /* PF_R | PF_W */
+    tramp     PT_LOAD      FLAGS(5); /* PF_R | PF_X */
+    gnu_stack PT_GNU_STACK FLAGS(6); /* PF_R | PF_W (non-exec stack; avoids READ_IMPLIES_EXEC on Linux < 5.8) */
 }
 
 SECTIONS {

@@ -1284,6 +1284,7 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
         (flags & U_MAP_PRIVATE) == 0 ||
         (g_state.cfg.flags & ULEXEC_FLAG_NO_FAST_SVC) != 0U ||
         g_state.is_go_guest != 0 ||
+        u_atomic_load32_acq(&g_inner_bpf_count) != 0U ||
         u_atomic_load32_acq(&s_dyn_veneers) >= SVC_MAX_DYN_VENEERS) {
         return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
     }

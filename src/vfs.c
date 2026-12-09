@@ -432,6 +432,38 @@ static char g_sock_dir_real[ULEXEC_MAX_PATH];
 static char g_shm_dir_real[ULEXEC_MAX_PATH];
 static char g_rootfs_real[ULEXEC_MAX_PATH];
 static char g_upper_dir_real[ULEXEC_MAX_PATH];
+static char g_ovl_lower_real[ULEXEC_MAX_OVL_LOWERS][ULEXEC_MAX_PATH];
+static size_t g_ovl_lower_real_len[ULEXEC_MAX_OVL_LOWERS];
+
+static inline uint32_t ovl_lower_count(void) {
+    uint32_t c = g_state.ovl_lower_count;
+    if (c <= 1U) {
+        return 1U;
+    }
+    return (c > ULEXEC_MAX_OVL_LOWERS) ? ULEXEC_MAX_OVL_LOWERS : c;
+}
+
+static inline int ovl_is_multilayer(void) {
+    return (g_state.ovl_lower_count > 1U) ? 1 : 0;
+}
+
+static inline const char *ovl_lower_path(uint32_t idx) {
+    if (idx == 0U) {
+        return g_state.cfg.rootfs;
+    }
+    return g_state.ovl_lowers[idx];
+}
+
+static inline size_t ovl_lower_len(uint32_t idx) {
+    if (idx == 0U) {
+        const vfs_cache_meta_t *meta = vfs_cache_meta();
+        return (meta->ready && meta->rootfs_trim_len > 0U)
+               ? (size_t)meta->rootfs_trim_len
+               : vfs_trim_len(g_state.cfg.rootfs);
+    }
+    size_t l = g_state.ovl_lower_lens[idx];
+    return (l > 0U) ? l : vfs_trim_len(g_state.ovl_lowers[idx]);
+}
 
 typedef enum {
     OVL_NONE     = 0,
@@ -441,6 +473,18 @@ typedef enum {
 } ovl_loc_t;
 
 /* Forward declarations for OverlayFS helpers used above Section 5. */
+static __attribute__((noinline)) int ovl_lookup_vpath_ex(
+    const char *vpath,
+    size_t      vlen,
+    ovl_loc_t  *out_loc,
+    uint32_t   *out_mode,
+    int        *out_ancestor_opaque,
+    int        *out_self_opaque,
+    uint32_t   *out_lower_idx,
+    uint16_t   *out_anc_lower_mask,
+    uint16_t   *out_self_lower_mask,
+    int        *out_upper_alive
+);
 static __attribute__((noinline)) int ovl_lookup_vpath(
     const char *vpath,
     size_t      vlen,
@@ -459,7 +503,11 @@ static __attribute__((noinline)) int vfs_overlay_map_vpath(
 );
 static int ovl_is_reserved_comp(const char *comp, size_t clen);
 static int ovl_join_upper(const char *vpath, size_t vlen, char *out, size_t out_sz, size_t *out_len);
+static int ovl_join_lower_idx(uint32_t idx, const char *vpath, size_t vlen, char *out, size_t out_sz, size_t *out_len);
 static int ovl_join_lower(const char *vpath, size_t vlen, char *out, size_t out_sz, size_t *out_len);
+static long ovl_stat_in_lower(uint32_t li, const char *vpath, size_t vlen, char *tmp, size_t tmp_sz, struct u_stat *st);
+static long ovl_stat_opq_in_lower(uint32_t li, const char *vpath, size_t vlen, char *tmp, size_t tmp_sz, struct u_stat *st);
+static long ovl_stat_wh_in_lower(uint32_t li, const char *parent_vpath, size_t parent_len, const char *comp, size_t comp_len, char *tmp, size_t tmp_sz, struct u_stat *st);
 static int ovl_build_wh_in_dir(const char *dir_host, size_t dir_len, const char *comp,
                                size_t comp_len, char *out, size_t out_sz);
 static int ovl_build_opq_for_dir(const char *dir_host, size_t dir_len, char *out, size_t out_sz);
@@ -488,6 +536,290 @@ static int vfs_find_mount(const char *vpath, size_t vlen, size_t *out_dst_len) {
  * to a host path using longest dst prefix match in g_state.cfg.mounts[],
  * falling back to g_state.cfg.rootfs.
  */
+/* Phase 6.5: Zero-Config GPU virtual host passthrough mapping (0 cost when --gpu off). */
+static int vfs_is_direct_egl_vpath(const char *vpath, size_t vlen) {
+    switch (vlen) {
+    case 16U: return (u_memcmp(vpath, "/lib/libEGL.so.1", 16U) == 0);
+    case 18U: return (u_memcmp(vpath, "/usr/lib/libEGL.so", 18U) == 0);
+    case 19U: return (u_memcmp(vpath, "/lib/libGLESv2.so.2", 19U) == 0);
+    case 20U: return (u_memcmp(vpath, "/usr/lib/libEGL.so.1", 20U) == 0);
+    case 21U: return (u_memcmp(vpath, "/usr/lib/libGLESv2.so", 21U) == 0);
+    case 23U: return (u_memcmp(vpath, "/usr/lib/libGLESv2.so.2", 23U) == 0);
+    case 24U: return (u_memcmp(vpath, "/usr/lib/libEGL.so.1.0.0", 24U) == 0);
+    case 27U: return (u_memcmp(vpath, "/usr/lib/libGLESv2.so.2.0.0", 27U) == 0);
+    default:  return 0;
+    }
+}
+
+static int vfs_is_vaapi_driver_vpath(const char *vpath, size_t vlen) {
+    switch (vlen) {
+    case sizeof("/usr/lib/dri/uproot_drv_video.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/dri/uproot_drv_video.so",
+                         sizeof("/usr/lib/dri/uproot_drv_video.so") - 1U) == 0);
+    case sizeof("/usr/lib/.uproot/uproot_drv_video.so") - 1U:
+        return ((g_state.gpu_enabled & 1U) != 0U &&
+                u_memcmp(vpath, "/usr/lib/.uproot/uproot_drv_video.so",
+                         sizeof("/usr/lib/.uproot/uproot_drv_video.so") - 1U) == 0);
+    case sizeof("/usr/lib/x86_64-linux-gnu/dri/uproot_drv_video.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/x86_64-linux-gnu/dri/uproot_drv_video.so",
+                         sizeof("/usr/lib/x86_64-linux-gnu/dri/uproot_drv_video.so") - 1U) == 0);
+    case sizeof("/usr/lib/aarch64-linux-gnu/dri/uproot_drv_video.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/aarch64-linux-gnu/dri/uproot_drv_video.so",
+                         sizeof("/usr/lib/aarch64-linux-gnu/dri/uproot_drv_video.so") - 1U) == 0);
+    case sizeof("/usr/lib/arm-linux-gnueabihf/dri/uproot_drv_video.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/arm-linux-gnueabihf/dri/uproot_drv_video.so",
+                         sizeof("/usr/lib/arm-linux-gnueabihf/dri/uproot_drv_video.so") - 1U) == 0);
+    default:
+        return 0;
+    }
+}
+
+static int vfs_is_mc_lib_vpath(const char *vpath, size_t vlen) {
+    if (vlen == (sizeof("/usr/lib/libuproot_mediacodec.so") - 1U)) {
+        return (u_memcmp(vpath, "/usr/lib/libuproot_mediacodec.so",
+                         sizeof("/usr/lib/libuproot_mediacodec.so") - 1U) == 0);
+    }
+    if (vlen == (sizeof("/usr/lib/.uproot/libuproot_mediacodec.so") - 1U) &&
+        (g_state.gpu_enabled & 1U) != 0U) {
+        return (u_memcmp(vpath, "/usr/lib/.uproot/libuproot_mediacodec.so",
+                         sizeof("/usr/lib/.uproot/libuproot_mediacodec.so") - 1U) == 0);
+    }
+    return 0;
+}
+
+static int vfs_try_gpu_host_candidate(
+    const char *dir,
+    size_t      dir_len,
+    const char *mid,
+    const char *fname,
+    char       *out_host,
+    size_t      out_host_sz,
+    size_t     *out_host_len
+) {
+    size_t mlen = mid ? u_strlen(mid) : 0U;
+    size_t flen = u_strlen(fname);
+    size_t total = dir_len + mlen + flen;
+    if (total + 1U > out_host_sz) {
+        return 0;
+    }
+    size_t pos = 0U;
+    if (dir_len > 0U) {
+        u_memcpy(out_host + pos, dir, dir_len);
+        pos += dir_len;
+    }
+    if (mlen > 0U) {
+        u_memcpy(out_host + pos, mid, mlen);
+        pos += mlen;
+    }
+    u_memcpy(out_host + pos, fname, flen + 1U);
+    if (raw_syscall(U_NR_faccessat, U_AT_FDCWD, (long)(uintptr_t)out_host,
+                    0L /* F_OK */, 0, 0, 0) == 0) {
+        if (out_host_len) {
+            *out_host_len = total;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int vfs_resolve_gpu_companion_lib(
+    const char *name_glibc,
+    const char *name_musl,
+    char       *out_host,
+    size_t      out_host_sz,
+    size_t     *out_host_len
+) {
+    int is_musl = 0;
+    if (g_state.gpu_egl_lib[0] == '/') {
+        const char *p = g_state.gpu_egl_lib;
+        while (*p != '\0') {
+            if (p[0] == '_' && p[1] == 'm' && p[2] == 'u' &&
+                p[3] == 's' && p[4] == 'l' && p[5] == '.') {
+                is_musl = 1;
+                break;
+            }
+            p++;
+        }
+    } else {
+        static int s_vfs_gpu_musl = -1;
+        if (s_vfs_gpu_musl < 0) {
+            s_vfs_gpu_musl = 0;
+            size_t rlen = u_strlen(g_state.cfg.rootfs);
+            while (rlen > 1U && g_state.cfg.rootfs[rlen - 1U] == '/') {
+                rlen--;
+            }
+            static const char *const k_musl_lds[] = {
+                "/lib/ld-musl-aarch64.so.1",
+                "/lib/ld-musl-x86_64.so.1",
+                "/lib/ld-musl-armhf.so.1",
+                "/lib/ld-musl-arm.so.1"
+            };
+            for (size_t i = 0U; i < sizeof(k_musl_lds) / sizeof(k_musl_lds[0]); i++) {
+                if (vfs_try_gpu_host_candidate(g_state.cfg.rootfs, rlen, NULL,
+                                               k_musl_lds[i], out_host, out_host_sz, NULL)) {
+                    s_vfs_gpu_musl = 1;
+                    break;
+                }
+            }
+        }
+        is_musl = s_vfs_gpu_musl;
+    }
+
+    const char *fname = is_musl ? name_musl : name_glibc;
+    if (g_state.gpu_egl_lib[0] == '/') {
+        size_t dlen = u_strlen(g_state.gpu_egl_lib);
+        while (dlen > 0U && g_state.gpu_egl_lib[dlen - 1U] != '/') {
+            dlen--;
+        }
+        if (dlen > 0U && vfs_try_gpu_host_candidate(g_state.gpu_egl_lib, dlen, NULL,
+                                                    fname, out_host, out_host_sz, out_host_len)) {
+            return 1;
+        }
+    }
+    if (g_state.cfg.ulexec_bin[0] == '/') {
+        size_t blen = u_strlen(g_state.cfg.ulexec_bin);
+        while (blen > 0U && g_state.cfg.ulexec_bin[blen - 1U] != '/') {
+            blen--;
+        }
+        if (blen > 0U) {
+            if (vfs_try_gpu_host_candidate(g_state.cfg.ulexec_bin, blen, "gpu/",
+                                           fname, out_host, out_host_sz, out_host_len)) {
+                return 1;
+            }
+            if (vfs_try_gpu_host_candidate(g_state.cfg.ulexec_bin, blen, NULL,
+                                           fname, out_host, out_host_sz, out_host_len)) {
+                return 1;
+            }
+            if (vfs_try_gpu_host_candidate(g_state.cfg.ulexec_bin, blen, "../lib/uproot/",
+                                           fname, out_host, out_host_sz, out_host_len)) {
+                return 1;
+            }
+        }
+    }
+    if (vfs_try_gpu_host_candidate("/data/data/com.termux/files/usr/lib/uproot/", 43U, NULL,
+                                   fname, out_host, out_host_sz, out_host_len)) {
+        return 1;
+    }
+    if (vfs_try_gpu_host_candidate("/usr/lib/uproot/", 16U, NULL,
+                                   fname, out_host, out_host_sz, out_host_len)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int vfs_is_gpu_ro_vpath(const char *vpath) {
+    if (g_state.gpu_enabled == 0U || !vpath || vpath[0] != '/') {
+        return 0;
+    }
+    size_t vlen = u_strlen(vpath);
+    if (vlen < 16U || vlen > 52U || vpath[1] != 'u') {
+        return 0;
+    }
+    if ((vlen == (sizeof("/usr/lib/.uproot/libEGL_uproot.so.0") - 1U) &&
+         u_memcmp(vpath, "/usr/lib/.uproot/libEGL_uproot.so.0",
+                  sizeof("/usr/lib/.uproot/libEGL_uproot.so.0") - 1U) == 0) ||
+        (vlen == (sizeof("/usr/lib/.uproot/libvulkan_uproot.so") - 1U) &&
+         u_memcmp(vpath, "/usr/lib/.uproot/libvulkan_uproot.so",
+                  sizeof("/usr/lib/.uproot/libvulkan_uproot.so") - 1U) == 0)) {
+        return 1;
+    }
+    if (vfs_is_vaapi_driver_vpath(vpath, vlen) || vfs_is_mc_lib_vpath(vpath, vlen)) {
+        return 1;
+    }
+    if ((g_state.gpu_enabled & 2U) != 0U && vfs_is_direct_egl_vpath(vpath, vlen)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int vfs_map_gpu_vpath(
+    const char *vpath,
+    size_t      vlen,
+    char       *out_host,
+    size_t      out_host_sz,
+    size_t     *out_host_len,
+    int        *out_passthrough
+) {
+    if (g_state.gpu_enabled == 0U || vlen < 16U || vlen > 52U ||
+        (vpath[1] != 'u' && vpath[1] != 't')) {
+        return 0;
+    }
+    const char *target = NULL;
+    if (vlen == (sizeof("/usr/lib/.uproot/libEGL_uproot.so.0") - 1U) &&
+        u_memcmp(vpath, "/usr/lib/.uproot/libEGL_uproot.so.0",
+                 sizeof("/usr/lib/.uproot/libEGL_uproot.so.0") - 1U) == 0 &&
+        g_state.gpu_egl_lib[0] == '/') {
+        target = g_state.gpu_egl_lib;
+    } else if (vlen == (sizeof("/tmp/.uproot-gpu.sock") - 1U) &&
+               u_memcmp(vpath, "/tmp/.uproot-gpu.sock",
+                        sizeof("/tmp/.uproot-gpu.sock") - 1U) == 0 &&
+               g_state.gpu_sock[0] == '/') {
+        target = g_state.gpu_sock;
+    } else if (vlen == (sizeof("/tmp/.uproot-gpu.sock.mc") - 1U) &&
+               u_memcmp(vpath, "/tmp/.uproot-gpu.sock.mc",
+                        sizeof("/tmp/.uproot-gpu.sock.mc") - 1U) == 0 &&
+               g_state.gpu_sock[0] == '/') {
+        size_t slen = u_strlen(g_state.gpu_sock);
+        if (slen + 4U > out_host_sz) {
+            return -U_ENAMETOOLONG;
+        }
+        u_memcpy(out_host, g_state.gpu_sock, slen);
+        out_host[slen]     = '.';
+        out_host[slen + 1] = 'm';
+        out_host[slen + 2] = 'c';
+        out_host[slen + 3] = '\0';
+        if (out_host_len) {
+            *out_host_len = slen + 3U;
+        }
+        if (out_passthrough) {
+            *out_passthrough = 1;
+        }
+        return 1;
+    } else if (vlen == (sizeof("/usr/lib/.uproot/libvulkan_uproot.so") - 1U) &&
+               u_memcmp(vpath, "/usr/lib/.uproot/libvulkan_uproot.so",
+                        sizeof("/usr/lib/.uproot/libvulkan_uproot.so") - 1U) == 0 &&
+               g_state.gpu_vk_icd[0] == '/') {
+        target = g_state.gpu_vk_icd;
+    } else if (vfs_is_vaapi_driver_vpath(vpath, vlen)) {
+        if (vfs_resolve_gpu_companion_lib("uproot_drv_video.so", "uproot_drv_video_musl.so",
+                                          out_host, out_host_sz, out_host_len)) {
+            if (out_passthrough) {
+                *out_passthrough = 1;
+            }
+            return 1;
+        }
+        return 0;
+    } else if (vfs_is_mc_lib_vpath(vpath, vlen)) {
+        if (vfs_resolve_gpu_companion_lib("libuproot_mediacodec.so", "libuproot_mediacodec_musl.so",
+                                          out_host, out_host_sz, out_host_len)) {
+            if (out_passthrough) {
+                *out_passthrough = 1;
+            }
+            return 1;
+        }
+        return 0;
+    } else if ((g_state.gpu_enabled & 2U) != 0U &&
+               g_state.gpu_egl_lib[0] == '/' &&
+               vfs_is_direct_egl_vpath(vpath, vlen)) {
+        target = g_state.gpu_egl_lib;
+    }
+    if (!target) {
+        return 0;
+    }
+    size_t tlen = u_strlen(target);
+    if (tlen + 1U > out_host_sz) {
+        return -U_ENAMETOOLONG;
+    }
+    u_memcpy(out_host, target, tlen + 1U);
+    if (out_host_len) {
+        *out_host_len = tlen;
+    }
+    if (out_passthrough) {
+        *out_passthrough = 1;
+    }
+    return 1;
+}
+
 static int map_vpath_to_host(
     const char *vpath,
     size_t      vlen,
@@ -500,11 +832,33 @@ static int map_vpath_to_host(
     if (out_mode) {
         *out_mode = 0U;
     }
+    if (g_state.gpu_enabled != 0U) {
+        int gr = vfs_map_gpu_vpath(vpath, vlen, out_host, out_host_sz,
+                                   out_host_len, out_passthrough);
+        if (gr < 0) {
+            return gr;
+        }
+        if (gr > 0) {
+            return 0;
+        }
+    }
     const vfs_cache_meta_t *meta = vfs_cache_meta();
     int meta_ok = meta->ready ? 1 : 0;
 
     size_t best_dst_len = 0;
     int best_idx = vfs_find_mount(vpath, vlen, &best_dst_len);
+
+    if (vmnt_has_mounts()) {
+        int vr = vmnt_map_vpath_to_host(vpath, vlen, (best_idx >= 0) ? best_dst_len : 0U,
+                                        out_host, out_host_sz, out_host_len,
+                                        out_passthrough, out_mode);
+        if (vr < 0) {
+            return vr;
+        }
+        if (vr > 0) {
+            return 0;
+        }
+    }
 
     if (best_idx >= 0) {
         const ulexec_mount_t *m = &g_state.cfg.mounts[best_idx];
@@ -659,6 +1013,9 @@ int vfs_is_internal_runtime_host_path(const char *host_path) {
             continue;
         }
         if (vfs_prefix_match(host_path, hlen, d, dlen)) {
+            if (vmnt_is_tmpfs_host_path(host_path, hlen)) {
+                return 0;
+            }
             return 1;
         }
     }
@@ -874,6 +1231,20 @@ int vfs_is_overlay_lower_host_path(const char *host_path) {
         size_t rrlen = meta_ok ? (size_t)meta->rootfs_real_len : vfs_trim_len(g_rootfs_real);
         if (rrlen > matched_len && vfs_prefix_match(host_path, hlen, g_rootfs_real, rrlen)) {
             matched_len = rrlen;
+        }
+    }
+    uint32_t nlow = ovl_lower_count();
+    for (uint32_t li = 1U; li < nlow; li++) {
+        size_t llen = ovl_lower_len(li);
+        if (llen > matched_len && vfs_prefix_match(host_path, hlen, g_state.ovl_lowers[li], llen)) {
+            matched_len = llen;
+        }
+        if (g_ovl_lower_real[li][0] == '/') {
+            size_t rllen = g_ovl_lower_real_len[li];
+            if (rllen > matched_len &&
+                vfs_prefix_match(host_path, hlen, g_ovl_lower_real[li], rllen)) {
+                matched_len = rllen;
+            }
         }
     }
     if (matched_len == 0U) {
@@ -1625,6 +1996,12 @@ int vfs_is_ro_vpath(const char *vpath) {
     if (!vpath || vpath[0] != '/') {
         return 0;
     }
+    if (vfs_is_gpu_ro_vpath(vpath)) {
+        return 1;
+    }
+    if (vmnt_is_ro_vpath(vpath)) {
+        return 1;
+    }
     int has_ro = vfs_has_ro_mounts();
     int ovl_on = vfs_overlay_active();
     /* Fast exit when no :ro mounts, no OverlayFS, and no internal runtime dirs exist. */
@@ -1719,6 +2096,10 @@ void vfs_init_mounts(void) {
     g_shm_dir_real[0]   = '\0';
     g_rootfs_real[0]    = '\0';
     g_upper_dir_real[0] = '\0';
+    for (uint32_t li = 0U; li < ULEXEC_MAX_OVL_LOWERS; li++) {
+        g_ovl_lower_real[li][0]  = '\0';
+        g_ovl_lower_real_len[li] = 0U;
+    }
 
     if (!(g_state.cfg.flags & ULEXEC_FLAG_CANONICAL_PATHS)) {
         uint32_t mc = g_state.cfg.mount_count;
@@ -1731,6 +2112,17 @@ void vfs_init_mounts(void) {
         if (vfs_overlay_active()) {
             vfs_resolve_dir_realpath(g_state.cfg.upper_dir, g_upper_dir_real,
                                      sizeof(g_upper_dir_real));
+            uint32_t nlow = ovl_lower_count();
+            for (uint32_t li = 1U; li < nlow; li++) {
+                if (g_state.ovl_lowers[li][0] == '/') {
+                    vfs_resolve_dir_realpath(g_state.ovl_lowers[li],
+                                             g_ovl_lower_real[li],
+                                             sizeof(g_ovl_lower_real[li]));
+                    if (g_ovl_lower_real[li][0] == '/') {
+                        g_ovl_lower_real_len[li] = vfs_trim_len(g_ovl_lower_real[li]);
+                    }
+                }
+            }
         }
         for (uint32_t i = 0; i < mc; i++) {
             const ulexec_mount_t *m = &g_state.cfg.mounts[i];
@@ -1821,10 +2213,10 @@ int vfs_host_to_virtual(
         }
     }
 
-    /* Also check rootfs (lowerdir) and OverlayFS upper_dir prefixes (including
+    /* Also check rootfs (lowerdirs L0..L15) and OverlayFS upper_dir prefixes (including
      * canonical realpaths); prefer the longest match (mount wins ties). */
-    const char *root_cands[4];
-    size_t      root_lens[4];
+    const char *root_cands[4 + (2 * ULEXEC_MAX_OVL_LOWERS)];
+    size_t      root_lens[4 + (2 * ULEXEC_MAX_OVL_LOWERS)];
     size_t      n_cands = 0;
     root_cands[n_cands] = g_state.cfg.rootfs;
     root_lens[n_cands++] = meta_ok ? (size_t)meta->rootfs_trim_len
@@ -1843,6 +2235,17 @@ int vfs_host_to_virtual(
             root_lens[n_cands++] = meta_ok ? (size_t)meta->upper_real_len
                                            : vfs_trim_len(g_upper_dir_real);
         }
+        uint32_t nlow = ovl_lower_count();
+        for (uint32_t li = 1U; li < nlow; li++) {
+            if (g_state.ovl_lowers[li][0] == '/') {
+                root_cands[n_cands] = g_state.ovl_lowers[li];
+                root_lens[n_cands++] = ovl_lower_len(li);
+            }
+            if (g_ovl_lower_real[li][0] == '/') {
+                root_cands[n_cands] = g_ovl_lower_real[li];
+                root_lens[n_cands++] = g_ovl_lower_real_len[li];
+            }
+        }
     }
 
     const char *best_root     = NULL;
@@ -1858,6 +2261,20 @@ int vfs_host_to_virtual(
                 best_root     = cand;
                 best_root_len = clen;
             }
+        }
+    }
+
+    if (vmnt_has_mounts()) {
+        size_t vmnt_hlen = 0U;
+        char vmnt_vp[ULEXEC_MAX_PATH];
+        int vr = vmnt_host_to_virtual(host_path, hlen, vmnt_vp, sizeof(vmnt_vp), &vmnt_hlen);
+        if (vr > 0 && vmnt_hlen >= best_root_len && vmnt_hlen >= best_src_len) {
+            size_t vl = u_strlen(vmnt_vp);
+            if (vl + 1U > out_vpath_sz) {
+                return -U_ENAMETOOLONG;
+            }
+            u_memcpy(out_vpath, vmnt_vp, vl + 1U);
+            return 0;
         }
     }
 
@@ -1905,6 +2322,105 @@ int vfs_host_to_virtual(
     return -U_ENOENT;
 }
 
+int vfs_is_fdinfo_vpath(const char *vp, size_t vlen, size_t *out_pfx_len) {
+    if (!vp || vlen < 14U || u_memcmp(vp, "/proc/", 6U) != 0) {
+        return 0;
+    }
+    size_t i = 6U;
+    if (vlen >= i + 5U && u_memcmp(vp + i, "self/", 5U) == 0) {
+        i += 5U;
+    } else if (vlen >= i + 12U && u_memcmp(vp + i, "thread-self/", 12U) == 0) {
+        i += 12U;
+    } else {
+        size_t ds = i;
+        while (i < vlen && vp[i] >= '0' && vp[i] <= '9') {
+            i++;
+        }
+        if (i == ds || i >= vlen || vp[i] != '/') {
+            return 0;
+        }
+        i++;
+    }
+    if (i + 6U <= vlen && u_memcmp(vp + i, "fdinfo", 6U) == 0 &&
+        (i + 6U == vlen || vp[i + 6U] == '/')) {
+        if (out_pfx_len) {
+            *out_pfx_len = i + 6U;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void vfs_vpath_strip_chroot(char *vpath, size_t cap, int mark_unreachable) {
+    if (!g_state.virt_chroot_active || g_state.virt_chroot_len <= 1U ||
+        !vpath || vpath[0] != '/' || cap < 2U) {
+        return;
+    }
+    size_t vlen = u_strlen(vpath);
+    while (vlen > 1U && vpath[vlen - 1U] == '/') {
+        vlen--;
+    }
+    vpath[vlen] = '\0';
+
+    size_t rlen = g_state.virt_chroot_len;
+    if (vlen >= rlen && u_memcmp(vpath, g_state.virt_chroot_vpath, rlen) == 0 &&
+        (vlen == rlen || vpath[rlen] == '/')) {
+        if (vlen == rlen) {
+            vpath[0] = '/';
+            vpath[1] = '\0';
+        } else {
+            size_t tail = vlen - rlen;
+            u_memmove(vpath, vpath + rlen, tail + 1U);
+        }
+        return;
+    }
+    if (g_state.virt_chroot_is_fdinfo) {
+        size_t flen = 0U;
+        if (vfs_is_fdinfo_vpath(vpath, vlen, &flen)) {
+            if (vlen == flen) {
+                vpath[0] = '/';
+                vpath[1] = '\0';
+            } else {
+                size_t tail = vlen - flen;
+                u_memmove(vpath, vpath + flen, tail + 1U);
+            }
+            return;
+        }
+    }
+    if (mark_unreachable && 13U + vlen + 1U <= cap) {
+        u_memmove(vpath + 13U, vpath, vlen + 1U);
+        u_memcpy(vpath, "(unreachable)", 13U);
+    }
+}
+
+static inline void vfs_reset_to_vroot(char *cur_vpath, size_t cur_cap, size_t *cur_len) {
+    if (g_state.virt_chroot_active && g_state.virt_chroot_len > 1U &&
+        g_state.virt_chroot_len < cur_cap) {
+        u_memcpy(cur_vpath, g_state.virt_chroot_vpath, g_state.virt_chroot_len + 1U);
+        *cur_len = g_state.virt_chroot_len;
+    } else {
+        cur_vpath[0] = '/';
+        cur_vpath[1] = '\0';
+        *cur_len     = 1U;
+    }
+}
+
+static inline size_t vfs_vpath_pop_confined(char *vp, size_t len) {
+    if (g_state.virt_chroot_active && g_state.virt_chroot_len > 1U) {
+        size_t rlen = g_state.virt_chroot_len;
+        if (len == rlen && u_memcmp(vp, g_state.virt_chroot_vpath, rlen) == 0) {
+            return len;
+        }
+        if (g_state.virt_chroot_is_fdinfo) {
+            size_t flen = 0U;
+            if (vfs_is_fdinfo_vpath(vp, len, &flen) && len == flen) {
+                return len;
+            }
+        }
+    }
+    return vfs_vpath_pop(vp, len);
+}
+
 /* =========================================================================
  * 2. vfs_resolve_at
  * ========================================================================= */
@@ -1919,12 +2435,13 @@ __attribute__((noinline)) int vfs_is_real_unix_socket(const char *host_path) {
 }
 
 typedef struct {
-    int synced;
-    int root_opq_known;
-    int root_opq;
-    int upper_alive;
-    int self_opq;
-    int whited_out;
+    int      synced;
+    int      root_opq_known;
+    int      root_opq;
+    int      upper_alive;
+    int      self_opq;
+    int      whited_out;
+    uint16_t lower_alive_mask;
 } ovl_walk_ctx_t;
 
 static inline int vfs_is_proc_or_dev_vpath(const char *p, size_t len) {
@@ -2062,6 +2579,45 @@ static __attribute__((noinline)) int ovl_dir_has_opq(
     return res;
 }
 
+static __attribute__((noinline)) uint16_t ovl_check_root_lower_mask(
+    char  *tmp_buf,
+    size_t tmp_buf_sz,
+    int   *out_err
+) {
+    *out_err = 0;
+    uint32_t snap_gen = vfs_cache_opq_gen();
+    uint16_t cached = 0U;
+    if (vfs_cache_get_root_lower_mask(snap_gen, &cached)) {
+        return cached;
+    }
+    int ropq = ovl_check_root_opq(tmp_buf, tmp_buf_sz, out_err);
+    if (*out_err < 0) {
+        return 0U;
+    }
+    if (ropq) {
+        vfs_cache_set_root_lower_mask(snap_gen, 0U);
+        return 0U;
+    }
+    uint32_t nlow = ovl_lower_count();
+    uint16_t mask = 0U;
+    for (uint32_t li = 0U; li < nlow; li++) {
+        mask |= (uint16_t)(1U << li);
+        if (nlow > 1U && li + 1U < nlow) {
+            const char *lp = ovl_lower_path(li);
+            size_t ll = ovl_lower_len(li);
+            if (ll > 0U && ovl_build_opq_for_dir(lp, ll, tmp_buf, tmp_buf_sz) == 0) {
+                struct u_stat st;
+                long r = vfs_rel_newfstatat(tmp_buf, &st, U_AT_SYMLINK_NOFOLLOW);
+                if (r == 0) {
+                    break;
+                }
+            }
+        }
+    }
+    vfs_cache_set_root_lower_mask(snap_gen, mask);
+    return mask;
+}
+
 static __attribute__((noinline)) int vfs_try_prefix_abs_symlink(
     const char     *target,
     size_t          tlen,
@@ -2094,10 +2650,11 @@ static __attribute__((noinline)) int vfs_try_prefix_abs_symlink(
         ovl_ctx->root_opq       = (int)hit.root_opq;
         ovl_ctx->root_opq_known = 1;
         if (hit.in_ovl) {
-            ovl_ctx->synced      = 1;
-            ovl_ctx->upper_alive = (int)hit.upper_alive;
-            ovl_ctx->self_opq    = (int)hit.self_opq;
-            ovl_ctx->whited_out  = 0;
+            ovl_ctx->synced           = 1;
+            ovl_ctx->upper_alive      = (int)hit.upper_alive;
+            ovl_ctx->self_opq         = (int)hit.self_opq;
+            ovl_ctx->lower_alive_mask = hit.lower_alive_mask;
+            ovl_ctx->whited_out       = 0;
         } else {
             ovl_ctx->synced = 0;
         }
@@ -2156,6 +2713,16 @@ static __attribute__((noinline)) int ovl_resolve_step(
             }
             ctx->upper_alive = 1;
             ctx->self_opq    = ctx->root_opq;
+            if (ovl_is_multilayer()) {
+                int rm_err = 0;
+                ctx->lower_alive_mask = ovl_check_root_lower_mask(tmp_buf, tmp_buf_sz, &rm_err);
+                if (rm_err < 0) {
+                    return rm_err;
+                }
+                ctx->self_opq = (ctx->lower_alive_mask == 0U) ? 1 : 0;
+            } else {
+                ctx->lower_alive_mask = ctx->root_opq ? 0U : 1U;
+            }
             ctx->whited_out  = 0;
             ctx->synced      = 1;
         } else {
@@ -2166,19 +2733,23 @@ static __attribute__((noinline)) int ovl_resolve_step(
                 pfx_hit.in_ovl &&
                 pfx_hit.canon_len == (uint16_t)prev_len &&
                 u_memcmp(pfx_hit.canon_vpath, cur_vpath, prev_len) == 0) {
-                ctx->whited_out     = 0;
-                ctx->upper_alive    = (int)pfx_hit.upper_alive;
-                ctx->self_opq       = (int)pfx_hit.self_opq;
-                ctx->root_opq       = (int)pfx_hit.root_opq;
-                ctx->root_opq_known = 1;
-                ctx->synced         = 1;
+                ctx->whited_out       = 0;
+                ctx->upper_alive      = (int)pfx_hit.upper_alive;
+                ctx->self_opq         = (int)pfx_hit.self_opq;
+                ctx->lower_alive_mask = pfx_hit.lower_alive_mask;
+                ctx->root_opq         = (int)pfx_hit.root_opq;
+                ctx->root_opq_known   = 1;
+                ctx->synced           = 1;
             } else {
                 char saved = cur_vpath[prev_len];
                 cur_vpath[prev_len] = '\0';
-                ovl_loc_t ploc  = OVL_NONE;
-                uint32_t  pmode = 0U;
-                int       pself = 0;
-                int perr = ovl_lookup_vpath(cur_vpath, prev_len, &ploc, &pmode, NULL, &pself);
+                ovl_loc_t ploc   = OVL_NONE;
+                uint32_t  pmode  = 0U;
+                int       pself  = 0;
+                uint16_t  plmask = 0U;
+                int       pualive = 0;
+                int perr = ovl_lookup_vpath_ex(cur_vpath, prev_len, &ploc, &pmode,
+                                               NULL, &pself, NULL, NULL, &plmask, &pualive);
                 if (perr == 0 && ploc != OVL_WHITEOUT &&
                     (pmode & VFS_S_IFMT) == VFS_S_IFDIR &&
                     prev_len < sizeof(pfx_hit.canon_vpath) &&
@@ -2196,25 +2767,188 @@ static __attribute__((noinline)) int ovl_resolve_step(
                     u_memset(&st_hit, 0, sizeof(st_hit));
                     u_memcpy(st_hit.canon_vpath, cur_vpath, prev_len);
                     st_hit.canon_vpath[prev_len] = '\0';
-                    st_hit.canon_len   = (uint16_t)prev_len;
-                    st_hit.in_ovl      = 1U;
-                    st_hit.upper_alive = (ploc == OVL_UPPER) ? 1U : 0U;
-                    st_hit.self_opq    = (uint8_t)pself;
-                    st_hit.root_opq    = ctx->root_opq_known ? (uint8_t)ctx->root_opq : 0U;
-                    st_hit.hops        = 0U;
+                    st_hit.canon_len        = (uint16_t)prev_len;
+                    st_hit.lower_alive_mask = plmask;
+                    st_hit.in_ovl           = 1U;
+                    st_hit.upper_alive      = (uint8_t)pualive;
+                    st_hit.self_opq         = (uint8_t)pself;
+                    st_hit.root_opq         = ctx->root_opq_known ? (uint8_t)ctx->root_opq : 0U;
+                    st_hit.hops             = 0U;
                     vfs_cache_store_prefix(cur_vpath, prev_len, snap_pgen, &st_hit);
                 }
                 cur_vpath[prev_len] = saved;
                 if (perr < 0) {
                     return perr;
                 }
-                ctx->whited_out  = (ploc == OVL_WHITEOUT) ? 1 : 0;
-                ctx->self_opq    = pself;
-                ctx->upper_alive = (!ctx->whited_out && ploc == OVL_UPPER &&
-                                    (pmode & VFS_S_IFMT) == VFS_S_IFDIR) ? 1 : 0;
-                ctx->synced      = 1;
+                ctx->whited_out       = (ploc == OVL_WHITEOUT) ? 1 : 0;
+                ctx->self_opq         = pself;
+                ctx->lower_alive_mask = ctx->whited_out ? 0U : plmask;
+                ctx->upper_alive      = (!ctx->whited_out && pualive &&
+                                         (pmode & VFS_S_IFMT) == VFS_S_IFDIR) ? 1 : 0;
+                ctx->synced           = 1;
             }
         }
+    }
+
+    if (ovl_is_multilayer()) {
+        int step_upper_alive = 0;
+        uint16_t next_lmask  = 0U;
+        int step_whited_out  = ctx->whited_out;
+        ovl_loc_t loc        = OVL_NONE;
+        uint32_t  mode       = 0U;
+        int       have_host  = 0;
+        size_t    hlen       = 0U;
+        int       found_dir  = 0;
+        int       stop_lower = 0;
+
+        if (step_whited_out) {
+            loc        = OVL_WHITEOUT;
+            stop_lower = 1;
+        } else if (ctx->upper_alive) {
+            size_t pu_len = 0U;
+            int je = ovl_join_upper(cur_vpath, prev_len, out_host, out_host_sz, &pu_len);
+            if (je < 0) {
+                return je;
+            }
+            long wr = -U_ENOENT;
+            if (!(comp_len <= 255U && comp_len + 4U > 255U)) {
+                if (ovl_build_wh_in_dir(out_host, pu_len, comp, comp_len, tmp_buf, tmp_buf_sz) < 0) {
+                    return -U_ENAMETOOLONG;
+                }
+                wr = vfs_rel_newfstatat(tmp_buf, &st, U_AT_SYMLINK_NOFOLLOW);
+            }
+            if (wr == 0) {
+                step_whited_out = 1;
+                loc             = OVL_WHITEOUT;
+                stop_lower      = 1;
+            } else if (wr != -U_ENOENT && wr != -U_ENOTDIR) {
+                return (int)wr;
+            } else {
+                size_t sep = (pu_len == 1U && out_host[0] == '/') ? 0U : 1U;
+                if (pu_len + sep + comp_len + 1U > out_host_sz) {
+                    return -U_ENAMETOOLONG;
+                }
+                hlen = pu_len;
+                if (sep) {
+                    out_host[hlen++] = '/';
+                }
+                u_memcpy(out_host + hlen, comp, comp_len);
+                hlen += comp_len;
+                out_host[hlen] = '\0';
+
+                long usr = vfs_rel_newfstatat(out_host, &st, U_AT_SYMLINK_NOFOLLOW);
+                if (usr == 0) {
+                    loc       = OVL_UPPER;
+                    mode      = st.st_mode;
+                    have_host = 1;
+                    if ((st.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+                        found_dir        = 1;
+                        step_upper_alive = 1;
+                        if (has_more && ctx->lower_alive_mask != 0U) {
+                            int opq_err = 0;
+                            int has_opq = ovl_dir_has_opq(out_host, hlen,
+                                                          tmp_buf, tmp_buf_sz, &opq_err);
+                            if (opq_err < 0) {
+                                return opq_err;
+                            }
+                            if (has_opq) {
+                                stop_lower = 1;
+                            }
+                        } else if (!has_more) {
+                            stop_lower = 1;
+                        }
+                    } else {
+                        stop_lower = 1;
+                    }
+                } else if (usr != -U_ENOENT && usr != -U_ENOTDIR) {
+                    return (int)usr;
+                }
+            }
+        }
+
+        if (!stop_lower && ctx->lower_alive_mask != 0U) {
+            uint16_t m = ctx->lower_alive_mask;
+            while (m != 0U) {
+                uint32_t li = 0U;
+                while (((m >> li) & 1U) == 0U) {
+                    li++;
+                }
+                m &= (uint16_t)~(1U << li);
+
+                long lsr = ovl_stat_in_lower(li, cur_vpath, cur_len, tmp_buf, tmp_buf_sz, &st);
+                if (lsr == 0) {
+                    if ((st.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+                        if (!found_dir) {
+                            found_dir = 1;
+                            loc       = OVL_LOWER;
+                            mode      = st.st_mode;
+                            int lje = ovl_join_lower_idx(li, cur_vpath, cur_len,
+                                                         out_host, out_host_sz, &hlen);
+                            if (lje < 0) {
+                                return lje;
+                            }
+                            have_host = 1;
+                        }
+                        next_lmask |= (uint16_t)(1U << li);
+                        if (!has_more) {
+                            break;
+                        }
+                        if (m != 0U) {
+                            struct u_stat ost;
+                            if (ovl_stat_opq_in_lower(li, cur_vpath, cur_len,
+                                                      tmp_buf, tmp_buf_sz, &ost) == 0) {
+                                break;
+                            }
+                        }
+                    } else {
+                        if (!found_dir) {
+                            loc  = OVL_LOWER;
+                            mode = st.st_mode;
+                            int lje = ovl_join_lower_idx(li, cur_vpath, cur_len,
+                                                         out_host, out_host_sz, &hlen);
+                            if (lje < 0) {
+                                return lje;
+                            }
+                            have_host = 1;
+                        }
+                        break;
+                    }
+                } else if (lsr == -U_ENOENT || lsr == -U_ENOTDIR ||
+                           (ctx->upper_alive && lsr == -U_EACCES)) {
+                    if (!(comp_len <= 255U && comp_len + 4U > 255U) && m != 0U) {
+                        struct u_stat wst;
+                        if (ovl_stat_wh_in_lower(li, cur_vpath, prev_len, comp, comp_len,
+                                                 tmp_buf, tmp_buf_sz, &wst) == 0) {
+                            if (!found_dir) {
+                                step_whited_out = 1;
+                                loc             = OVL_WHITEOUT;
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    return (int)lsr;
+                }
+            }
+        }
+
+        ctx->upper_alive      = step_upper_alive;
+        ctx->lower_alive_mask = next_lmask;
+        ctx->self_opq         = (next_lmask == 0U) ? 1 : 0;
+        ctx->whited_out       = step_whited_out;
+
+        if (!have_host && !has_more) {
+            int uje = ovl_join_upper(cur_vpath, cur_len, out_host, out_host_sz, &hlen);
+            if (uje < 0) {
+                return uje;
+            }
+            have_host = 1;
+        }
+        *out_loc       = loc;
+        *out_mode      = mode;
+        *out_have_host = have_host;
+        *out_host_len  = hlen;
+        return 0;
     }
 
     int anc_opq          = ctx->self_opq;
@@ -2323,9 +3057,10 @@ static __attribute__((noinline)) int ovl_resolve_step(
         }
     }
 
-    ctx->upper_alive = step_upper_alive;
-    ctx->self_opq    = step_self_opq;
-    ctx->whited_out  = step_whited_out;
+    ctx->upper_alive      = step_upper_alive;
+    ctx->self_opq         = step_self_opq;
+    ctx->lower_alive_mask = step_self_opq ? 0U : 1U;
+    ctx->whited_out       = step_whited_out;
 
     if (!have_host && !has_more) {
         int uje = ovl_join_upper(cur_vpath, cur_len, out_host, out_host_sz, &hlen);
@@ -2395,9 +3130,13 @@ int vfs_resolve_at_mode(
     char  *rem_buf   = sc->path_b;
     size_t rem_cap   = sizeof(sc->path_b);
 
+    /* Sync namespace-wide pivot_root() updates (single atomic load when unchanged). */
+    vmnt_sync_pivot_root();
+
     /* Fast-check: /proc/<self|thread-self|my_pid|1>/exe & /proc/<other_pid>/exe with fmode */
     const char *init_path = path;
-    if (fmode == VFS_FOLLOW_FINAL && path[0] == '/' && path[1] == 'p') {
+    if (!g_state.virt_chroot_active && fmode == VFS_FOLLOW_FINAL &&
+        path[0] == '/' && path[1] == 'p') {
         size_t plen = u_strlen(path);
         if (vfs_is_self_proc_exe(path, plen)) {
             if (g_state.guest_exe_vpath[0] == '/') {
@@ -2414,9 +3153,7 @@ int vfs_resolve_at_mode(
 
     /* Determine starting virtual base directory. */
     if (init_path[0] == '/') {
-        cur_vpath[0] = '/';
-        cur_vpath[1] = '\0';
-        cur_len      = 1;
+        vfs_reset_to_vroot(cur_vpath, sizeof(sc->path_a), &cur_len);
     } else if (dirfd == U_AT_FDCWD) {
         if (vfs_cache_get_cwd(cur_vpath, sizeof(sc->path_a), 1) > 0) {
             cur_len = u_strlen(cur_vpath);
@@ -2426,13 +3163,11 @@ int vfs_resolve_at_mode(
                 cur_len = u_strlen(cur_vpath);
                 vfs_cache_set_cwd_vpath(cur_vpath);
             } else {
-                /* Host CWD outside rootfs/mounts: clamp safely to "/". */
+                /* Host CWD outside rootfs/mounts: clamp safely to virtual root. */
                 if (r > 0) {
                     vfs_cache_set_cwd_outside();
                 }
-                cur_vpath[0] = '/';
-                cur_vpath[1] = '\0';
-                cur_len      = 1;
+                vfs_reset_to_vroot(cur_vpath, sizeof(sc->path_a), &cur_len);
             }
         }
     } else {
@@ -2541,10 +3276,11 @@ int vfs_resolve_at_mode(
                 ovl_ctx.root_opq       = (int)pfx_hit.root_opq;
                 ovl_ctx.root_opq_known = 1;
                 if (pfx_hit.in_ovl) {
-                    ovl_ctx.synced      = 1;
-                    ovl_ctx.upper_alive = (int)pfx_hit.upper_alive;
-                    ovl_ctx.self_opq    = (int)pfx_hit.self_opq;
-                    ovl_ctx.whited_out  = 0;
+                    ovl_ctx.synced           = 1;
+                    ovl_ctx.upper_alive      = (int)pfx_hit.upper_alive;
+                    ovl_ctx.self_opq         = (int)pfx_hit.self_opq;
+                    ovl_ctx.lower_alive_mask = pfx_hit.lower_alive_mask;
+                    ovl_ctx.whited_out       = 0;
                 }
             }
             rem_pos = (rem_cap - 1U) - tail_len;
@@ -2586,13 +3322,14 @@ int vfs_resolve_at_mode(
                 if (last_step_ovl && ovl_ctx.synced && !ovl_ctx.whited_out &&
                     (last_step_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
                     u_memcpy(st_val.canon_vpath, cur_vpath, cur_len + 1U);
-                    st_val.canon_len   = (uint16_t)cur_len;
-                    st_val.in_ovl      = 1U;
-                    st_val.upper_alive = (uint8_t)ovl_ctx.upper_alive;
-                    st_val.self_opq    = (uint8_t)ovl_ctx.self_opq;
-                    st_val.root_opq    = ovl_ctx.root_opq_known ? (uint8_t)ovl_ctx.root_opq : 0U;
-                    st_val.hops        = (uint8_t)hops;
-                    store_ok           = 1;
+                    st_val.canon_len        = (uint16_t)cur_len;
+                    st_val.lower_alive_mask = ovl_ctx.lower_alive_mask;
+                    st_val.in_ovl           = 1U;
+                    st_val.upper_alive      = (uint8_t)ovl_ctx.upper_alive;
+                    st_val.self_opq         = (uint8_t)ovl_ctx.self_opq;
+                    st_val.root_opq         = ovl_ctx.root_opq_known ? (uint8_t)ovl_ctx.root_opq : 0U;
+                    st_val.hops             = (uint8_t)hops;
+                    store_ok                = 1;
                 } else if (!last_step_ovl && last_step_not_lnk) {
                     u_memcpy(st_val.canon_vpath, cur_vpath, cur_len + 1U);
                     st_val.canon_len   = (uint16_t)cur_len;
@@ -2648,7 +3385,7 @@ int vfs_resolve_at_mode(
             }
         }
         if (comp_len == 2 && comp[0] == '.' && comp[1] == '.') {
-            cur_len = vfs_vpath_pop(cur_vpath, cur_len);
+            cur_len = vfs_vpath_pop_confined(cur_vpath, cur_len);
             have_cached_host  = 0;
             ovl_ctx.synced    = 0;
             last_step_mode    = 0U;
@@ -2688,7 +3425,8 @@ int vfs_resolve_at_mode(
                                  (g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM)) ? 1 : 0;
 
         /* Special virtual interception for /proc/<self|thread-self|my_pid|1>/exe. */
-        if (should_follow && cur_len >= 11U && u_memcmp(cur_vpath, "/proc/", 6U) == 0 &&
+        if (!g_state.virt_chroot_active && should_follow &&
+            cur_len >= 11U && u_memcmp(cur_vpath, "/proc/", 6U) == 0 &&
             g_state.guest_exe_vpath[0] == '/' &&
             vfs_is_self_proc_exe(cur_vpath, cur_len)) {
             hops++;
@@ -2896,7 +3634,7 @@ int vfs_resolve_at_mode(
                                 if (uphl_allow_start < rem_pos) {
                                     uphl_allow_start = rem_pos;
                                 }
-                                if (!check_dac &&
+                                if (!check_dac && !g_state.virt_chroot_active &&
                                     vfs_try_prefix_abs_symlink(sc->misc, (size_t)n, ovl_on,
                                                                cur_vpath, sizeof(sc->path_a),
                                                                &cur_len, &hops, &ovl_ctx,
@@ -2904,9 +3642,7 @@ int vfs_resolve_at_mode(
                                     continue;
                                 }
                             }
-                            cur_vpath[0] = '/';
-                            cur_vpath[1] = '\0';
-                            cur_len      = 1;
+                            vfs_reset_to_vroot(cur_vpath, sizeof(sc->path_a), &cur_len);
                         } else {
                             cur_len = vfs_vpath_pop(cur_vpath, cur_len);
                         }
@@ -2929,6 +3665,13 @@ int vfs_resolve_at_mode(
                     ret = -U_ENOENT;
                     goto out;
                 }
+            }
+            if (has_more &&
+                (step_loc == OVL_UPPER || step_loc == OVL_LOWER) &&
+                (step_mode & VFS_S_IFMT) != VFS_S_IFDIR &&
+                (step_mode & VFS_S_IFMT) != VFS_S_IFLNK) {
+                ret = -U_ENOTDIR;
+                goto out;
             }
             last_step_ovl     = 1;
             last_step_mode    = step_mode;
@@ -3037,7 +3780,7 @@ int vfs_resolve_at_mode(
                                     if (uphl_allow_start < rem_pos) {
                                         uphl_allow_start = rem_pos;
                                     }
-                                    if (!check_dac &&
+                                    if (!check_dac && !g_state.virt_chroot_active &&
                                         vfs_try_prefix_abs_symlink(sc->misc, (size_t)n, ovl_on,
                                                                    cur_vpath, sizeof(sc->path_a),
                                                                    &cur_len, &hops, &ovl_ctx,
@@ -3045,10 +3788,8 @@ int vfs_resolve_at_mode(
                                         continue;
                                     }
                                 }
-                                /* Absolute symlink stays confined inside container rootfs! */
-                                cur_vpath[0] = '/';
-                                cur_vpath[1] = '\0';
-                                cur_len      = 1;
+                                /* Absolute symlink stays confined inside container/chroot root! */
+                                vfs_reset_to_vroot(cur_vpath, sizeof(sc->path_a), &cur_len);
                             } else {
                                 /* Relative symlink resolves against parent directory. */
                                 cur_len = vfs_vpath_pop(cur_vpath, cur_len);
@@ -3096,6 +3837,18 @@ int vfs_resolve_at_mode(
 
     /* Final mapping from normalized cur_vpath to out_host (PR #1: reuse cached mapping!). */
     size_t final_host_len = 0;
+    if (g_state.gpu_enabled != 0U) {
+        int gr = vfs_map_gpu_vpath(cur_vpath, cur_len, out_host, out_host_sz,
+                                   &final_host_len, NULL);
+        if (gr < 0) {
+            ret = gr;
+            goto out;
+        }
+        if (gr > 0) {
+            last_step_mode = 0U;
+            goto gpu_vpath_done;
+        }
+    }
     if (have_cached_host) {
         if (cached_host_len + 1U > out_host_sz) {
             ret = -U_ENAMETOOLONG;
@@ -3112,6 +3865,7 @@ int vfs_resolve_at_mode(
         }
         last_step_mode = final_mode;
     }
+gpu_vpath_done:
 
     /* W9-R1: Post-unlink /proc/self/exe fallback to backing .uphl_store file. */
     if (from_self_proc_exe && !had_trailing_slash &&
@@ -6416,6 +7170,9 @@ static int ovl_is_hidden_name(const char *name) {
     if (u_strncmp(name, ".tdovl_tmp_", 11U) == 0) {
         return 1;
     }
+    if (u_strcmp(name, ".uproot_vown.bin") == 0) {
+        return 1;
+    }
     return 0;
 }
 
@@ -6424,6 +7181,9 @@ static int ovl_is_reserved_comp(const char *comp, size_t clen) {
         return 1;
     }
     if (clen >= 11U && u_memcmp(comp, ".tdovl_tmp_", 11U) == 0) {
+        return 1;
+    }
+    if (clen == 16U && u_memcmp(comp, ".uproot_vown.bin", 16U) == 0) {
         return 1;
     }
     return 0;
@@ -6526,6 +7286,28 @@ static int ovl_join_upper(
                                 out, out_sz, out_len);
 }
 
+static int ovl_join_lower_idx(
+    uint32_t    idx,
+    const char *vpath,
+    size_t      vlen,
+    char       *out,
+    size_t      out_sz,
+    size_t     *out_len
+) {
+    if (idx >= ovl_lower_count()) {
+        return -U_ENOENT;
+    }
+    const char *base = ovl_lower_path(idx);
+    size_t rlen = ovl_lower_len(idx);
+    if (!base || base[0] != '/' || rlen == 0U) {
+        return -U_ENOENT;
+    }
+    const char *tail = (vlen > 1U) ? vpath : "";
+    size_t tail_len  = (vlen > 1U) ? vlen : 0U;
+    return vfs_join_prefix_tail(base, rlen, tail, tail_len,
+                                out, out_sz, out_len);
+}
+
 static int ovl_join_lower(
     const char *vpath,
     size_t      vlen,
@@ -6533,17 +7315,154 @@ static int ovl_join_lower(
     size_t      out_sz,
     size_t     *out_len
 ) {
-    const vfs_cache_meta_t *meta = vfs_cache_meta();
-    size_t rlen = (meta->ready && meta->rootfs_trim_len > 0U)
-                  ? (size_t)meta->rootfs_trim_len
-                  : vfs_trim_len(g_state.cfg.rootfs);
-    if (rlen == 0U) {
-        return -U_ENOENT;
+    return ovl_join_lower_idx(0U, vpath, vlen, out, out_sz, out_len);
+}
+
+static long ovl_stat_in_lower(
+    uint32_t       li,
+    const char    *vpath,
+    size_t         vlen,
+    char          *tmp,
+    size_t         tmp_sz,
+    struct u_stat *st
+) {
+    int lfd = vfs_cache_get_lower_fd(li);
+    if (lfd >= 0) {
+        if (vlen <= 1U) {
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)".",
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
+        const char *rel = vpath + 1U;
+        size_t rel_len  = vlen - 1U;
+        while (rel_len > 0U && *rel == '/') {
+            rel++;
+            rel_len--;
+        }
+        if (rel_len == 0U) {
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)".",
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
+        if (vpath[vlen] == '\0') {
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)rel,
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
+        if (rel_len + 1U <= tmp_sz) {
+            u_memcpy(tmp, rel, rel_len);
+            tmp[rel_len] = '\0';
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)tmp,
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
     }
-    const char *tail = (vlen > 1U) ? vpath : "";
-    size_t tail_len  = (vlen > 1U) ? vlen : 0U;
-    return vfs_join_prefix_tail(g_state.cfg.rootfs, rlen, tail, tail_len,
-                                out, out_sz, out_len);
+    int je = ovl_join_lower_idx(li, vpath, vlen, tmp, tmp_sz, NULL);
+    if (je < 0) {
+        return (long)je;
+    }
+    return vfs_rel_newfstatat(tmp, st, U_AT_SYMLINK_NOFOLLOW);
+}
+
+static long ovl_stat_opq_in_lower(
+    uint32_t       li,
+    const char    *vpath,
+    size_t         vlen,
+    char          *tmp,
+    size_t         tmp_sz,
+    struct u_stat *st
+) {
+    static const char k_opq[] = ".wh..wh..opq";
+    int lfd = vfs_cache_get_lower_fd(li);
+    if (lfd >= 0) {
+        if (vlen <= 1U) {
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)k_opq,
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
+        const char *rel = vpath + 1U;
+        size_t rel_len  = vlen - 1U;
+        while (rel_len > 0U && *rel == '/') {
+            rel++;
+            rel_len--;
+        }
+        if (rel_len == 0U) {
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)k_opq,
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
+        if (rel_len + 1U + sizeof(k_opq) <= tmp_sz) {
+            u_memcpy(tmp, rel, rel_len);
+            tmp[rel_len] = '/';
+            u_memcpy(tmp + rel_len + 1U, k_opq, sizeof(k_opq));
+            return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)tmp,
+                               (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        }
+        return -U_ENAMETOOLONG;
+    }
+    size_t llen = 0U;
+    int je = ovl_join_lower_idx(li, vpath, vlen, tmp, tmp_sz, &llen);
+    if (je < 0) {
+        return (long)je;
+    }
+    if (llen + 1U + sizeof(k_opq) > tmp_sz) {
+        return -U_ENAMETOOLONG;
+    }
+    if (!(llen == 1U && tmp[0] == '/')) {
+        tmp[llen++] = '/';
+    }
+    u_memcpy(tmp + llen, k_opq, sizeof(k_opq));
+    return vfs_rel_newfstatat(tmp, st, U_AT_SYMLINK_NOFOLLOW);
+}
+
+static long ovl_stat_wh_in_lower(
+    uint32_t       li,
+    const char    *parent_vpath,
+    size_t         parent_len,
+    const char    *comp,
+    size_t         comp_len,
+    char          *tmp,
+    size_t         tmp_sz,
+    struct u_stat *st
+) {
+    int lfd = vfs_cache_get_lower_fd(li);
+    if (lfd >= 0) {
+        const char *rel = (parent_len > 1U) ? (parent_vpath + 1U) : "";
+        size_t rel_len  = (parent_len > 1U) ? (parent_len - 1U) : 0U;
+        while (rel_len > 0U && *rel == '/') {
+            rel++;
+            rel_len--;
+        }
+        size_t sep = (rel_len > 0U) ? 1U : 0U;
+        if (rel_len + sep + 4U + comp_len + 1U > tmp_sz) {
+            return -U_ENAMETOOLONG;
+        }
+        size_t pos = 0U;
+        if (rel_len > 0U) {
+            u_memcpy(tmp, rel, rel_len);
+            pos = rel_len;
+            tmp[pos++] = '/';
+        }
+        u_memcpy(tmp + pos, ".wh.", 4U);
+        pos += 4U;
+        u_memcpy(tmp + pos, comp, comp_len);
+        pos += comp_len;
+        tmp[pos] = '\0';
+        return raw_syscall(U_NR_newfstatat, (long)lfd, (long)(uintptr_t)tmp,
+                           (long)(uintptr_t)st, (long)U_AT_SYMLINK_NOFOLLOW, 0, 0);
+    }
+    size_t pl = 0U;
+    int je = ovl_join_lower_idx(li, parent_vpath, parent_len, tmp, tmp_sz, &pl);
+    if (je < 0) {
+        return (long)je;
+    }
+    size_t sep = (pl == 1U && tmp[0] == '/') ? 0U : 1U;
+    if (pl + sep + 4U + comp_len + 1U > tmp_sz) {
+        return -U_ENAMETOOLONG;
+    }
+    if (sep) {
+        tmp[pl++] = '/';
+    }
+    u_memcpy(tmp + pl, ".wh.", 4U);
+    pl += 4U;
+    u_memcpy(tmp + pl, comp, comp_len);
+    pl += comp_len;
+    tmp[pl] = '\0';
+    return vfs_rel_newfstatat(tmp, st, U_AT_SYMLINK_NOFOLLOW);
 }
 
 static int ovl_build_wh_in_dir(
@@ -6731,18 +7650,26 @@ static __attribute__((noinline)) void ovl_clear_whiteout_vpath(const char *vpath
  * Walks upper_dir ancestors checking `.wh.<comp>` whiteouts and `.wh..wh..opq`
  * opaque directory markers, then resolves upper hit vs visible lower hit.
  */
-static __attribute__((noinline)) int ovl_lookup_vpath(
+static __attribute__((noinline)) int ovl_lookup_vpath_ex(
     const char *vpath,
     size_t      vlen,
     ovl_loc_t  *out_loc,
     uint32_t   *out_mode,
     int        *out_ancestor_opaque,
-    int        *out_self_opaque
+    int        *out_self_opaque,
+    uint32_t   *out_lower_idx,
+    uint16_t   *out_anc_lower_mask,
+    uint16_t   *out_self_lower_mask,
+    int        *out_upper_alive
 ) {
-    if (out_loc)             *out_loc = OVL_NONE;
-    if (out_mode)            *out_mode = 0U;
+    if (out_loc)             *out_loc             = OVL_NONE;
+    if (out_mode)            *out_mode            = 0U;
     if (out_ancestor_opaque) *out_ancestor_opaque = 0;
-    if (out_self_opaque)     *out_self_opaque = 0;
+    if (out_self_opaque)     *out_self_opaque     = 0;
+    if (out_lower_idx)       *out_lower_idx       = 0U;
+    if (out_anc_lower_mask)  *out_anc_lower_mask  = 0U;
+    if (out_self_lower_mask) *out_self_lower_mask = 0U;
+    if (out_upper_alive)     *out_upper_alive     = 0;
 
     if (!vpath || vlen == 0U || vpath[0] != '/') {
         return -U_ENOENT;
@@ -6759,6 +7686,244 @@ static __attribute__((noinline)) int ovl_lookup_vpath(
 
     struct u_stat st;
     int ret = 0;
+
+    /* Multi-layer OverlayFS (#7): component-by-component top-down descent
+     * across upper > L0 > L1 > ... > L{N-1} enforcing mid-layer .wh.*,
+     * mid-layer .wh..wh..opq, file-over-dir (-ENOTDIR), and dir-over-file. */
+    if (ovl_is_multilayer()) {
+        const vfs_cache_meta_t *meta = vfs_cache_meta();
+        size_t ulen = (meta->ready && meta->upper_trim_len > 0U)
+                      ? (size_t)meta->upper_trim_len
+                      : vfs_trim_len(g_state.cfg.upper_dir);
+        if (ulen == 0U || ulen >= sizeof(sc->path_a)) {
+            ret = -U_ENOENT;
+            goto out;
+        }
+        u_memcpy(sc->path_a, g_state.cfg.upper_dir, ulen);
+        sc->path_a[ulen] = '\0';
+        size_t cur_ulen = ulen;
+
+        int rm_err = 0;
+        uint16_t lmask = ovl_check_root_lower_mask(sc->path_b, sizeof(sc->path_b), &rm_err);
+        if (rm_err < 0) {
+            ret = rm_err;
+            goto out;
+        }
+
+        if (vlen == 1U) {
+            long rsr = vfs_rel_newfstatat(sc->path_a, &st, U_AT_SYMLINK_NOFOLLOW);
+            if (rsr < 0 && rsr != -U_ENOENT && rsr != -U_ENOTDIR) {
+                ret = (int)rsr;
+                goto out;
+            }
+            if (out_anc_lower_mask)  *out_anc_lower_mask  = lmask;
+            if (out_self_lower_mask) *out_self_lower_mask = lmask;
+            if (out_ancestor_opaque) *out_ancestor_opaque = (lmask == 0U) ? 1 : 0;
+            if (out_self_opaque)     *out_self_opaque     = (lmask == 0U) ? 1 : 0;
+            if (rsr == 0) {
+                if (out_loc)         *out_loc         = OVL_UPPER;
+                if (out_mode)        *out_mode        = st.st_mode;
+                if (out_upper_alive) *out_upper_alive = 1;
+            } else if (lmask != 0U) {
+                uint32_t li = 0U;
+                while (((lmask >> li) & 1U) == 0U) li++;
+                if (ovl_stat_in_lower(li, "/", 1U, sc->path_b, sizeof(sc->path_b), &st) == 0) {
+                    if (out_loc)       *out_loc       = OVL_LOWER;
+                    if (out_mode)      *out_mode      = st.st_mode;
+                    if (out_lower_idx) *out_lower_idx = li;
+                }
+            }
+            goto out;
+        }
+
+        int upper_alive = 1;
+        size_t pos = 0U;
+        while (pos < vlen) {
+            while (pos < vlen && vpath[pos] == '/') {
+                pos++;
+            }
+            if (pos >= vlen) {
+                break;
+            }
+            size_t cs = pos;
+            while (pos < vlen && vpath[pos] != '/') {
+                pos++;
+            }
+            size_t clen = pos - cs;
+            size_t prev_vlen = (cs <= 1U) ? 1U : (cs - 1U);
+            size_t cur_vlen  = pos;
+            size_t peek = pos;
+            while (peek < vlen && vpath[peek] == '/') {
+                peek++;
+            }
+            int has_more = (peek < vlen) ? 1 : 0;
+
+            uint16_t prev_lmask     = lmask;
+            uint16_t next_lmask     = 0U;
+            int      next_ualive    = 0;
+            int      found_dir      = 0;
+            int      found_non_dir  = 0;
+            int      whited_out     = 0;
+            int      stop_lower     = 0;
+            ovl_loc_t top_loc       = OVL_NONE;
+            uint32_t  top_mode      = 0U;
+            uint32_t  top_lidx      = 0U;
+
+            if (upper_alive) {
+                if (!(clen <= 255U && clen + 4U > 255U)) {
+                    if (ovl_build_wh_in_dir(sc->path_a, cur_ulen, vpath + cs, clen,
+                                            sc->path_b, sizeof(sc->path_b)) < 0) {
+                        ret = -U_ENAMETOOLONG;
+                        goto out;
+                    }
+                    long wh_sr = vfs_rel_newfstatat(sc->path_b, &st, U_AT_SYMLINK_NOFOLLOW);
+                    if (wh_sr < 0 && wh_sr != -U_ENOENT && wh_sr != -U_ENOTDIR) {
+                        ret = (int)wh_sr;
+                        goto out;
+                    }
+                    if (wh_sr == 0) {
+                        whited_out = 1;
+                        stop_lower = 1;
+                    }
+                }
+                if (!whited_out) {
+                    size_t need = (cur_ulen == 1U && sc->path_a[0] == '/')
+                                  ? (1U + clen) : (cur_ulen + 1U + clen);
+                    if (need >= sizeof(sc->path_a)) {
+                        ret = -U_ENAMETOOLONG;
+                        goto out;
+                    }
+                    if (!(cur_ulen == 1U && sc->path_a[0] == '/')) {
+                        sc->path_a[cur_ulen++] = '/';
+                    }
+                    u_memcpy(sc->path_a + cur_ulen, vpath + cs, clen);
+                    cur_ulen += clen;
+                    sc->path_a[cur_ulen] = '\0';
+
+                    long sr = vfs_rel_newfstatat(sc->path_a, &st, U_AT_SYMLINK_NOFOLLOW);
+                    if (sr < 0 && sr != -U_ENOENT && sr != -U_ENOTDIR) {
+                        ret = (int)sr;
+                        goto out;
+                    }
+                    if (sr == 0) {
+                        top_loc  = OVL_UPPER;
+                        top_mode = st.st_mode;
+                        if ((st.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+                            found_dir   = 1;
+                            next_ualive = 1;
+                            if (lmask != 0U) {
+                                int opq_err = 0;
+                                int has_opq = ovl_dir_has_opq(sc->path_a, cur_ulen,
+                                                              sc->path_b, sizeof(sc->path_b),
+                                                              &opq_err);
+                                if (opq_err < 0) {
+                                    ret = opq_err;
+                                    goto out;
+                                }
+                                if (has_opq) {
+                                    stop_lower = 1;
+                                }
+                            }
+                        } else {
+                            found_non_dir = 1;
+                            stop_lower    = 1;
+                        }
+                    }
+                }
+            }
+
+            if (!stop_lower && lmask != 0U) {
+                uint16_t m = lmask;
+                while (m != 0U) {
+                    uint32_t li = 0U;
+                    while (((m >> li) & 1U) == 0U) {
+                        li++;
+                    }
+                    m &= (uint16_t)~(1U << li);
+
+                    long lsr = ovl_stat_in_lower(li, vpath, cur_vlen,
+                                                 sc->path_b, sizeof(sc->path_b), &st);
+                    if (lsr == 0) {
+                        if ((st.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+                            if (!found_dir) {
+                                found_dir = 1;
+                                top_loc   = OVL_LOWER;
+                                top_mode  = st.st_mode;
+                                top_lidx  = li;
+                            }
+                            next_lmask |= (uint16_t)(1U << li);
+                            if (m != 0U) {
+                                struct u_stat ost;
+                                if (ovl_stat_opq_in_lower(li, vpath, cur_vlen,
+                                                          sc->path_b, sizeof(sc->path_b),
+                                                          &ost) == 0) {
+                                    break;
+                                }
+                            }
+                        } else {
+                            if (!found_dir) {
+                                found_non_dir = 1;
+                                top_loc       = OVL_LOWER;
+                                top_mode      = st.st_mode;
+                                top_lidx      = li;
+                            }
+                            break;
+                        }
+                    } else if (lsr == -U_ENOENT || lsr == -U_ENOTDIR ||
+                               (upper_alive && lsr == -U_EACCES)) {
+                        if (!(clen <= 255U && clen + 4U > 255U)) {
+                            struct u_stat wst;
+                            if (ovl_stat_wh_in_lower(li, vpath, prev_vlen, vpath + cs, clen,
+                                                     sc->path_b, sizeof(sc->path_b), &wst) == 0) {
+                                if (!found_dir) {
+                                    whited_out = 1;
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        ret = (int)lsr;
+                        goto out;
+                    }
+                }
+            }
+
+            if (has_more) {
+                if (found_non_dir) {
+                    ret = -U_ENOTDIR;
+                    goto out;
+                }
+                if (!found_dir) {
+                    if (out_loc)             *out_loc             = whited_out ? OVL_WHITEOUT : OVL_NONE;
+                    if (out_ancestor_opaque) *out_ancestor_opaque = 1;
+                    if (out_self_opaque)     *out_self_opaque     = 1;
+                    goto out;
+                }
+                upper_alive = next_ualive;
+                lmask       = next_lmask;
+                continue;
+            }
+
+            /* Final component */
+            if (out_anc_lower_mask)  *out_anc_lower_mask  = prev_lmask;
+            if (out_self_lower_mask) *out_self_lower_mask = next_lmask;
+            if (out_ancestor_opaque) *out_ancestor_opaque = (prev_lmask == 0U) ? 1 : 0;
+            if (out_self_opaque)     *out_self_opaque     = (next_lmask == 0U) ? 1 : 0;
+            if (out_upper_alive)     *out_upper_alive     = next_ualive;
+            if (whited_out && !found_dir && !found_non_dir) {
+                if (out_loc) *out_loc = OVL_WHITEOUT;
+            } else if (found_dir || found_non_dir) {
+                if (out_loc)       *out_loc       = top_loc;
+                if (out_mode)      *out_mode      = top_mode;
+                if (out_lower_idx) *out_lower_idx = top_lidx;
+            } else {
+                if (out_loc) *out_loc = OVL_NONE;
+            }
+            goto out;
+        }
+        goto out;
+    }
+
     int opaque = 0;
     int self_opaque = 0;
     int whited_out = 0;
@@ -6901,14 +8066,17 @@ static __attribute__((noinline)) int ovl_lookup_vpath(
 
     if (out_ancestor_opaque) *out_ancestor_opaque = opaque;
     if (out_self_opaque)     *out_self_opaque     = (opaque || self_opaque) ? 1 : 0;
+    if (out_anc_lower_mask)  *out_anc_lower_mask  = opaque ? 0U : 1U;
+    if (out_self_lower_mask) *out_self_lower_mask = (opaque || self_opaque) ? 0U : 1U;
 
     if (whited_out) {
         if (out_loc) *out_loc = OVL_WHITEOUT;
         goto out;
     }
     if (found_upper) {
-        if (out_loc)  *out_loc  = OVL_UPPER;
-        if (out_mode) *out_mode = upper_mode;
+        if (out_loc)         *out_loc         = OVL_UPPER;
+        if (out_mode)        *out_mode        = upper_mode;
+        if (out_upper_alive) *out_upper_alive = ((upper_mode & VFS_S_IFMT) == VFS_S_IFDIR) ? 1 : 0;
         goto out;
     }
     if (!opaque) {
@@ -6924,8 +8092,9 @@ static __attribute__((noinline)) int ovl_lookup_vpath(
             goto out;
         }
         if (lsr == 0) {
-            if (out_loc)  *out_loc  = OVL_LOWER;
-            if (out_mode) *out_mode = st.st_mode;
+            if (out_loc)       *out_loc       = OVL_LOWER;
+            if (out_mode)      *out_mode      = st.st_mode;
+            if (out_lower_idx) *out_lower_idx = 0U;
             goto out;
         }
     }
@@ -6934,6 +8103,73 @@ static __attribute__((noinline)) int ovl_lookup_vpath(
 out:
     ulexec_release_scratch(sc);
     return ret;
+}
+
+static __attribute__((noinline)) int ovl_lookup_vpath(
+    const char *vpath,
+    size_t      vlen,
+    ovl_loc_t  *out_loc,
+    uint32_t   *out_mode,
+    int        *out_ancestor_opaque,
+    int        *out_self_opaque
+) {
+    return ovl_lookup_vpath_ex(vpath, vlen, out_loc, out_mode,
+                               out_ancestor_opaque, out_self_opaque,
+                               NULL, NULL, NULL, NULL);
+}
+
+/* Return 1 if vpath exists in ANY eligible lower layer in anc_lmask (stopping on mid-layer whiteout). */
+static __attribute__((noinline)) int ovl_any_lower_exists_mask(
+    const char *vpath,
+    size_t      vlen,
+    uint16_t    anc_lmask,
+    int        *out_is_dir
+) {
+    if (out_is_dir) {
+        *out_is_dir = 0;
+    }
+    if (anc_lmask == 0U || !vpath || vlen <= 1U) {
+        return 0;
+    }
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        return 0;
+    }
+    size_t slash = vlen - 1U;
+    while (slash > 0U && vpath[slash] != '/') {
+        slash--;
+    }
+    size_t parent_len = (slash == 0U) ? 1U : slash;
+    const char *base  = vpath + slash + 1U;
+    size_t base_len   = vlen - slash - 1U;
+
+    int found = 0;
+    uint16_t m = anc_lmask;
+    while (m != 0U) {
+        uint32_t li = 0U;
+        while (((m >> li) & 1U) == 0U) {
+            li++;
+        }
+        m &= (uint16_t)~(1U << li);
+
+        struct u_stat lst;
+        if (ovl_stat_in_lower(li, vpath, vlen, sc->path_a, sizeof(sc->path_a), &lst) == 0) {
+            found = 1;
+            if (out_is_dir) {
+                *out_is_dir = ((lst.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) ? 1 : 0;
+            }
+            break;
+        }
+        if (m != 0U && base_len > 0U && !(base_len <= 255U && base_len + 4U > 255U)) {
+            struct u_stat wst;
+            if (ovl_stat_wh_in_lower(li, vpath, parent_len, base, base_len,
+                                     sc->path_a, sizeof(sc->path_a), &wst) == 0) {
+                break;
+            }
+        }
+    }
+    ulexec_release_scratch(sc);
+    return found;
 }
 
 static __attribute__((noinline)) int vfs_overlay_map_vpath(
@@ -6946,7 +8182,9 @@ static __attribute__((noinline)) int vfs_overlay_map_vpath(
 ) {
     ovl_loc_t loc = OVL_NONE;
     uint32_t  mode = 0U;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, &mode, NULL, NULL);
+    uint32_t  lidx = 0U;
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, &mode, NULL, NULL,
+                                  &lidx, NULL, NULL, NULL);
     if (err < 0) {
         return err;
     }
@@ -6954,7 +8192,7 @@ static __attribute__((noinline)) int vfs_overlay_map_vpath(
         *out_mode = mode;
     }
     if (loc == OVL_LOWER) {
-        return ovl_join_lower(vpath, vlen, out_host, out_host_sz, out_host_len);
+        return ovl_join_lower_idx(lidx, vpath, vlen, out_host, out_host_sz, out_host_len);
     }
     return ovl_join_upper(vpath, vlen, out_host, out_host_sz, out_host_len);
 }
@@ -7114,7 +8352,9 @@ static __attribute__((noinline)) int ovl_copy_up_single(
     size_t vlen = vfs_trim_len(vpath);
     ovl_loc_t loc = OVL_NONE;
     uint32_t  mode = 0U;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, &mode, NULL, NULL);
+    uint32_t  lidx = 0U;
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, &mode, NULL, NULL,
+                                  &lidx, NULL, NULL, NULL);
     if (err < 0) {
         return err;
     }
@@ -7143,7 +8383,7 @@ static __attribute__((noinline)) int ovl_copy_up_single(
     char *upper_path = sc->path_b;
     char *tmp_path   = sc->path_c;
 
-    ret = ovl_join_lower(vpath, vlen, lower_path, sizeof(sc->path_a), NULL);
+    ret = ovl_join_lower_idx(lidx, vpath, vlen, lower_path, sizeof(sc->path_a), NULL);
     if (ret < 0) {
         goto out;
     }
@@ -7349,7 +8589,9 @@ int vfs_overlay_copy_up_if_lower(
     size_t vlen = vfs_trim_len(vpath);
     ovl_loc_t loc = OVL_NONE;
     uint32_t  mode = 0U;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, &mode, NULL, NULL);
+    uint32_t  lidx = 0U;
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, &mode, NULL, NULL,
+                                  &lidx, NULL, NULL, NULL);
     if (err < 0) {
         return err;
     }
@@ -7367,7 +8609,7 @@ int vfs_overlay_copy_up_if_lower(
                 if (!sc) {
                     return -U_ENOMEM;
                 }
-                int je = ovl_join_lower(vpath, vlen, sc->path_a, sizeof(sc->path_a), NULL);
+                int je = ovl_join_lower_idx(lidx, vpath, vlen, sc->path_a, sizeof(sc->path_a), NULL);
                 long acc = (je < 0) ? (long)je
                            : vfs_rel_faccessat(sc->path_a, 2L /* W_OK */);
                 ulexec_release_scratch(sc);
@@ -7611,6 +8853,11 @@ static __attribute__((noinline)) int ovl_dir_track_fd(
 ) {
     if (dir_fd < 0 || !vpath || vpath[0] != '/') {
         return dir_fd;
+    }
+    if (g_state.virt_nofile_active &&
+        (uint64_t)dir_fd >= g_state.virt_nofile_cur) {
+        raw_syscall(U_NR_close, (long)dir_fd, 0, 0, 0, 0, 0);
+        return -U_EMFILE;
     }
     ovl_mfd_reap_fork_unlocked();
     struct u_stat st;
@@ -7859,7 +9106,9 @@ long vfs_overlay_open_mode(
 
     ovl_loc_t loc = OVL_NONE;
     uint32_t  exist_mode = 0U;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, &exist_mode, NULL, NULL);
+    uint32_t  exist_lidx = 0U;
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, &exist_mode, NULL, NULL,
+                                  &exist_lidx, NULL, NULL, NULL);
     if (err < 0) {
         return err;
     }
@@ -7963,7 +9212,7 @@ long vfs_overlay_open_mode(
                 need_acc |= 2 /* W_OK */;
             }
             if (need_acc != 0) {
-                err = ovl_join_lower(vpath, vlen, sc->path_b, sizeof(sc->path_b), NULL);
+                err = ovl_join_lower_idx(exist_lidx, vpath, vlen, sc->path_b, sizeof(sc->path_b), NULL);
                 if (err < 0) {
                     ret = err;
                     goto out;
@@ -8038,7 +9287,9 @@ long vfs_overlay_open(
 long vfs_overlay_mkdir(const char *vpath, long mode) {
     size_t vlen = vfs_trim_len(vpath);
     ovl_loc_t loc = OVL_NONE;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, NULL, NULL, NULL);
+    uint16_t anc_lmask = 0U;
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, NULL, NULL, NULL,
+                                  NULL, &anc_lmask, NULL, NULL);
     if (err < 0) {
         return err;
     }
@@ -8072,14 +9323,13 @@ long vfs_overlay_mkdir(const char *vpath, long mode) {
     }
     vfs_cache_invalidate_paths(1, 0);
 
-    /* If lowerdir has a directory at vpath (or vpath was whited out), mark the
+    /* If any eligible lowerdir has a directory at vpath (or vpath was whited out), mark the
      * new upper directory opaque BEFORE clearing .wh.<base> so old lowerdir
      * children remain completely hidden! */
     int need_opq = (loc == OVL_WHITEOUT) ? 1 : 0;
-    if (!need_opq && ovl_join_lower(vpath, vlen, sc->path_b, sizeof(sc->path_b), NULL) == 0) {
-        struct u_stat lst;
-        if (vfs_rel_newfstatat(sc->path_b, &lst, U_AT_SYMLINK_NOFOLLOW) == 0 &&
-            (lst.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+    if (!need_opq && anc_lmask != 0U) {
+        int l_is_dir = 0;
+        if (ovl_any_lower_exists_mask(vpath, vlen, anc_lmask, &l_is_dir) && l_is_dir) {
             need_opq = 1;
         }
     }
@@ -8362,28 +9612,251 @@ static __attribute__((noinline)) int ovl_dfd_is_user_empty(int dfd) {
     return is_empty;
 }
 
+/* =========================================================================
+ * Open-Addressing Hash Set for O(N) Multi-Layer OverlayFS Directory Merge (#7)
+ * ========================================================================= */
+typedef struct {
+    uint32_t hash;     /* 0 = empty; FNV-1a hash 0 remapped to 1 */
+    uint32_t name_off; /* offset into arena */
+    uint16_t name_len;
+    uint8_t  kind;     /* 1 = emitted/seen, 2 = whiteout (hides layers > layer_id) */
+    uint8_t  layer_id; /* 0 = upper, 1..16 = lower L0..L15 */
+} ovl_hslot_t;
+
+typedef struct {
+    ovl_hslot_t *slots;
+    size_t       cap;
+    size_t       used;
+    size_t       slots_bytes;
+    char        *arena;
+    size_t       arena_cap;
+    size_t       arena_used;
+} ovl_hset_t;
+
+static uint32_t ovl_fnv1a(const char *s, size_t len) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619U;
+    }
+    return (h == 0U) ? 1U : h;
+}
+
+static size_t ovl_page_round(size_t sz) {
+    size_t pg = g_state.page_size ? g_state.page_size : 4096U;
+    return (sz + pg - 1U) & ~(pg - 1U);
+}
+
+static int ovl_hset_init(ovl_hset_t *hs, size_t init_cap, size_t init_arena) {
+    u_memset(hs, 0, sizeof(*hs));
+    size_t sb = ovl_page_round(init_cap * sizeof(ovl_hslot_t));
+    size_t ab = ovl_page_round(init_arena);
+    long smr = u_sys_mmap(0, sb, U_PROT_READ | U_PROT_WRITE,
+                          U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
+    if ((uintptr_t)smr >= (uintptr_t)(-4095L)) {
+        return -U_ENOMEM;
+    }
+    long amr = u_sys_mmap(0, ab, U_PROT_READ | U_PROT_WRITE,
+                          U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
+    if ((uintptr_t)amr >= (uintptr_t)(-4095L)) {
+        raw_syscall(U_NR_munmap, smr, (long)sb, 0, 0, 0, 0);
+        return -U_ENOMEM;
+    }
+    hs->slots       = (ovl_hslot_t *)(uintptr_t)smr;
+    hs->cap         = init_cap;
+    hs->slots_bytes = sb;
+    hs->arena       = (char *)(uintptr_t)amr;
+    hs->arena_cap   = ab;
+    return 0;
+}
+
+static void ovl_hset_free(ovl_hset_t *hs) {
+    if (hs->slots && hs->slots_bytes > 0U) {
+        raw_syscall(U_NR_munmap, (long)(uintptr_t)hs->slots, (long)hs->slots_bytes, 0, 0, 0, 0);
+    }
+    if (hs->arena && hs->arena_cap > 0U) {
+        raw_syscall(U_NR_munmap, (long)(uintptr_t)hs->arena, (long)hs->arena_cap, 0, 0, 0, 0);
+    }
+    u_memset(hs, 0, sizeof(*hs));
+}
+
+static __attribute__((noinline)) int ovl_hset_grow_slots(ovl_hset_t *hs) {
+    size_t new_cap = hs->cap * 2U;
+    if (new_cap <= hs->cap || new_cap > (1U << 22)) {
+        return -U_ENOMEM;
+    }
+    size_t new_bytes = ovl_page_round(new_cap * sizeof(ovl_hslot_t));
+    long mr = u_sys_mmap(0, new_bytes, U_PROT_READ | U_PROT_WRITE,
+                         U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
+    if ((uintptr_t)mr >= (uintptr_t)(-4095L)) {
+        return -U_ENOMEM;
+    }
+    ovl_hslot_t *ns = (ovl_hslot_t *)(uintptr_t)mr;
+    size_t mask = new_cap - 1U;
+    for (size_t i = 0U; i < hs->cap; i++) {
+        if (hs->slots[i].hash != 0U) {
+            size_t idx = (size_t)hs->slots[i].hash & mask;
+            while (ns[idx].hash != 0U) {
+                idx = (idx + 1U) & mask;
+            }
+            ns[idx] = hs->slots[i];
+        }
+    }
+    raw_syscall(U_NR_munmap, (long)(uintptr_t)hs->slots, (long)hs->slots_bytes, 0, 0, 0, 0);
+    hs->slots       = ns;
+    hs->cap         = new_cap;
+    hs->slots_bytes = new_bytes;
+    return 0;
+}
+
+static __attribute__((noinline)) int ovl_hset_grow_arena(ovl_hset_t *hs, size_t need) {
+    size_t new_cap = hs->arena_cap;
+    while (new_cap < hs->arena_used + need) {
+        if (new_cap > (64U * 1024U * 1024U)) {
+            return -U_ENOMEM;
+        }
+        new_cap *= 2U;
+    }
+    new_cap = ovl_page_round(new_cap);
+    long mr = u_sys_mmap(0, new_cap, U_PROT_READ | U_PROT_WRITE,
+                         U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
+    if ((uintptr_t)mr >= (uintptr_t)(-4095L)) {
+        return -U_ENOMEM;
+    }
+    char *na = (char *)(uintptr_t)mr;
+    if (hs->arena_used > 0U) {
+        u_memcpy(na, hs->arena, hs->arena_used);
+    }
+    raw_syscall(U_NR_munmap, (long)(uintptr_t)hs->arena, (long)hs->arena_cap, 0, 0, 0, 0);
+    hs->arena     = na;
+    hs->arena_cap = new_cap;
+    return 0;
+}
+
+/*
+ * Check & insert name[0..nlen) in single-pass top-down layer order:
+ * - is_wh == 1 (.wh.<name>): records whiteout for strictly lower layers (> layer_id), returns 0.
+ * - is_wh == 0 (regular entry): returns 1 if visible (should emit), 0 if shadowed/whited out.
+ * - Returns < 0 on -ENOMEM.
+ */
+static int ovl_hset_mark(
+    ovl_hset_t *hs,
+    const char *name,
+    size_t      nlen,
+    uint8_t     layer_id,
+    int         is_wh
+) {
+    if (nlen == 0U || nlen > 65535U) {
+        return 0;
+    }
+    if ((hs->used + 1U) * 10U >= hs->cap * 7U) {
+        int ge = ovl_hset_grow_slots(hs);
+        if (ge < 0) {
+            return ge;
+        }
+    }
+    uint32_t h    = ovl_fnv1a(name, nlen);
+    size_t   mask = hs->cap - 1U;
+    size_t   idx  = (size_t)h & mask;
+    for (;;) {
+        ovl_hslot_t *s = &hs->slots[idx];
+        if (s->hash == 0U) {
+            if (hs->arena_used + nlen > hs->arena_cap) {
+                int ae = ovl_hset_grow_arena(hs, nlen);
+                if (ae < 0) {
+                    return ae;
+                }
+            }
+            uint32_t off = (uint32_t)hs->arena_used;
+            u_memcpy(hs->arena + off, name, nlen);
+            hs->arena_used += nlen;
+            s->hash     = h;
+            s->name_off = off;
+            s->name_len = (uint16_t)nlen;
+            s->kind     = is_wh ? 2U : 1U;
+            s->layer_id = layer_id;
+            hs->used++;
+            return is_wh ? 0 : 1;
+        }
+        if (s->hash == h && s->name_len == (uint16_t)nlen &&
+            u_memcmp(hs->arena + s->name_off, name, nlen) == 0) {
+            if (is_wh) {
+                return 0;
+            }
+            if (s->kind == 1U) {
+                return 0;
+            }
+            if (s->layer_id < layer_id) {
+                return 0;
+            }
+            /* Sibling .wh.<name> in SAME layer does not hide same-layer <name>. */
+            s->kind = 1U;
+            return 1;
+        }
+        idx = (idx + 1U) & mask;
+    }
+}
+
 /* Return 1 if merged overlay directory vpath is empty, 0 if non-empty, <0 on error.
- * V3-C-01: Uses O_NOFOLLOW step-by-step on both upper and lower.
+ * Multi-layer aware (#7): walks upper + eligible lowers in self_lmask top-down with
+ * hash-set whiteout tracking so mid-layer .wh.* hiding deeper lower entries allows rmdir().
+ * V3-C-01: Uses O_NOFOLLOW step-by-step on upper and every lower.
  * V3-M-02: Fails closed on -EACCES / -ELOOP / -ENAMETOOLONG / getdents64 error! */
-static __attribute__((noinline)) int ovl_dir_is_empty(const char *vpath, int ancestor_opaque) {
+static __attribute__((noinline)) int ovl_dir_is_empty(
+    const char *vpath,
+    uint16_t    self_lmask
+) {
     size_t vlen = vfs_trim_len(vpath);
     ulexec_scratch_t *sc = ulexec_acquire_scratch();
     if (!sc) {
         return -U_ENOMEM;
     }
 
-    int result    = 1;
-    int is_opaque = ancestor_opaque ? 1 : 0;
-    long upper_dfd = ovl_open_dir_nofollow(g_state.cfg.upper_dir, vpath, vlen);
-    long lower_dfd = -1;
+    int result = 1;
+    int layer_dfds[1 + ULEXEC_MAX_OVL_LOWERS];
+    int n_layers = 0;
 
+    long upper_dfd = ovl_open_dir_nofollow(g_state.cfg.upper_dir, vpath, vlen);
     if (upper_dfd < 0 && upper_dfd != -U_ENOENT && upper_dfd != -U_ENOTDIR) {
         result = (int)upper_dfd;
         goto out;
     }
     if (upper_dfd >= 0) {
+        layer_dfds[n_layers++] = (int)upper_dfd;
+    }
+
+    uint16_t m = self_lmask;
+    while (m != 0U && n_layers < (int)(1 + ULEXEC_MAX_OVL_LOWERS)) {
+        uint32_t li = 0U;
+        while (((m >> li) & 1U) == 0U) {
+            li++;
+        }
+        m &= (uint16_t)~(1U << li);
+        long ldfd = ovl_open_dir_nofollow(ovl_lower_path(li), vpath, vlen);
+        if (ldfd < 0 && ldfd != -U_ENOENT && ldfd != -U_ENOTDIR) {
+            result = (int)ldfd;
+            goto out;
+        }
+        if (ldfd >= 0) {
+            layer_dfds[n_layers++] = (int)ldfd;
+        }
+    }
+
+    ovl_hset_t hs;
+    int use_hs = (n_layers > 1) ? 1 : 0;
+    if (use_hs) {
+        int he = ovl_hset_init(&hs, 256U, 4096U);
+        if (he < 0) {
+            result = he;
+            goto out;
+        }
+    }
+
+    for (int li = 0; li < n_layers && result == 1; li++) {
+        int dfd = layer_dfds[li];
+        int layer_opq = 0;
         for (;;) {
-            long nread = raw_syscall(U_NR_getdents64, upper_dfd, (long)(uintptr_t)sc->misc,
+            long nread = raw_syscall(U_NR_getdents64, (long)dfd, (long)(uintptr_t)sc->misc,
                                      (long)sizeof(sc->misc), 0, 0, 0);
             if (nread < 0) {
                 result = (int)nread;
@@ -8406,11 +9879,32 @@ static __attribute__((noinline)) int ovl_dir_is_empty(const char *vpath, int anc
                     continue;
                 }
                 if (u_strcmp(dname, ".wh..wh..opq") == 0) {
-                    is_opaque = 1;
+                    layer_opq = 1;
                     continue;
                 }
-                if (ovl_is_hidden_name(dname)) {
+                if (u_strncmp(dname, ".wh.", 4U) == 0) {
+                    if (use_hs && dname[4] != '\0') {
+                        int mr = ovl_hset_mark(&hs, dname + 4, u_strlen(dname + 4),
+                                               (uint8_t)li, 1);
+                        if (mr < 0) {
+                            result = mr;
+                            break;
+                        }
+                    }
                     continue;
+                }
+                if (ovl_is_hidden_name(dname) || vfs_is_uphl_basename(dname)) {
+                    continue;
+                }
+                if (use_hs) {
+                    int mr = ovl_hset_mark(&hs, dname, u_strlen(dname), (uint8_t)li, 0);
+                    if (mr < 0) {
+                        result = mr;
+                        break;
+                    }
+                    if (mr == 0) {
+                        continue;
+                    }
                 }
                 result = 0;
                 break;
@@ -8419,67 +9913,18 @@ static __attribute__((noinline)) int ovl_dir_is_empty(const char *vpath, int anc
                 break;
             }
         }
+        if (layer_opq) {
+            break;
+        }
     }
 
-    if (result == 1 && !is_opaque) {
-        lower_dfd = ovl_open_dir_nofollow(g_state.cfg.rootfs, vpath, vlen);
-        if (lower_dfd < 0 && lower_dfd != -U_ENOENT && lower_dfd != -U_ENOTDIR) {
-            result = (int)lower_dfd;
-            goto out;
-        }
-        if (lower_dfd >= 0) {
-            struct u_stat st;
-            for (;;) {
-                long nread = raw_syscall(U_NR_getdents64, lower_dfd, (long)(uintptr_t)sc->misc,
-                                         (long)sizeof(sc->misc), 0, 0, 0);
-                if (nread < 0) {
-                    result = (int)nread;
-                    break;
-                }
-                if (nread == 0) {
-                    break;
-                }
-                long pos = 0;
-                while (pos + 19L < nread) {
-                    uint16_t reclen = 0;
-                    u_memcpy(&reclen, sc->misc + pos + 16, sizeof(reclen));
-                    if (reclen < 20U || pos + (long)reclen > nread) {
-                        break;
-                    }
-                    const char *dname = sc->misc + pos + 19;
-                    pos += (long)reclen;
-                    if ((dname[0] == '.' && dname[1] == '\0') ||
-                        (dname[0] == '.' && dname[1] == '.' && dname[2] == '\0') ||
-                        ovl_is_hidden_name(dname) || vfs_is_uphl_basename(dname)) {
-                        continue;
-                    }
-                    if (upper_dfd >= 0) {
-                        size_t nlen = u_strlen(dname);
-                        if (nlen <= 251U && 4U + nlen + 1U <= sizeof(sc->path_c)) {
-                            u_memcpy(sc->path_c, ".wh.", 4U);
-                            u_memcpy(sc->path_c + 4U, dname, nlen + 1U);
-                            if (raw_syscall(U_NR_newfstatat, upper_dfd,
-                                            (long)(uintptr_t)sc->path_c,
-                                            (long)(uintptr_t)&st,
-                                            U_AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
-                                continue;
-                            }
-                        }
-                    }
-                    result = 0;
-                    break;
-                }
-                if (result != 1) {
-                    break;
-                }
-            }
-            raw_syscall(U_NR_close, lower_dfd, 0, 0, 0, 0, 0);
-        }
+    if (use_hs) {
+        ovl_hset_free(&hs);
     }
 
 out:
-    if (upper_dfd >= 0) {
-        raw_syscall(U_NR_close, upper_dfd, 0, 0, 0, 0, 0);
+    for (int i = 0; i < n_layers; i++) {
+        raw_syscall(U_NR_close, (long)layer_dfds[i], 0, 0, 0, 0, 0);
     }
     ulexec_release_scratch(sc);
     return result;
@@ -8498,8 +9943,10 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
 
     ovl_loc_t loc = OVL_NONE;
     uint32_t  st_mode = 0U;
-    int       anc_opq = 0;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, &st_mode, &anc_opq, NULL);
+    uint16_t  anc_lmask = 0U;
+    uint16_t  self_lmask = 0U;
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, &st_mode, NULL, NULL,
+                                  NULL, &anc_lmask, &self_lmask, NULL);
     if (err < 0) {
         return err;
     }
@@ -8523,7 +9970,7 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
             ret = -U_ENOTDIR;
             goto out;
         }
-        int empty = ovl_dir_is_empty(vpath, anc_opq);
+        int empty = ovl_dir_is_empty(vpath, self_lmask);
         if (empty < 0) {
             ret = empty;
             goto out;
@@ -8621,24 +10068,21 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
         }
     }
 
-    /* If lowerdir has an entry at vpath (and no opaque ancestor hides it),
+    /* If ANY eligible lowerdir has an entry at vpath,
      * create `.wh.<base>` in parent upper dir so lowerdir entry is hidden. */
-    if (!anc_opq && ovl_join_lower(vpath, vlen, sc->path_b, sizeof(sc->path_b), NULL) == 0) {
-        struct u_stat lst;
-        if (vfs_rel_newfstatat(sc->path_b, &lst, U_AT_SYMLINK_NOFOLLOW) == 0) {
-            int pe = ovl_ensure_parent_dirs(vpath);
-            if (pe < 0) {
-                ret = pe;
-                goto out;
-            }
-            int we = ovl_build_wh_for_vpath(vpath, vlen, sc->path_c, sizeof(sc->path_c));
-            if (we < 0) {
-                ret = we;
-                goto out;
-            }
-            ret = ovl_touch_marker(sc->path_c);
+    if (anc_lmask != 0U && ovl_any_lower_exists_mask(vpath, vlen, anc_lmask, NULL)) {
+        int pe = ovl_ensure_parent_dirs(vpath);
+        if (pe < 0) {
+            ret = pe;
             goto out;
         }
+        int we = ovl_build_wh_for_vpath(vpath, vlen, sc->path_c, sizeof(sc->path_c));
+        if (we < 0) {
+            ret = we;
+            goto out;
+        }
+        ret = ovl_touch_marker(sc->path_c);
+        goto out;
     }
     ret = 0;
 
@@ -8695,14 +10139,16 @@ static __attribute__((noinline)) int ovl_copy_up_dir_tree(
         ovl_loc_t loc = OVL_NONE;
         uint32_t  mode = 0U;
         int       self_opq = 0;
-        ret = ovl_lookup_vpath(cur_vpath, cur_vlen, &loc, &mode, NULL, &self_opq);
+        uint16_t  self_lmask = 0U;
+        ret = ovl_lookup_vpath_ex(cur_vpath, cur_vlen, &loc, &mode, NULL, &self_opq,
+                                  NULL, NULL, &self_lmask, NULL);
         if (ret < 0) {
             break;
         }
         if (loc == OVL_NONE || loc == OVL_WHITEOUT) {
             continue;
         }
-        if (loc == OVL_UPPER && self_opq) {
+        if (loc == OVL_UPPER && (self_opq || self_lmask == 0U)) {
             continue;
         }
         if (loc == OVL_LOWER) {
@@ -8717,101 +10163,164 @@ static __attribute__((noinline)) int ovl_copy_up_dir_tree(
             ret = (int)upper_dfd;
             break;
         }
-        long lower_dfd = ovl_open_dir_nofollow(g_state.cfg.rootfs, cur_vpath, cur_vlen);
-        if (lower_dfd < 0 && lower_dfd != -U_ENOENT && lower_dfd != -U_ENOTDIR) {
+
+        ovl_hset_t hs;
+        int hs_ok = (ovl_hset_init(&hs, 256U, 4096U) == 0) ? 1 : 0;
+        if (!hs_ok) {
             raw_syscall(U_NR_close, upper_dfd, 0, 0, 0, 0, 0);
-            ret = (int)lower_dfd;
+            ret = -U_ENOMEM;
             break;
         }
 
-        if (lower_dfd >= 0) {
+        /* Seed hash set with upper entries & upper whiteouts first (layer 0). */
+        {
             uint8_t dbuf[512];
-            struct u_stat st;
+            int u_opq = 0;
             for (;;) {
-                long nread = raw_syscall(U_NR_getdents64, lower_dfd, (long)(uintptr_t)dbuf,
+                long nread = raw_syscall(U_NR_getdents64, upper_dfd, (long)(uintptr_t)dbuf,
                                          (long)sizeof(dbuf), 0, 0, 0);
-                if (nread < 0) {
-                    ret = (int)nread;
-                    break;
-                }
-                if (nread == 0) {
-                    break;
-                }
+                if (nread < 0) { ret = (int)nread; break; }
+                if (nread == 0) break;
                 long pos = 0;
                 while (pos + 19L < nread) {
                     uint16_t reclen = 0;
                     u_memcpy(&reclen, dbuf + pos + 16, sizeof(reclen));
-                    if (reclen < 20U || pos + (long)reclen > nread) {
-                        break;
-                    }
+                    if (reclen < 20U || pos + (long)reclen > nread) break;
                     const char *dname = (const char *)(dbuf + pos + 19);
                     pos += (long)reclen;
                     if ((dname[0] == '.' && dname[1] == '\0') ||
-                        (dname[0] == '.' && dname[1] == '.' && dname[2] == '\0') ||
-                        ovl_is_hidden_name(dname) || vfs_is_uphl_basename(dname)) {
+                        (dname[0] == '.' && dname[1] == '.' && dname[2] == '\0')) continue;
+                    if (u_strcmp(dname, ".wh..wh..opq") == 0) { u_opq = 1; continue; }
+                    if (u_strncmp(dname, ".wh.", 4U) == 0) {
+                        if (dname[4] != '\0') {
+                            int mr = ovl_hset_mark(&hs, dname + 4, u_strlen(dname + 4), 0U, 1);
+                            if (mr < 0) { ret = mr; break; }
+                        }
                         continue;
                     }
+                    if (ovl_is_hidden_name(dname) || vfs_is_uphl_basename(dname)) continue;
                     size_t nlen = u_strlen(dname);
-                    char whname[264];
-                    if (nlen <= 251U && 4U + nlen + 1U <= sizeof(whname)) {
-                        u_memcpy(whname, ".wh.", 4U);
-                        u_memcpy(whname + 4U, dname, nlen + 1U);
-                        if (raw_syscall(U_NR_newfstatat, upper_dfd, (long)(uintptr_t)whname,
-                                        (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
-                            continue;
+                    int mr = ovl_hset_mark(&hs, dname, nlen, 0U, 0);
+                    if (mr < 0) { ret = mr; break; }
+                    /* Upper subdirs may still merge with lower subdirs, so enqueue them! */
+                    struct u_stat ust;
+                    if (raw_syscall(U_NR_newfstatat, upper_dfd, (long)(uintptr_t)dname,
+                                    (long)(uintptr_t)&ust, U_AT_SYMLINK_NOFOLLOW, 0, 0) == 0 &&
+                        (ust.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+                        size_t child_len = (cur_vlen == 1U) ? (1U + nlen) : (cur_vlen + 1U + nlen);
+                        if (child_len < 4096U && q_tail < OVL_TREE_MAX_DIRS &&
+                            str_pos + child_len + 1U <= OVL_TREE_STR_CAP) {
+                            q_offs[q_tail++] = (uint32_t)str_pos;
+                            u_memcpy(str_buf + str_pos, cur_vpath, cur_vlen);
+                            size_t cpos = str_pos + cur_vlen;
+                            if (cur_vlen > 1U) str_buf[cpos++] = '/';
+                            u_memcpy(str_buf + cpos, dname, nlen);
+                            cpos += nlen;
+                            str_buf[cpos] = '\0';
+                            str_pos = cpos + 1U;
                         }
                     }
+                }
+                if (ret < 0) break;
+            }
+            if (u_opq) {
+                self_lmask = 0U;
+            }
+        }
 
-                    size_t child_len = (cur_vlen == 1U) ? (1U + nlen) : (cur_vlen + 1U + nlen);
-                    if (child_len >= 4096U) {
-                        ret = -U_ENAMETOOLONG;
-                        break;
-                    }
-                    ulexec_scratch_t *csc = ulexec_acquire_scratch();
-                    if (!csc) {
-                        ret = -U_ENOMEM;
-                        break;
-                    }
-                    u_memcpy(csc->path_a, cur_vpath, cur_vlen);
-                    size_t cpos = cur_vlen;
-                    if (cpos > 1U) {
-                        csc->path_a[cpos++] = '/';
-                    }
-                    u_memcpy(csc->path_a + cpos, dname, nlen);
-                    cpos += nlen;
-                    csc->path_a[cpos] = '\0';
+        uint16_t lm = self_lmask;
+        uint8_t  layer_ord = 1U;
+        while (ret == 0 && lm != 0U) {
+            uint32_t li = 0U;
+            while (((lm >> li) & 1U) == 0U) li++;
+            lm &= (uint16_t)~(1U << li);
 
-                    long ust = raw_syscall(U_NR_newfstatat, upper_dfd, (long)(uintptr_t)dname,
-                                           (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
-                    if (ust < 0) {
+            long lower_dfd = ovl_open_dir_nofollow(ovl_lower_path(li), cur_vpath, cur_vlen);
+            if (lower_dfd < 0 && lower_dfd != -U_ENOENT && lower_dfd != -U_ENOTDIR) {
+                ret = (int)lower_dfd;
+                break;
+            }
+            int l_opq = 0;
+            if (lower_dfd >= 0) {
+                uint8_t dbuf[512];
+                struct u_stat st;
+                for (;;) {
+                    long nread = raw_syscall(U_NR_getdents64, lower_dfd, (long)(uintptr_t)dbuf,
+                                             (long)sizeof(dbuf), 0, 0, 0);
+                    if (nread < 0) { ret = (int)nread; break; }
+                    if (nread == 0) break;
+                    long pos = 0;
+                    while (pos + 19L < nread) {
+                        uint16_t reclen = 0;
+                        u_memcpy(&reclen, dbuf + pos + 16, sizeof(reclen));
+                        if (reclen < 20U || pos + (long)reclen > nread) break;
+                        const char *dname = (const char *)(dbuf + pos + 19);
+                        pos += (long)reclen;
+                        if ((dname[0] == '.' && dname[1] == '\0') ||
+                            (dname[0] == '.' && dname[1] == '.' && dname[2] == '\0')) continue;
+                        if (u_strcmp(dname, ".wh..wh..opq") == 0) { l_opq = 1; continue; }
+                        if (u_strncmp(dname, ".wh.", 4U) == 0) {
+                            if (dname[4] != '\0') {
+                                int mr = ovl_hset_mark(&hs, dname + 4, u_strlen(dname + 4),
+                                                       layer_ord, 1);
+                                if (mr < 0) { ret = mr; break; }
+                            }
+                            continue;
+                        }
+                        if (ovl_is_hidden_name(dname) || vfs_is_uphl_basename(dname)) continue;
+                        size_t nlen = u_strlen(dname);
+                        int mr = ovl_hset_mark(&hs, dname, nlen, layer_ord, 0);
+                        if (mr < 0) { ret = mr; break; }
+                        if (mr == 0) continue;
+
+                        size_t child_len = (cur_vlen == 1U) ? (1U + nlen) : (cur_vlen + 1U + nlen);
+                        if (child_len >= 4096U) {
+                            ret = -U_ENAMETOOLONG;
+                            break;
+                        }
+                        ulexec_scratch_t *csc = ulexec_acquire_scratch();
+                        if (!csc) {
+                            ret = -U_ENOMEM;
+                            break;
+                        }
+                        u_memcpy(csc->path_a, cur_vpath, cur_vlen);
+                        size_t cpos = cur_vlen;
+                        if (cpos > 1U) {
+                            csc->path_a[cpos++] = '/';
+                        }
+                        u_memcpy(csc->path_a + cpos, dname, nlen);
+                        cpos += nlen;
+                        csc->path_a[cpos] = '\0';
+
                         ret = ovl_copy_up_single(csc->path_a, 0, NULL, 0);
                         if (ret < 0) {
                             ulexec_release_scratch(csc);
                             break;
                         }
-                        ust = raw_syscall(U_NR_newfstatat, upper_dfd, (long)(uintptr_t)dname,
-                                          (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
-                    }
-                    if (ust == 0 && (st.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
-                        if (q_tail >= OVL_TREE_MAX_DIRS ||
-                            str_pos + child_len + 1U > OVL_TREE_STR_CAP) {
-                            ulexec_release_scratch(csc);
-                            ret = -U_ENOMEM;
-                            break;
+                        long ust = raw_syscall(U_NR_newfstatat, upper_dfd, (long)(uintptr_t)dname,
+                                               (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
+                        if (ust == 0 && (st.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+                            if (q_tail >= OVL_TREE_MAX_DIRS ||
+                                str_pos + child_len + 1U > OVL_TREE_STR_CAP) {
+                                ulexec_release_scratch(csc);
+                                ret = -U_ENOMEM;
+                                break;
+                            }
+                            q_offs[q_tail++] = (uint32_t)str_pos;
+                            u_memcpy(str_buf + str_pos, csc->path_a, child_len + 1U);
+                            str_pos += child_len + 1U;
                         }
-                        q_offs[q_tail++] = (uint32_t)str_pos;
-                        u_memcpy(str_buf + str_pos, csc->path_a, child_len + 1U);
-                        str_pos += child_len + 1U;
+                        ulexec_release_scratch(csc);
                     }
-                    ulexec_release_scratch(csc);
+                    if (ret < 0) break;
                 }
-                if (ret < 0) {
-                    break;
-                }
+                raw_syscall(U_NR_close, lower_dfd, 0, 0, 0, 0, 0);
             }
-            raw_syscall(U_NR_close, lower_dfd, 0, 0, 0, 0, 0);
+            if (l_opq) break;
+            layer_ord++;
         }
 
+        ovl_hset_free(&hs);
         raw_syscall(U_NR_close, upper_dfd, 0, 0, 0, 0, 0);
         if (ret < 0) {
             break;
@@ -8877,9 +10386,10 @@ long vfs_overlay_rename(
 
     ovl_loc_t old_loc = OVL_NONE;
     uint32_t  old_mode = 0U;
-    int       old_anc_opq = 0;
+    uint16_t  old_anc_lmask = 0U;
     if (old_in_ovl) {
-        int e = ovl_lookup_vpath(old_vpath, old_vlen, &old_loc, &old_mode, &old_anc_opq, NULL);
+        int e = ovl_lookup_vpath_ex(old_vpath, old_vlen, &old_loc, &old_mode, NULL, NULL,
+                                    NULL, &old_anc_lmask, NULL, NULL);
         if (e < 0) return e;
         if (old_loc == OVL_NONE || old_loc == OVL_WHITEOUT) return -U_ENOENT;
     } else {
@@ -8891,10 +10401,11 @@ long vfs_overlay_rename(
 
     ovl_loc_t new_loc = OVL_NONE;
     uint32_t  new_mode = 0U;
-    int       new_anc_opq = 0;
+    uint16_t  new_self_lmask = 0U;
     int       new_exists = 0;
     if (new_in_ovl) {
-        int e = ovl_lookup_vpath(new_vpath, new_vlen, &new_loc, &new_mode, &new_anc_opq, NULL);
+        int e = ovl_lookup_vpath_ex(new_vpath, new_vlen, &new_loc, &new_mode, NULL, NULL,
+                                    NULL, NULL, &new_self_lmask, NULL);
         if (e < 0) return e;
         new_exists = (new_loc == OVL_UPPER || new_loc == OVL_LOWER) ? 1 : 0;
     } else {
@@ -8952,7 +10463,7 @@ long vfs_overlay_rename(
 
     /* V3-M-04: Validate destination directory emptiness BEFORE copying up source tree! */
     if (new_in_ovl && !(flags & U_RENAME_EXCHANGE) && new_exists && new_is_dir) {
-        int empty = ovl_dir_is_empty(new_vpath, new_anc_opq);
+        int empty = ovl_dir_is_empty(new_vpath, new_self_lmask);
         if (empty < 0) return empty;
         if (!empty) return -U_ENOTEMPTY;
     }
@@ -9103,15 +10614,12 @@ long vfs_overlay_rename(
                 }
                 ovl_clear_whiteout_vpath(new_vpath);
             }
-            if (old_in_ovl && !old_anc_opq &&
-                ovl_join_lower(old_vpath, old_vlen, sc->path_c, sizeof(sc->path_c), NULL) == 0) {
-                struct u_stat lst;
-                if (vfs_rel_newfstatat(sc->path_c, &lst, U_AT_SYMLINK_NOFOLLOW) == 0) {
-                    if (ovl_ensure_parent_dirs(old_vpath) == 0 &&
-                        ovl_build_wh_for_vpath(old_vpath, old_vlen,
-                                               sc->path_c, sizeof(sc->path_c)) == 0) {
-                        ovl_touch_marker(sc->path_c);
-                    }
+            if (old_in_ovl && old_anc_lmask != 0U &&
+                ovl_any_lower_exists_mask(old_vpath, old_vlen, old_anc_lmask, NULL)) {
+                if (ovl_ensure_parent_dirs(old_vpath) == 0 &&
+                    ovl_build_wh_for_vpath(old_vpath, old_vlen,
+                                           sc->path_c, sizeof(sc->path_c)) == 0) {
+                    ovl_touch_marker(sc->path_c);
                 }
             }
         }
@@ -9250,14 +10758,16 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
     size_t vlen = vfs_trim_len(vpath);
 
     int self_opq = 0;
+    uint16_t self_lmask = 0U;
     ovl_loc_t loc = OVL_NONE;
-    int err = ovl_lookup_vpath(vpath, vlen, &loc, NULL, NULL, &self_opq);
+    int err = ovl_lookup_vpath_ex(vpath, vlen, &loc, NULL, NULL, &self_opq,
+                                  NULL, NULL, &self_lmask, NULL);
     if (err < 0) {
         return err;
     }
 
-    /* V3-M-03: Create a unique fresh backing FD; relocation to 800..863 happens
-     * atomically inside g_ovl_dir_lock ONLY for the winning thread! */
+    /* V3-M-03: Create a unique fresh backing FD; relocation to OVL_MERGED_FD band
+     * happens atomically inside g_ovl_dir_lock ONLY for the winning thread! */
     long mfd = ovl_create_merged_backing_fd();
     if (mfd < 0) {
         return mfd;
@@ -9281,39 +10791,48 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
     int seen_dotdot   = 0;
     int check_uphl_dt = (g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM) ? 1 : 0;
 
-    /* V3-C-01: Open both upper and lower strictly with O_NOFOLLOW | O_DIRECTORY
-     * on EVERY path component from upper_dir/rootfs base, and verify (st_dev, st_ino)
-     * matches the caller's open dir_fd so stale-vpath / symlink-swap TOCTOU can NEVER
-     * list host directories outside rootfs/upper! */
+    /* V3-C-01 + #7: Open upper + all eligible lower layers in self_lmask strictly with
+     * O_NOFOLLOW | O_DIRECTORY on EVERY component, and verify (st_dev, st_ino) matches
+     * the caller's open dir_fd across ANY opened layer so stale-vpath / symlink-swap TOCTOU
+     * can NEVER list host directories outside rootfs/lowers/upper! */
+    int layer_dfds[1 + ULEXEC_MAX_OVL_LOWERS];
+    int n_open = 0;
+
     long upper_dfd = ovl_open_dir_nofollow(g_state.cfg.upper_dir, vpath, vlen);
-    long lower_dfd = -1;
-    if (!self_opq && upper_dfd != -U_ELOOP && upper_dfd != -U_ENOTDIR) {
-        lower_dfd = ovl_open_dir_nofollow(g_state.cfg.rootfs, vpath, vlen);
+    int bad_upper  = (upper_dfd == -U_ELOOP || upper_dfd == -U_ENOTDIR) ? 1 : 0;
+    if (upper_dfd >= 0) {
+        layer_dfds[n_open++] = (int)upper_dfd;
+    }
+    if (!self_opq && !bad_upper) {
+        uint16_t m = self_lmask;
+        while (m != 0U && n_open < (int)(1 + ULEXEC_MAX_OVL_LOWERS)) {
+            uint32_t li = 0U;
+            while (((m >> li) & 1U) == 0U) {
+                li++;
+            }
+            m &= (uint16_t)~(1U << li);
+            long ldfd = ovl_open_dir_nofollow(ovl_lower_path(li), vpath, vlen);
+            if (ldfd >= 0) {
+                layer_dfds[n_open++] = (int)ldfd;
+            }
+        }
     }
 
     int identity_match = 0;
     struct u_stat ust;
-    if (upper_dfd >= 0 &&
-        raw_syscall(U_NR_fstat, upper_dfd, (long)(uintptr_t)&ust, 0, 0, 0, 0) == 0 &&
-        ust.st_dev == expected_dev && ust.st_ino == expected_ino) {
-        identity_match = 1;
-    }
-    if (!identity_match && lower_dfd >= 0 &&
-        raw_syscall(U_NR_fstat, lower_dfd, (long)(uintptr_t)&ust, 0, 0, 0, 0) == 0 &&
-        ust.st_dev == expected_dev && ust.st_ino == expected_ino) {
-        identity_match = 1;
+    for (int i = 0; i < n_open; i++) {
+        if (raw_syscall(U_NR_fstat, (long)layer_dfds[i], (long)(uintptr_t)&ust, 0, 0, 0, 0) == 0 &&
+            ust.st_dev == expected_dev && ust.st_ino == expected_ino) {
+            identity_match = 1;
+            break;
+        }
     }
 
-    if (!identity_match || upper_dfd == -U_ELOOP || upper_dfd == -U_ENOTDIR) {
+    if (!identity_match || bad_upper) {
         /* Directory was renamed/unlinked/replaced after open(): read ONLY the
          * actual open dir_fd inode directly while stripping .wh.* / .tdovl_tmp_*. */
-        if (upper_dfd >= 0) {
-            raw_syscall(U_NR_close, upper_dfd, 0, 0, 0, 0, 0);
-            upper_dfd = -1;
-        }
-        if (lower_dfd >= 0) {
-            raw_syscall(U_NR_close, lower_dfd, 0, 0, 0, 0, 0);
-            lower_dfd = -1;
+        for (int i = 0; i < n_open; i++) {
+            raw_syscall(U_NR_close, (long)layer_dfds[i], 0, 0, 0, 0, 0);
         }
         raw_syscall(U_NR_lseek, dir_fd, 0, U_SEEK_SET, 0, 0, 0);
         for (;;) {
@@ -9354,9 +10873,27 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
         return mfd;
     }
 
-    if (upper_dfd >= 0) {
+    /* #7 O(N) Hash-Table Single-Pass Top-Down Merge (0 per-entry newfstatat!).
+     * Fast-path: when only 1 layer directory exists, stream directly with 0 mmap! */
+    ovl_hset_t hs;
+    int use_hs = (n_open > 1) ? 1 : 0;
+    if (use_hs) {
+        int he = ovl_hset_init(&hs, 2048U, 32768U);
+        if (he < 0) {
+            for (int i = 0; i < n_open; i++) {
+                raw_syscall(U_NR_close, (long)layer_dfds[i], 0, 0, 0, 0, 0);
+            }
+            ulexec_release_scratch(sc);
+            raw_syscall(U_NR_close, mfd, 0, 0, 0, 0, 0);
+            return (long)he;
+        }
+    }
+
+    for (int li = 0; li < n_open && writer.err == 0; li++) {
+        int dfd = layer_dfds[li];
+        int layer_opq = 0;
         for (;;) {
-            long nread = raw_syscall(U_NR_getdents64, upper_dfd, (long)(uintptr_t)sc->misc,
+            long nread = raw_syscall(U_NR_getdents64, (long)dfd, (long)(uintptr_t)sc->misc,
                                      (long)sizeof(sc->misc), 0, 0, 0);
             if (nread <= 0) {
                 break;
@@ -9375,48 +10912,20 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
                 pos += (long)reclen;
 
                 if (u_strcmp(dname, ".wh..wh..opq") == 0) {
-                    self_opq = 1;
+                    layer_opq = 1;
                     continue;
                 }
-                if (ovl_is_hidden_name(dname) || vfs_is_hidden_dentry(dname)) {
+                if (u_strncmp(dname, ".wh.", 4U) == 0) {
+                    if (use_hs && dname[4] != '\0') {
+                        int mr = ovl_hset_mark(&hs, dname + 4, u_strlen(dname + 4),
+                                               (uint8_t)li, 1);
+                        if (mr < 0) {
+                            writer.err = mr;
+                            break;
+                        }
+                    }
                     continue;
                 }
-                size_t nlen = u_strlen(dname);
-                if (nlen == 1U && dname[0] == '.') {
-                    seen_dot = 1;
-                } else if (nlen == 2U && dname[0] == '.' && dname[1] == '.') {
-                    seen_dotdot = 1;
-                } else if (check_uphl_dt && d_type == 10U /* DT_LNK */ &&
-                           vfs_uphl_fixup_dirent((int)upper_dfd, dname,
-                                                 sc->path_b, sizeof(sc->path_b), &d_ino)) {
-                    d_type = 8U; /* DT_REG */
-                }
-                ovl_dw_emit(&writer, d_ino, d_type, dname, nlen);
-            }
-        }
-    }
-
-    if (!self_opq && lower_dfd >= 0) {
-        struct u_stat st;
-        for (;;) {
-            long nread = raw_syscall(U_NR_getdents64, lower_dfd, (long)(uintptr_t)sc->misc,
-                                     (long)sizeof(sc->misc), 0, 0, 0);
-            if (nread <= 0) {
-                break;
-            }
-            long pos = 0;
-            while (pos + 19L < nread) {
-                uint16_t reclen = 0;
-                uint64_t d_ino  = 0;
-                u_memcpy(&d_ino,  sc->misc + pos + 0,  8U);
-                u_memcpy(&reclen, sc->misc + pos + 16, 2U);
-                if (reclen < 20U || pos + (long)reclen > nread) {
-                    break;
-                }
-                uint8_t d_type = (uint8_t)sc->misc[pos + 18];
-                const char *dname = sc->misc + pos + 19;
-                pos += (long)reclen;
-
                 if (ovl_is_hidden_name(dname) || vfs_is_hidden_dentry(dname)) {
                     continue;
                 }
@@ -9427,38 +10936,41 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
                 } else if (nlen == 2U && dname[0] == '.' && dname[1] == '.') {
                     if (seen_dotdot) continue;
                     seen_dotdot = 1;
-                } else if (upper_dfd >= 0) {
-                    /* Skip if shadowed by upper entry or hidden by .wh.<name>. */
-                    if (raw_syscall(U_NR_newfstatat, upper_dfd, (long)(uintptr_t)dname,
-                                    (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
-                        continue;
+                } else if (use_hs) {
+                    int mr = ovl_hset_mark(&hs, dname, nlen, (uint8_t)li, 0);
+                    if (mr < 0) {
+                        writer.err = mr;
+                        break;
                     }
-                    if (nlen <= 251U && 4U + nlen + 1U <= sizeof(sc->path_a)) {
-                        u_memcpy(sc->path_a, ".wh.", 4U);
-                        u_memcpy(sc->path_a + 4U, dname, nlen + 1U);
-                        if (raw_syscall(U_NR_newfstatat, upper_dfd,
-                                        (long)(uintptr_t)sc->path_a,
-                                        (long)(uintptr_t)&st,
-                                        U_AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
-                            continue;
-                        }
+                    if (mr == 0) {
+                        continue;
                     }
                 }
                 if (check_uphl_dt && d_type == 10U /* DT_LNK */ &&
-                    vfs_uphl_fixup_dirent((int)lower_dfd, dname,
-                                          sc->path_b, sizeof(sc->path_b), &d_ino)) {
+                    !(nlen == 1U && dname[0] == '.') &&
+                    !(nlen == 2U && dname[0] == '.' && dname[1] == '.') &&
+                    vfs_uphl_fixup_dirent(dfd, dname, sc->path_b, sizeof(sc->path_b), &d_ino)) {
                     d_type = 8U; /* DT_REG */
                 }
                 ovl_dw_emit(&writer, d_ino, d_type, dname, nlen);
+                if (writer.err < 0) {
+                    break;
+                }
             }
+            if (writer.err < 0) {
+                break;
+            }
+        }
+        if (layer_opq) {
+            break;
         }
     }
 
-    if (lower_dfd >= 0) {
-        raw_syscall(U_NR_close, lower_dfd, 0, 0, 0, 0, 0);
+    if (use_hs) {
+        ovl_hset_free(&hs);
     }
-    if (upper_dfd >= 0) {
-        raw_syscall(U_NR_close, upper_dfd, 0, 0, 0, 0, 0);
+    for (int i = 0; i < n_open; i++) {
+        raw_syscall(U_NR_close, (long)layer_dfds[i], 0, 0, 0, 0, 0);
     }
 
     ovl_dw_flush(&writer);
@@ -10385,7 +11897,7 @@ void vfs_overlay_on_fd_close_range(unsigned int first, unsigned int last) {
  *    (W6-5 / W6-7)
  * ========================================================================= */
 
-#define VFS_INO_FD_MAX        (ULEXEC_INO_FD_END - ULEXEC_INO_FD_BASE + 1)
+#define VFS_INO_FD_MAX        (ULEXEC_INO_FD_COUNT * 2)
 #define VFS_INO_WATCH_MAX     64
 #define VFS_INO_UPHL_CONV_MAX 16
 #define VFS_INO_CONV_NAME_CAP 256U
@@ -10985,33 +12497,52 @@ __attribute__((noinline)) long vfs_inotify_init1(int flags) {
     if (raw_fd < 0) {
         return raw_fd;
     }
+    if (g_state.virt_nofile_active &&
+        (uint64_t)raw_fd >= g_state.virt_nofile_cur) {
+        raw_syscall(U_NR_close, raw_fd, 0, 0, 0, 0, 0);
+        return -U_EMFILE;
+    }
 
     int final_fd = (int)raw_fd;
     int cloexec  = (flags & U_O_CLOEXEC) ? U_O_CLOEXEC : 0;
 
     uint64_t saved_mask;
     u_pid_spin_lock_sig(&g_ino_lock, &saved_mask);
-    if (final_fd < ULEXEC_INO_FD_BASE || final_fd > ULEXEC_INO_FD_END) {
-        for (int slot = ULEXEC_INO_FD_BASE; slot <= ULEXEC_INO_FD_END; slot++) {
-            if (raw_syscall(U_NR_fcntl, (long)slot, U_F_GETFD, 0, 0, 0, 0) != -U_EBADF) {
-                continue;
-            }
-            long dr = raw_syscall(U_NR_dup3, raw_fd, (long)slot, (long)cloexec, 0, 0, 0);
-#ifdef U_NR_dup2
-            if (dr == -U_ENOSYS) {
-                dr = raw_syscall(U_NR_dup2, raw_fd, (long)slot, 0, 0, 0, 0);
-                if (dr >= 0 && cloexec != 0) {
-                    (void)raw_syscall(U_NR_fcntl, dr, U_F_SETFD, 1L /* FD_CLOEXEC */, 0, 0, 0);
+    if (!ulexec_is_ino_fd(final_fd)) {
+        int ranges[2][2];
+        int nranges = 0;
+        if (g_state.fd_band_high) {
+            ranges[nranges][0] = ULEXEC_INO_LO_BASE;
+            ranges[nranges][1] = ULEXEC_INO_LO_END;
+            nranges++;
+        }
+        ranges[nranges][0] = ULEXEC_INO_FD_BASE;
+        ranges[nranges][1] = ULEXEC_INO_FD_END;
+        nranges++;
+        int placed = 0;
+        for (int ri = 0; ri < nranges && !placed; ri++) {
+            for (int slot = ranges[ri][0]; slot <= ranges[ri][1]; slot++) {
+                if (raw_syscall(U_NR_fcntl, (long)slot, U_F_GETFD, 0, 0, 0, 0) != -U_EBADF) {
+                    continue;
                 }
-            }
+                long dr = raw_syscall(U_NR_dup3, raw_fd, (long)slot, (long)cloexec, 0, 0, 0);
+#ifdef U_NR_dup2
+                if (dr == -U_ENOSYS) {
+                    dr = raw_syscall(U_NR_dup2, raw_fd, (long)slot, 0, 0, 0, 0);
+                    if (dr >= 0 && cloexec != 0) {
+                        (void)raw_syscall(U_NR_fcntl, dr, U_F_SETFD, 1L /* FD_CLOEXEC */, 0, 0, 0);
+                    }
+                }
 #endif
-            if (dr == (long)slot) {
-                (void)raw_syscall(U_NR_close, raw_fd, 0, 0, 0, 0, 0);
-                final_fd = slot;
-                break;
-            }
-            if (dr == -U_EBADF || dr == -U_EMFILE) {
-                break;
+                if (dr == (long)slot) {
+                    (void)raw_syscall(U_NR_close, raw_fd, 0, 0, 0, 0, 0);
+                    final_fd = slot;
+                    placed = 1;
+                    break;
+                }
+                if (dr == -U_EBADF || dr == -U_EMFILE) {
+                    break;
+                }
             }
         }
     }
