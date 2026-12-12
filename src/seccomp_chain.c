@@ -364,64 +364,92 @@ static __attribute__((noinline)) long install_wrapped_program(
         return slot_map;
     }
 
-    size_t wrap_len   = (size_t)inner_len + 6U;
-    size_t wrap_bytes = wrap_len * sizeof(u_cbpf_insn_t);
-    size_t wrap_sz    = round_up_page(wrap_bytes);
-    long   wrap_map   = u_sys_mmap(0, wrap_sz, U_PROT_READ | U_PROT_WRITE,
-                                   U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
-    if (wrap_map < 0 && wrap_map >= -4095) {
-        raw_syscall(U_NR_munmap, slot_map, (long)slot_sz, 0, 0, 0, 0);
-        u_pid_spin_unlock_sig(&g_inner_bpf_lock, saved_mask);
-        return wrap_map;
-    }
-
     u_cbpf_insn_t *slot_buf = (u_cbpf_insn_t *)(uintptr_t)slot_map;
-    u_cbpf_insn_t *wrap_buf = (u_cbpf_insn_t *)(uintptr_t)wrap_map;
-
-    /* 6-instruction .trampoline IP whitelist (identical geometry to seccomp_bpf.c,
-     * page-size aware for 4 KB / 16 KB Android 15+ / 64 KB hosts). */
-    uint64_t tramp_base = (uint64_t)ULEXEC_TRAMPOLINE_VA;
-    uint32_t tramp_len  = (g_state.page_size >= 4096U && g_state.page_size <= 65536U)
-                          ? (uint32_t)g_state.page_size : 4096U;
-    uint32_t tramp_lo   = (uint32_t)(tramp_base & 0xffffffffULL);
-    uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
-    uint32_t tramp_end  = tramp_lo + tramp_len;
-
-    wrap_buf[0] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_HI);
-    wrap_buf[1] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   tramp_hi,  0U, 4U);
-    wrap_buf[2] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_LO);
-    wrap_buf[3] = cbpf_jump(C_BPF_JMP | C_BPF_JGE | C_BPF_K,   tramp_lo,  0U, 2U);
-    wrap_buf[4] = cbpf_jump(C_BPF_JMP | C_BPF_JGE | C_BPF_K,   tramp_end, 1U, 0U);
-    wrap_buf[5] = cbpf_stmt(C_BPF_RET | C_BPF_K,               C_SECCOMP_RET_ALLOW);
-
     u_memcpy(slot_buf, inner_insns, inner_bytes);
-    u_memcpy(wrap_buf + 6U, slot_buf, inner_bytes);
 
-    u_cbpf_fprog_t wfp;
-    u_memset(&wfp, 0, sizeof(wfp));
-    wfp.len    = (uint16_t)wrap_len;
-    wfp.filter = wrap_buf;
-
-    long r;
-    if (via_prctl) {
-        r = raw_syscall(U_NR_prctl, C_PR_SET_SECCOMP, C_SECCOMP_MODE_FILTER,
-                        (long)(uintptr_t)&wfp, 0, 0, 0);
-    } else {
-        r = raw_syscall(U_NR_seccomp, C_SECCOMP_SET_MODE_FILTER, (long)flags,
-                        (long)(uintptr_t)&wfp, 0, 0, 0);
-        if (r == -U_ENOSYS && flags == 0UL) {
-            /* Linux 3.5 - 3.16 fallback when seccomp(2) is absent. */
-            r = raw_syscall(U_NR_prctl, C_PR_SET_SECCOMP, C_SECCOMP_MODE_FILTER,
-                            (long)(uintptr_t)&wfp, 0, 0, 0);
+    /* A guest filter that can return SECCOMP_RET_KILL_PROCESS (e.g. OpenSSH's
+     * privsep sandbox via ssh_sandbox_child) cannot be installed into the kernel
+     * from here. uProot reaches this point from inside its own SIGSYS handler, so
+     * the freshly installed filter is re-evaluated on the way back out; if it
+     * returns KILL, the kernel forces SIG_DFL on the still-masked SIGSYS and
+     * terminates the process before prctl() even returns. Observed as "preauth
+     * child terminated by signal 31" and reproducible with a 4-instruction KILL
+     * filter under uProot while the identical filter is accepted natively.
+     * For those filters, stay userspace-only: record them in g_inner_slots and
+     * let seccomp_chain_eval() enforce KILL/ERRNO/TRAP from the SIGSYS path,
+     * which already applies correct precedence. Filters without any KILL return
+     * (e.g. Chromium/Firefox RET_TRAP registries) keep the original kernel
+     * installation path unchanged, so their sandbox behaviour is untouched. */
+    int has_kill = 0;
+    for (uint16_t i = 0U; i < inner_len && !has_kill; i++) {
+        const u_cbpf_insn_t *ki = &slot_buf[i];
+        if (ki->code == (uint16_t)(C_BPF_RET | C_BPF_K) &&
+            (ki->k == C_SECCOMP_RET_KILL_PROCESS ||
+             ki->k == C_SECCOMP_RET_KILL_THREAD)) {
+            has_kill = 1;
         }
     }
 
-    raw_syscall(U_NR_munmap, wrap_map, (long)wrap_sz, 0, 0, 0, 0);
+    long r;
+    if (has_kill) {
+        r = 0;
+        (void)via_prctl;
+        (void)flags;
+    } else {
+        size_t wrap_len   = (size_t)inner_len + 6U;
+        size_t wrap_bytes = wrap_len * sizeof(u_cbpf_insn_t);
+        size_t wrap_sz    = round_up_page(wrap_bytes);
+        long   wrap_map   = u_sys_mmap(0, wrap_sz, U_PROT_READ | U_PROT_WRITE,
+                                       U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
+        if (wrap_map < 0 && wrap_map >= -4095) {
+            raw_syscall(U_NR_munmap, slot_map, (long)slot_sz, 0, 0, 0, 0);
+            u_pid_spin_unlock_sig(&g_inner_bpf_lock, saved_mask);
+            return wrap_map;
+        }
 
-    if (r < 0) {
-        raw_syscall(U_NR_munmap, slot_map, (long)slot_sz, 0, 0, 0, 0);
-        u_pid_spin_unlock_sig(&g_inner_bpf_lock, saved_mask);
-        return r;
+        /* 6-instruction .trampoline IP whitelist (identical geometry to
+         * seccomp_bpf.c, page-size aware for 4 KB / 16 KB Android 15+ / 64 KB). */
+        u_cbpf_insn_t *wrap_buf = (u_cbpf_insn_t *)(uintptr_t)wrap_map;
+        uint64_t tramp_base = (uint64_t)ULEXEC_TRAMPOLINE_VA;
+        uint32_t tramp_len  = (g_state.page_size >= 4096U && g_state.page_size <= 65536U)
+                              ? (uint32_t)g_state.page_size : 4096U;
+        uint32_t tramp_lo   = (uint32_t)(tramp_base & 0xffffffffULL);
+        uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
+        uint32_t tramp_end  = tramp_lo + tramp_len;
+
+        wrap_buf[0] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_HI);
+        wrap_buf[1] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   tramp_hi,  0U, 4U);
+        wrap_buf[2] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_LO);
+        wrap_buf[3] = cbpf_jump(C_BPF_JMP | C_BPF_JGE | C_BPF_K,   tramp_lo,  0U, 2U);
+        wrap_buf[4] = cbpf_jump(C_BPF_JMP | C_BPF_JGE | C_BPF_K,   tramp_end, 1U, 0U);
+        wrap_buf[5] = cbpf_stmt(C_BPF_RET | C_BPF_K,               C_SECCOMP_RET_ALLOW);
+        u_memcpy(wrap_buf + 6U, slot_buf, inner_bytes);
+
+        u_cbpf_fprog_t wfp;
+        u_memset(&wfp, 0, sizeof(wfp));
+        wfp.len    = (uint16_t)wrap_len;
+        wfp.filter = wrap_buf;
+
+        if (via_prctl) {
+            r = raw_syscall(U_NR_prctl, C_PR_SET_SECCOMP, C_SECCOMP_MODE_FILTER,
+                            (long)(uintptr_t)&wfp, 0, 0, 0);
+        } else {
+            r = raw_syscall(U_NR_seccomp, C_SECCOMP_SET_MODE_FILTER, (long)flags,
+                            (long)(uintptr_t)&wfp, 0, 0, 0);
+            if (r == -U_ENOSYS && flags == 0UL) {
+                /* Linux 3.5 - 3.16 fallback when seccomp(2) is absent. */
+                r = raw_syscall(U_NR_prctl, C_PR_SET_SECCOMP, C_SECCOMP_MODE_FILTER,
+                                (long)(uintptr_t)&wfp, 0, 0, 0);
+            }
+        }
+
+        raw_syscall(U_NR_munmap, wrap_map, (long)wrap_sz, 0, 0, 0, 0);
+
+        if (r < 0) {
+            raw_syscall(U_NR_munmap, slot_map, (long)slot_sz, 0, 0, 0, 0);
+            u_pid_spin_unlock_sig(&g_inner_bpf_lock, saved_mask);
+            return r;
+        }
     }
 
     uint32_t pid = u_host_pid();
