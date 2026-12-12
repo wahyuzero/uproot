@@ -49,11 +49,12 @@ static int connect_unix_path(const char *path) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) {
+    size_t path_len = strlen(path);
+    if (path_len >= sizeof(addr.sun_path)) {
         close(fd);
         return -1;
     }
-    strcpy(addr.sun_path, path);
+    memcpy(addr.sun_path, path, path_len + 1U);
     int rc;
     do {
         rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));

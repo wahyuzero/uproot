@@ -610,13 +610,13 @@ static int uproot_is_nonempty_file(const char *path) {
 
 static void uproot_print_version(void) {
 #if defined(__aarch64__)
-    static const char k_ver[] = "uProot 0.3.3 (ABI v3, aarch64, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.4 (ABI v3, aarch64, MPL-2.0)\n";
 #elif defined(__x86_64__)
-    static const char k_ver[] = "uProot 0.3.3 (ABI v3, x86_64, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.4 (ABI v3, x86_64, MPL-2.0)\n";
 #elif defined(__arm__)
-    static const char k_ver[] = "uProot 0.3.3 (ABI v3, armv7l, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.4 (ABI v3, armv7l, MPL-2.0)\n";
 #else
-    static const char k_ver[] = "uProot 0.3.3 (ABI v3, linux, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.4 (ABI v3, linux, MPL-2.0)\n";
 #endif
     write_stdout_str(k_ver);
     raw_syscall(U_NR_exit_group, 0, 0, 0, 0, 0, 0);
@@ -1450,6 +1450,87 @@ static __attribute__((noinline)) int uproot_has_vaapi_driver(const char *bin_dir
         0, va_path, sizeof(va_path));
 }
 
+static __attribute__((noinline)) int uproot_guest_dir_has_gallium(const char *rel_dir) {
+    const char *bases[ULEXEC_MAX_OVL_LOWERS + 2];
+    uint32_t nb = 0U;
+    if ((g_state.cfg.flags & ULEXEC_FLAG_OVERLAYFS) && g_state.cfg.upper_dir[0] == '/') {
+        bases[nb++] = g_state.cfg.upper_dir;
+    }
+    for (uint32_t k = 0U; k < g_state.ovl_lower_count && nb < ULEXEC_MAX_OVL_LOWERS + 1U; k++) {
+        if (g_state.ovl_lowers[k][0] == '/') {
+            bases[nb++] = g_state.ovl_lowers[k];
+        }
+    }
+    if (g_state.cfg.rootfs[0] == '/') {
+        bases[nb++] = g_state.cfg.rootfs;
+    }
+    size_t rlen = u_strlen(rel_dir);
+    char dir_path[ULEXEC_MAX_PATH + 96];
+    char dbuf[2048];
+    for (uint32_t i = 0U; i < nb; i++) {
+        size_t blen = u_strlen(bases[i]);
+        while (blen > 1U && bases[i][blen - 1U] == '/') {
+            blen--;
+        }
+        if (blen + rlen + 1U > sizeof(dir_path)) {
+            continue;
+        }
+        u_memcpy(dir_path, bases[i], blen);
+        u_memcpy(dir_path + blen, rel_dir, rlen + 1U);
+        long dfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)dir_path,
+                               U_O_RDONLY | U_O_DIRECTORY | U_O_CLOEXEC, 0, 0, 0);
+        if (dfd < 0) {
+            continue;
+        }
+        int found = 0;
+        for (;;) {
+            long nr = raw_syscall(U_NR_getdents64, dfd, (long)(uintptr_t)dbuf,
+                                  (long)sizeof(dbuf), 0, 0, 0);
+            if (nr == -U_EINTR) {
+                continue;
+            }
+            if (nr <= 0) {
+                break;
+            }
+            long pos = 0L;
+            while (pos + 19L < nr) {
+                uint16_t reclen = 0U;
+                u_memcpy(&reclen, dbuf + pos + 16, sizeof(reclen));
+                if (reclen < 20U || pos + (long)reclen > nr) {
+                    break;
+                }
+                const char *nm = dbuf + pos + 19;
+                if (u_strcmp(nm, "libdril_dri.so") == 0) {
+                    found = 1;
+                    break;
+                }
+                if (u_strncmp(nm, "libgallium-", 11U) == 0) {
+                    size_t nlen = u_strlen(nm);
+                    for (size_t k = 11U; k + 3U <= nlen; k++) {
+                        if (u_memcmp(nm + k, ".so", 3U) == 0 &&
+                            (nm[k + 3U] == '\0' || nm[k + 3U] == '.')) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        break;
+                    }
+                }
+                pos += (long)reclen;
+            }
+            if (found) {
+                break;
+            }
+        }
+        raw_syscall(U_NR_close, dfd, 0, 0, 0, 0, 0);
+        if (found) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static __attribute__((noinline)) int uproot_rootfs_has_zink(void) {
     static const char *const zink_libs[] = {
         "/usr/lib/aarch64-linux-gnu/dri/zink_dri.so",
@@ -1457,13 +1538,42 @@ static __attribute__((noinline)) int uproot_rootfs_has_zink(void) {
         "/usr/lib64/dri/zink_dri.so",
         "/usr/lib/x86_64-linux-gnu/dri/zink_dri.so",
         "/usr/lib/arm-linux-gnueabihf/dri/zink_dri.so",
-        "/usr/lib/xorg/modules/dri/zink_dri.so"
+        "/usr/lib/xorg/modules/dri/zink_dri.so",
+        "/usr/lib/aarch64-linux-gnu/dri/libdril_dri.so",
+        "/usr/lib/dri/libdril_dri.so",
+        "/usr/lib64/dri/libdril_dri.so",
+        "/usr/lib/x86_64-linux-gnu/dri/libdril_dri.so",
+        "/usr/lib/arm-linux-gnueabihf/dri/libdril_dri.so",
+        "/usr/lib/xorg/modules/dri/libdril_dri.so"
     };
     int has_zink = 0;
     for (size_t i = 0U; i < sizeof(zink_libs) / sizeof(zink_libs[0]); i++) {
         if (uproot_guest_path_exists(zink_libs[i], 0)) {
             has_zink = 1;
             break;
+        }
+    }
+    if (!has_zink) {
+        /* Mesa 24.2+ merged DRI drivers (including zink) into libgallium-<ver>.so / libdril_dri.so. */
+        static const char *const gallium_dirs[] = {
+#if defined(__aarch64__)
+            "/usr/lib/aarch64-linux-gnu",
+#elif defined(__x86_64__)
+            "/usr/lib/x86_64-linux-gnu",
+#elif defined(__arm__)
+            "/usr/lib/arm-linux-gnueabihf",
+            "/usr/lib/arm-linux-gnueabi",
+#endif
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/lib/dri",
+            "/usr/lib64/dri"
+        };
+        for (size_t i = 0U; i < sizeof(gallium_dirs) / sizeof(gallium_dirs[0]); i++) {
+            if (uproot_guest_dir_has_gallium(gallium_dirs[i])) {
+                has_zink = 1;
+                break;
+            }
         }
     }
     if (!has_zink) {
@@ -2244,11 +2354,11 @@ static void uproot_parse_vns_env(const char *val) {
     if (!val || val[0] == '\0') {
         return;
     }
-    uint64_t vals[23];
+    uint64_t vals[26];
     u_memset(vals, 0, sizeof(vals));
     const char *s = val;
     int got = 0;
-    for (int i = 0; i < 23 && *s != '\0'; i++) {
+    for (int i = 0; i < 26 && *s != '\0'; i++) {
         uint64_t v = 0ULL;
         int any = 0;
         while (*s >= '0' && *s <= '9') {
@@ -2291,6 +2401,45 @@ static void uproot_parse_vns_env(const char *val) {
         g_state.virt_gid_map_in  = (uint32_t)vals[20];
         g_state.virt_gid_map_out = (uint32_t)vals[21];
         g_state.virt_gid_map_len = (uint32_t)vals[22];
+    }
+    if (got >= 25) {
+        g_state.init_virt_uid    = (uint32_t)vals[23];
+        g_state.dev_full_oob_bpf = (uint8_t)(vals[24] ? 1U : 0U);
+    }
+    if (got >= 26) {
+        g_state.ovl_dir_oob_lseek_bpf = (uint8_t)(vals[25] ? 1U : 0U);
+    }
+}
+
+static void uproot_parse_caps_env(const char *val) {
+    if (!val || val[0] == '\0') {
+        return;
+    }
+    const char *s = val;
+    uint64_t inh = 0ULL, amb = 0ULL;
+    while (*s >= '0' && *s <= '9') {
+        inh = inh * 10ULL + (uint64_t)(*s - '0');
+        s++;
+    }
+    if (*s == ',') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            amb = amb * 10ULL + (uint64_t)(*s - '0');
+            s++;
+        }
+    }
+    g_state.virt_cap_inh = inh;
+    g_state.virt_cap_amb = amb;
+    if (inh != 0ULL || amb != 0ULL) {
+        uint64_t def_caps = g_state.virt_cap_bnd_custom
+                            ? g_state.virt_cap_bnd : sigsys_default_cap_mask();
+        int has_virt = ((g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) ||
+                        (g_state.virt_ns_mask & U_CLONE_NEWUSER)) ? 1 : 0;
+        g_state.virt_cap_prm     = (has_virt && (g_state.virt_uid == 0U || g_state.virt_euid == 0U))
+                                   ? def_caps : amb;
+        g_state.virt_cap_eff     = (has_virt && g_state.virt_euid == 0U)
+                                   ? g_state.virt_cap_prm : amb;
+        g_state.virt_caps_custom = 1U;
     }
 }
 
@@ -3064,6 +3213,7 @@ static void uproot_setup_standalone(
         g_state.cfg.flags |= ULEXEC_FLAG_FAKE_ROOT | ULEXEC_FLAG_DAC_OVERRIDE;
         g_state.virt_uid   = g_state.virt_euid  = g_state.virt_suid = g_state.virt_fsuid = cid_uid;
         g_state.virt_gid   = g_state.virt_egid  = g_state.virt_sgid = g_state.virt_fsgid = cid_gid;
+        g_state.init_virt_uid = cid_uid;
     }
     if (debug_on) {
         g_state.cfg.flags |= ULEXEC_FLAG_DEBUG;
@@ -3123,7 +3273,7 @@ static void uproot_setup_standalone(
     }
 
     /* Prepare isolated runtime dirs under UPROOT_TMP_DIR -> PROOT_TMP_DIR -> TMPDIR ->
-     * $PREFIX/tmp -> /tmp, with devshm strictly outside shm_dir (V2-R3-M-01). */
+     * $PREFIX/tmp -> /tmp, with devshm strictly outside shm_dir. */
     const char *env_uproot_tmp = NULL;
     const char *env_proot_tmp  = NULL;
     const char *env_tmpdir     = NULL;
@@ -3167,7 +3317,10 @@ static void uproot_setup_standalone(
     uproot_join2(g_uproot_cleanup_dir, "d", dir_devshm, sizeof(dir_devshm));
     raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_sock, 0700, 0, 0, 0);
     raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_shm, 0700, 0, 0, 0);
-    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 0700, 0, 0, 0);
+    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 0777, 0, 0, 0);
+    if (raw_syscall(U_NR_fchmodat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 01777, 0, 0, 0) < 0) {
+        raw_syscall(U_NR_fchmodat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 0777, 0, 0, 0);
+    }
 
     u_strcpy_safe(g_state.cfg.sock_dir, sizeof(g_state.cfg.sock_dir), dir_sock);
     u_strcpy_safe(g_state.cfg.shm_dir, sizeof(g_state.cfg.shm_dir), dir_shm);
@@ -3633,6 +3786,7 @@ void ulexec_main(uintptr_t *initial_sp) {
     uint32_t    vmnt_ns_id   = 0U;
     const char *limits_env   = NULL;
     const char *gpu_env      = NULL;
+    const char *caps_env     = NULL;
     size_t cfg_plen     = u_strlen(ULEXEC_ENV_CFG_FD);
     size_t bpf_plen     = u_strlen(ULEXEC_ENV_BPF_ACTIVE);
     size_t cred_plen    = u_strlen(ULEXEC_ENV_CRED);
@@ -3663,6 +3817,7 @@ void ulexec_main(uintptr_t *initial_sp) {
     size_t vmnt_plen    = u_strlen(ULEXEC_ENV_VMNT);
     size_t limits_plen  = u_strlen(ULEXEC_ENV_LIMITS);
     size_t gpu_plen     = u_strlen(ULEXEC_ENV_GPU);
+    size_t caps_plen    = u_strlen(ULEXEC_ENV_CAPS);
     size_t env_count    = 0;
 
     for (char **p = envp; *p != NULL; p++) {
@@ -3772,6 +3927,8 @@ void ulexec_main(uintptr_t *initial_sp) {
             limits_env = *p + limits_plen;
         } else if (u_strncmp(*p, ULEXEC_ENV_GPU, gpu_plen) == 0) {
             gpu_env = *p + gpu_plen;
+        } else if (u_strncmp(*p, ULEXEC_ENV_CAPS, caps_plen) == 0) {
+            caps_env = *p + caps_plen;
         } else if (u_strncmp(*p, ULEXEC_ENV_CRED, cred_plen) == 0) {
             const char *s = *p + cred_plen;
             uint32_t vals[6] = {0, 0, 0, 0, 0, 0};
@@ -3909,7 +4066,7 @@ void ulexec_main(uintptr_t *initial_sp) {
      * so orphaned grandchild zombies are reaped cleanly without burdening guest,
      * then record the guest's real PID as virtual PID 1 and chdir into workdir. */
     if (!has_bpf_env && !is_chain) {
-        /* V2-H-01: If stdin (fd 0) is a TTY and we are the session leader
+        /* If stdin (fd 0) is a TTY and we are the session leader
          * (e.g. Python Popen(..., start_new_session=True) without preexec_fn),
          * acquire fd 0 as the session's controlling terminal BEFORE forking
          * the subreaper supervisor so /dev/tty & ^C/^Z job control work! */
@@ -3957,10 +4114,11 @@ void ulexec_main(uintptr_t *initial_sp) {
         vown_init();
         if ((is_chain &&
              (g_state.virt_secure ||
-              g_state.virt_uid != g_state.virt_euid ||
-              g_state.virt_gid != g_state.virt_egid)) ||
+              g_state.virt_uid != 0U || g_state.virt_euid != 0U ||
+              g_state.virt_gid != 0U || g_state.virt_egid != 0U)) ||
             (g_uproot_standalone &&
-             (g_state.virt_uid != 0U || g_state.virt_gid != 0U))) {
+             (g_state.virt_uid != 0U || g_state.virt_euid != 0U ||
+              g_state.virt_gid != 0U || g_state.virt_egid != 0U))) {
             sigsys_refresh_self_vcred();
         }
     }
@@ -3972,6 +4130,9 @@ void ulexec_main(uintptr_t *initial_sp) {
     }
     if (vns_env) {
         uproot_parse_vns_env(vns_env);
+    }
+    if (caps_env) {
+        uproot_parse_caps_env(caps_env);
     }
     if (chroot_env) {
         uproot_parse_chroot_env(chroot_env);
@@ -4377,7 +4538,8 @@ void ulexec_main(uintptr_t *initial_sp) {
             u_strncmp(*p, ULEXEC_ENV_INNER_BPF, ibpf_plen) == 0 ||
             u_strncmp(*p, ULEXEC_ENV_VMNT, vmnt_plen) == 0 ||
             u_strncmp(*p, ULEXEC_ENV_LIMITS, limits_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_GPU, gpu_plen) == 0) {
+            u_strncmp(*p, ULEXEC_ENV_GPU, gpu_plen) == 0 ||
+            u_strncmp(*p, ULEXEC_ENV_CAPS, caps_plen) == 0) {
             continue;
         }
         clean_envp[ei++] = *p;
@@ -4388,6 +4550,7 @@ void ulexec_main(uintptr_t *initial_sp) {
      * via PR_SET_NAME (15) so /proc/self/comm, /proc/self/status Name:, pgrep,
      * pkill, pidof, ps, and btop see the guest executable instead of "uproot". */
     vproc_set_guest_cmdline(final_argc, final_argv);
+    vproc_set_guest_environ(clean_envp);
     vproc_persist_self_meta();
     {
         const char *comm_src = (final_argc > 0 && final_argv[0] && final_argv[0][0])

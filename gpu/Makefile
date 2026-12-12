@@ -28,7 +28,15 @@ UPROOT     ?= ../uproot
 ROOTFS     ?= $(PREFIX)/var/lib/proot-distro/containers/debian/rootfs
 MUSL_ROOTFS ?=
 
-.PHONY: all host guest guest-musl guest-bionic vk vk-musl vk-bionic mc mc-musl mc-bionic vaapi vaapi-musl vaapi-bionic bionic test codegen bcn-shaders install clean
+# Refuse to silently build Android Bionic binaries under Linux glibc ICD names when
+# ROOTFS/UPROOT is unavailable on Termux (where GUEST_CC=gcc is Clang targeting Bionic).
+CHECK_GLIBC_CC = if $(GUEST_CC) -dM -E -x c /dev/null 2>/dev/null | grep -q '^[^ ]* __ANDROID__ '; then \
+  echo "ERROR: ROOTFS='$(ROOTFS)' not found (or UPROOT='$(UPROOT)' not executable) and GUEST_CC='$(GUEST_CC)' targets Android Bionic (__ANDROID__), not Linux glibc." >&2; \
+  echo "       Pass ROOTFS=<glibc-rootfs> UPROOT=<uproot-bin> for glibc guest ICDs, or run 'make -C gpu bionic' for Termux Bionic ICDs." >&2; \
+  exit 1; \
+fi
+
+.PHONY: all host guest guest-musl guest-bionic vk vk-musl vk-bionic mc mc-musl mc-bionic vaapi vaapi-musl vaapi-bionic bionic test codegen bcn-shaders install install-bionic clean
 
 all: host guest vk mc vaapi
 
@@ -66,6 +74,7 @@ libEGL_uproot.so.0: common/uproot_gpu_proto.h common/uproot_gpu_ring.h common/gl
 	      common/uproot_gpu_ring.c guest/uproot_egl.c guest/uproot_gles.c \
 	      guest/wsi_x11.c guest/wsi_wayland.c -lpthread -ldl -o libEGL_uproot.so.0 && chmod 0755 $@; \
 	else \
+	  $(CHECK_GLIBC_CC); \
 	  $(GUEST_CC) $(GFLAGS) -Wl,-soname,libEGL_uproot.so.0 \
 	    common/uproot_gpu_ring.c guest/uproot_egl.c guest/uproot_gles.c \
 	    guest/wsi_x11.c guest/wsi_wayland.c -lpthread -ldl -o libEGL_uproot.so.0 && chmod 0755 $@; \
@@ -121,6 +130,7 @@ libvulkan_uproot.so: common/uproot_gpu_proto.h common/uproot_gpu_ring.h common/v
 	      common/uproot_gpu_ring.c guest/uproot_vk.c \
 	      guest/wsi_x11.c guest/wsi_wayland.c -lpthread -ldl -o libvulkan_uproot.so && chmod 0755 $@; \
 	else \
+	  $(CHECK_GLIBC_CC); \
 	  $(GUEST_CC) $(GFLAGS) -Wl,-soname,libvulkan_uproot.so \
 	    common/uproot_gpu_ring.c guest/uproot_vk.c \
 	    guest/wsi_x11.c guest/wsi_wayland.c -lpthread -ldl -o libvulkan_uproot.so && chmod 0755 $@; \
@@ -168,6 +178,7 @@ libuproot_mediacodec.so: common/uproot_gpu_proto.h common/uproot_gpu_ring.h comm
 	    $(GUEST_CC) $(GFLAGS) -Wl,-soname,libuproot_mediacodec.so \
 	      common/uproot_gpu_ring.c guest/uproot_mediacodec.c -lpthread -o $@ && chmod 0755 $@; \
 	else \
+	  $(CHECK_GLIBC_CC); \
 	  $(GUEST_CC) $(GFLAGS) -Wl,-soname,libuproot_mediacodec.so \
 	    common/uproot_gpu_ring.c guest/uproot_mediacodec.c -lpthread -o $@ && chmod 0755 $@; \
 	fi
@@ -204,6 +215,7 @@ uproot_drv_video.so: common/uproot_gpu_proto.h common/uproot_gpu_ring.h common/m
 	    $(GUEST_CC) $(GFLAGS) -DUMC_NO_PUBLIC_EXPORTS -Wl,-soname,uproot_drv_video.so \
 	      common/uproot_gpu_ring.c guest/uproot_mediacodec.c guest/uproot_vaapi.c -lpthread -o $@ && chmod 0755 $@; \
 	else \
+	  $(CHECK_GLIBC_CC); \
 	  $(GUEST_CC) $(GFLAGS) -DUMC_NO_PUBLIC_EXPORTS -Wl,-soname,uproot_drv_video.so \
 	    common/uproot_gpu_ring.c guest/uproot_mediacodec.c guest/uproot_vaapi.c -lpthread -o $@ && chmod 0755 $@; \
 	fi
@@ -278,6 +290,16 @@ install: host guest vk mc vaapi
 	          libvulkan_uproot.so libvulkan_uproot_musl.so libvulkan_uproot_bionic.so \
 	          libuproot_mediacodec.so libuproot_mediacodec_musl.so libuproot_mediacodec_bionic.so \
 	          uproot_drv_video.so uproot_drv_video_musl.so uproot_drv_video_bionic.so; do \
+	  if [ -f "$$f" ]; then \
+	    install -m 755 "$$f" "$(PREFIX)/lib/uproot/$${f}.new" && mv -f "$(PREFIX)/lib/uproot/$${f}.new" "$(PREFIX)/lib/uproot/$$f"; \
+	  fi; \
+	done
+
+install-bionic: host bionic
+	install -d "$(PREFIX)/bin" "$(PREFIX)/lib/uproot"
+	install -m 755 uproot-gpud "$(PREFIX)/bin/uproot-gpud.new" && mv -f "$(PREFIX)/bin/uproot-gpud.new" "$(PREFIX)/bin/uproot-gpud"
+	@for f in libEGL_uproot_bionic.so.0 libvulkan_uproot_bionic.so \
+	          libuproot_mediacodec_bionic.so uproot_drv_video_bionic.so; do \
 	  if [ -f "$$f" ]; then \
 	    install -m 755 "$$f" "$(PREFIX)/lib/uproot/$${f}.new" && mv -f "$(PREFIX)/lib/uproot/$${f}.new" "$(PREFIX)/lib/uproot/$$f"; \
 	  fi; \

@@ -322,7 +322,7 @@ if [ "$WITH_GPU" -eq 1 ]; then
         chmod 0755 "${BIN_DIR}/uproot-gpud" "${INSTALL_PREFIX}/lib/uproot/"* 2>/dev/null || true
         [ -x "${BIN_DIR}/uproot-gpud" ] || die "GPU bundle extracted, but ${BIN_DIR}/uproot-gpud is missing."
         ok "Installed modular GPU sidecar: ${BIN_DIR}/uproot-gpud + ${INSTALL_PREFIX}/lib/uproot/"
-        warn "Experimental GPU: tested on 2 ARM Mali GPUs (Mali-G52 MC2, Mali-G76 MP12) only; Snapdragon/Adreno untested."
+        warn "Experimental GPU: tested on ARM Mali (G52, G76) and Qualcomm Adreno 610 (Snapdragon 680); other GPUs remain untested."
     fi
 fi
 

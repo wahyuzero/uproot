@@ -1049,6 +1049,10 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
             (vlen >= 11U && u_memcmp(vpath, "/etc/vulkan", 11U) == 0) ||
             (vlen >= 16U && u_memcmp(vpath, "/usr/lib/.uproot", 16U) == 0) ||
             (vlen == 21U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock", 21U) == 0) ||
+            (vlen == 24U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock.mc", 24U) == 0) ||
+            (vlen >= 32U && vlen <= 52U && vpath[1] == 'u' &&
+             (u_memcmp(vpath + vlen - 23U, "libuproot_mediacodec.so", 23U) == 0 ||
+              u_memcmp(vpath + vlen - 19U, "uproot_drv_video.so", 19U) == 0)) ||
             ((g_state.gpu_enabled & 2U) != 0U && vlen >= 11U &&
              ((vlen >= 15U && u_memcmp(vpath, "/usr/lib/libEGL", 15U) == 0) ||
               (vlen >= 18U && u_memcmp(vpath, "/usr/lib/libGLESv2", 18U) == 0) ||

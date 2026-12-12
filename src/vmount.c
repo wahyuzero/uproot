@@ -380,12 +380,19 @@ void vmnt_sync_pivot_root(void) {
 }
 
 int vmnt_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
-    if (!g_vmnt_tbl || g_vmnt_msz == 0U || !out || cap <= 0) {
+    if (!out || cap <= 0) {
         return 0;
     }
-    out[0].start = (uintptr_t)g_vmnt_tbl;
-    out[0].end   = (uintptr_t)g_vmnt_tbl + g_vmnt_msz;
-    return 1;
+    int n = 0;
+    if (g_vmnt_tbl && g_vmnt_msz != 0U) {
+        out[n].start = (uintptr_t)g_vmnt_tbl;
+        out[n].end   = (uintptr_t)g_vmnt_tbl + g_vmnt_msz;
+        n++;
+    }
+    if (n < cap) {
+        n += vproc_collect_internal_vmas(out + n, cap - n);
+    }
+    return n;
 }
 
 /* Exempt ONLY <shm_dir>/vtmpfs (and its children) from internal-runtime block so
@@ -906,6 +913,39 @@ int vmnt_host_to_virtual(
     if (jr < 0) return jr;
     if (out_matched_host_len) *out_matched_host_len = best_slen;
     return 1;
+}
+
+int vmnt_has_ro_mounts(void) {
+    if (!vmnt_has_mounts()) {
+        return 0;
+    }
+    int has_ro = 0;
+    uint64_t smask = 0ULL;
+    u_shared_futex_lock(&g_vmnt_tbl->lock, &smask);
+    for (uint32_t i = 0U; i < VMNT_MAX_ENTRIES; i++) {
+        const vmnt_entry_t *e = &g_vmnt_tbl->entries[i];
+        if (!e->active) {
+            continue;
+        }
+        if ((e->flags & U_MS_RDONLY) != 0U ||
+            (e->type == VMNT_TYPE_OVERLAY && e->host_src[0] == '\0')) {
+            has_ro = 1;
+            break;
+        }
+    }
+    u_shared_futex_unlock(&g_vmnt_tbl->lock, smask);
+    return has_ro;
+}
+
+int vmnt_covers_vpath(const char *vpath, size_t vlen) {
+    if (!vmnt_has_mounts() || !vpath || vlen == 0U || vpath[0] != '/') {
+        return 0;
+    }
+    uint64_t smask = 0ULL;
+    u_shared_futex_lock(&g_vmnt_tbl->lock, &smask);
+    int idx = vm_find_best_locked(g_vmnt_tbl, vpath, vlen, 0U, NULL);
+    u_shared_futex_unlock(&g_vmnt_tbl->lock, smask);
+    return (idx >= 0) ? 1 : 0;
 }
 
 int vmnt_is_ro_vpath(const char *vpath) {

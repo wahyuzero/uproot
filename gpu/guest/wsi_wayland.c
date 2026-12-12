@@ -650,10 +650,21 @@ void wsi_wl_set_slots(wsi_surface_t *ws, uint32_t w, uint32_t h,
 
     if (!ws->wd->shm) return;
 
-    /* Tier 2/3: wl_shm fallback — check if direct FD has non-zero fstat size (zero-copy on 5.4+ dma_heap & memfd!) */
-    struct stat st;
-    int direct_ok = (ws->nslots > 0 && ws->slots[0].fd >= 0 &&
-                     fstat(ws->slots[0].fd, &st) == 0 && (size_t)st.st_size >= (size_t)ws->slots[0].stride * h * 4UL);
+    /* Tier 2/3: wl_shm fallback — validate ALL slots have sufficient fstat size for direct wl_shm */
+    int direct_ok = (ws->nslots > 0) ? 1 : 0;
+    for (uint32_t i = 0; i < ws->nslots && direct_ok; i++) {
+        struct stat st;
+        uint64_t need_b = (uint64_t)ws->slots[i].stride * (uint64_t)h * 4ULL;
+        if (ws->slots[i].fd < 0 ||
+            ws->slots[i].buf_size == 0 ||
+            (uint64_t)ws->slots[i].buf_size < need_b ||
+            ws->slots[i].buf_size > (uint32_t)INT32_MAX ||
+            fstat(ws->slots[i].fd, &st) != 0 ||
+            st.st_size <= 0 ||
+            (uint64_t)ws->slots[i].buf_size > (uint64_t)st.st_size) {
+            direct_ok = 0;
+        }
+    }
     ws->use_direct_fd = direct_ok;
 
     if (direct_ok) {
@@ -798,26 +809,36 @@ int wsi_wl_present_damage(wsi_surface_t *ws, uint32_t slot_idx, int fence_fd,
     ws->next_slot = (slot_idx + 1U) % ws->nslots;
     g_wl.wl_proxy_marshal(surf, WL_SURFACE_ATTACH, ws->buf[slot_idx], ws->egl_win->dx, ws->egl_win->dy);
 
-    if (rects && n_rects > 0 && n_rects <= UGPU_WSI_MAX_DAMAGE_RECTS) {
+    int32_t sw = (ws->width > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)ws->width;
+    int32_t sh = (ws->height > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)ws->height;
+    if (rects && n_rects > 0 && n_rects <= UGPU_WSI_MAX_DAMAGE_RECTS && sw > 0 && sh > 0) {
         int emitted = 0;
         for (int i = 0; i < n_rects; i++) {
             int32_t rx = rects[i].x, ry = rects[i].y, rw = rects[i].w, rh = rects[i].h;
             if (rw <= 0 || rh <= 0) continue;
-            if (rx < 0) { rw += rx; rx = 0; }
-            if (ry < 0) { rh += ry; ry = 0; }
-            if (rx >= (int32_t)ws->width || ry >= (int32_t)ws->height) continue;
-            if (rx + rw > (int32_t)ws->width) rw = (int32_t)ws->width - rx;
-            if (ry + rh > (int32_t)ws->height) rh = (int32_t)ws->height - ry;
+            if (rx < 0) {
+                if (rx <= -rw) continue;
+                rw += rx;
+                rx = 0;
+            }
+            if (ry < 0) {
+                if (ry <= -rh) continue;
+                rh += ry;
+                ry = 0;
+            }
+            if (rx >= sw || ry >= sh) continue;
+            if (rw > sw - rx) rw = sw - rx;
+            if (rh > sh - ry) rh = sh - ry;
             if (rw > 0 && rh > 0) {
                 g_wl.wl_proxy_marshal(surf, WL_SURFACE_DAMAGE, rx, ry, rw, rh);
                 emitted++;
             }
         }
         if (emitted == 0) {
-            g_wl.wl_proxy_marshal(surf, WL_SURFACE_DAMAGE, 0, 0, (int32_t)ws->width, (int32_t)ws->height);
+            g_wl.wl_proxy_marshal(surf, WL_SURFACE_DAMAGE, 0, 0, sw, sh);
         }
     } else {
-        g_wl.wl_proxy_marshal(surf, WL_SURFACE_DAMAGE, 0, 0, (int32_t)ws->width, (int32_t)ws->height);
+        g_wl.wl_proxy_marshal(surf, WL_SURFACE_DAMAGE, 0, 0, sw, sh);
     }
 
     g_wl.wl_proxy_marshal(surf, WL_SURFACE_COMMIT);

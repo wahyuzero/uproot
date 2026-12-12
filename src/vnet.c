@@ -279,7 +279,7 @@ _Static_assert(sizeof(u_ifinfomsg_t) == 16, "ifinfomsg must be 16 bytes");
 _Static_assert(sizeof(u_rtattr_t) == 4, "rtattr must be 4 bytes");
 
 /* =========================================================================
- * Signal-Safe, Fork-Safe Spinlock & Socket Tracking Tables (V2-H-06/V2-H-07)
+ * Signal-Safe, Fork-Safe Spinlock & Socket Tracking Tables
  * ========================================================================= */
 
 static volatile uint32_t g_vnet_lock = 0U;
@@ -423,8 +423,8 @@ static uint32_t vnet_v6_shadow_ip_be(void);
 
 /* =========================================================================
  * Passive Zero-Race Shared Listener Table (<shm_dir>/.vnet_listeners.bin)
- * Eliminates bind(pfd) probe race in connect()/sendto()/sendmsg() (V2-R2-H-04)
- * and supports IPV6_V6ONLY=1 container listener discovery (V2-M-03).
+ * Eliminates bind(pfd) probe race in connect()/sendto()/sendmsg()
+ * and supports IPV6_V6ONLY=1 container listener discovery.
  * ========================================================================= */
 
 #define VNET_SHM_MAGIC        0x564E4554U /* "VNET" */
@@ -446,7 +446,7 @@ typedef struct {
     uint8_t  is_v6only;   /* 1 if native IPv6 or shadow-IPv6 listener */
     uint8_t  remapped;    /* 1 if privileged port was offset */
     uint8_t  v6_orig_kind;/* VNET_V6_ORIG_* */
-    uint8_t  v6_flags;    /* VNET_V6F_* (persisted across execve, V3-M-06) */
+    uint8_t  v6_flags;    /* VNET_V6F_* (persisted across execve) */
     uint64_t ino;         /* fstat(fd).st_ino for same-PID close/reuse eviction */
     uint8_t  ip6[16];     /* bound IPv6 address (valid when family == AF_INET6) */
 } vnet_shm_listener_t;
@@ -608,7 +608,7 @@ static uint64_t vnet_proc_fd_inode(int32_t pid, int fd, long *out_err) {
 }
 
 /*
- * V2-R2-H-04(b): Before evicting a listener slot whose original (pid, fd) exited
+ * Before evicting a listener slot whose original (pid, fd) exited
  * or closed (e.g. daemonizing bind()->fork()->parent exit, or dup()+close()),
  * scan same-UID /proc/<p>/fd/<f> entries via getdents64 + newfstatat to check if
  * ANY live process still holds an open socket with st_ino == rec->ino.
@@ -742,7 +742,7 @@ static int vnet_shm_slot_is_alive(vnet_shm_listener_t *rec, int32_t my_pid) {
         return 0;
     }
 
-    /* Fast 1-syscall path (V2-R2-H-04(a)): stat /proc/<rec->pid>/fd/<rec->fd>
+    /* Fast 1-syscall path: stat /proc/<rec->pid>/fd/<rec->fd>
      * and verify st_ino == rec->ino (works across all same-UID container procs). */
     long sr = 0;
     uint64_t live_ino = vnet_proc_fd_inode(rec->pid, rec->fd, &sr);
@@ -759,7 +759,7 @@ static int vnet_shm_slot_is_alive(vnet_shm_listener_t *rec, int32_t my_pid) {
     }
 
     /* Process exited or closed/reused rec->fd: before evicting, check if a forked
-     * daemon child or dup'd fd still holds rec->ino (V2-R2-H-04(b)). */
+     * daemon child or dup'd fd still holds rec->ino. */
     if (rec->ino != 0ULL && vnet_adopt_socket_inode(rec)) {
         return 1;
     }
@@ -944,7 +944,7 @@ static void vnet_record_bind_ex(int fd, uint16_t family, uint32_t ip4_be, const 
     g_bind_recs[slot].in_use       = 1U;
     g_bind_recs[slot].ino          = ino;
 
-    /* V2-H-06: Evict stale/closed/reused FDs from g_listeners[] immediately
+    /* Evict stale/closed/reused FDs from g_listeners[] immediately
      * (under Tier-2 BPF close(fd) is not trapped, so verify live inode via fstat). */
     for (int i = 0; i < VNET_LISTENER_SLOTS; i++) {
         if (!g_listeners[i].in_use) {
@@ -963,7 +963,7 @@ static void vnet_record_bind_ex(int fd, uint16_t family, uint32_t ip4_be, const 
     }
 
     /* Maintain active remapped-listener table so accept4()-ed child sockets and
-     * inherited sockets un-remap getsockname() back to orig_port (V2-H-06). */
+     * inherited sockets un-remap getsockname() back to orig_port. */
     if (remapped) {
         int lslot = -1;
         for (int i = 0; i < VNET_LISTENER_SLOTS; i++) {
@@ -1067,7 +1067,7 @@ static int vnet_get_fd_v6_info(int fd, uint64_t cur_ino, uint8_t *out_orig_kind,
     }
     u_pid_spin_unlock_sig(&g_vnet_lock, saved_mask);
 
-    /* V3-M-06: Fall back to SHM listener table across execve() using socket inode. */
+    /* Fall back to SHM listener table across execve() using socket inode. */
     if (!found && cur_ino != 0ULL && g_state.cfg.shm_dir[0] != '\0') {
         vnet_shm_table_t *tbl = vnet_ensure_shm_table(0);
         if (tbl != NULL) {
@@ -1167,7 +1167,7 @@ static int vnet_lookup_listener(uint16_t fam, uint32_t ip4_be, const uint8_t *ip
         if (!g_listeners[i].in_use || g_listeners[i].mapped_port != cur_port) {
             continue;
         }
-        /* V2-H-06: Verify listener FD is still open & same inode; evict stale entries! */
+        /* Verify listener FD is still open & same inode; evict stale entries! */
         uint64_t live_ino = vnet_fd_inode(g_listeners[i].fd);
         if (live_ino == 0ULL || (g_listeners[i].ino != 0ULL && live_ino != g_listeners[i].ino)) {
             g_listeners[i].in_use = 0U;
@@ -1903,7 +1903,7 @@ static int vnet_build_shadow_path(const char *host_path, char *out, size_t out_s
 }
 
 /*
- * V2-R3-M-01: Strictly validate whether `path` is a flat shadow socket file
+ * Strictly validate whether `path` is a flat shadow socket file
  * directly inside `<sock_dir>/` (e.g. `<sock_dir>/<16hex>.sock` or
  * `<sock_dir>/.x<tid>_<seq>.sock`). Rejects any `'/'` / `"."` / `".."`
  * traversal in the remainder, enforces `< 108B` AF_UNIX sun_path length, and
@@ -2134,7 +2134,7 @@ static int vnet_rewrite_dest_ip(
             int changed = 0;
             int has_virt = (g_state.cfg.virt_ip_be != 0U &&
                             g_state.cfg.virt_ip_be != U_LOOPBACK_IP_BE) ? 1 : 0;
-            /* V3-P8-01 / V2-M-03: Rewrite [::1] -> ::ffff:<virt_ip_be> on dual-stack sockets,
+            /* Rewrite [::1] -> ::ffff:<virt_ip_be> on dual-stack sockets,
              * and ALWAYS return 1 when virt_ip_be != 0 so vnet_resolve_loopback_target() can
              * route even IPV6_V6ONLY=1 clients to container shadow/primary IPv6 listeners! */
             if (allow_v6_to_v4map && has_virt) {
@@ -2294,8 +2294,8 @@ static int vnet_prepare_unix_addr(
     }
 
     /* bind() uses filename_parentat semantics (never follow final symlink, even
-     * with a trailing '/'); connect()/sendto()/sendmsg() DO follow symlinks
-     * inside the container rootfs (V2-H-07, TD-R5-1). */
+     * with a trailing '/'); connect()/sendto()/sendmsg() follow symlinks
+     * inside the container rootfs. */
     int follow = is_bind ? VFS_NOFOLLOW_PARENT : VFS_FOLLOW_FINAL;
     int err = vfs_resolve_at(U_AT_FDCWD, upath, follow,
                              sc->path_a, sizeof(sc->path_a),
@@ -2311,7 +2311,7 @@ static int vnet_prepare_unix_addr(
         return -U_EROFS;
     }
 
-    /* V3-H-05 / TD-R5-1: In OverlayFS mode, preserve any trailing '/' onto sc->path_c
+    /* In OverlayFS mode, preserve any trailing '/' onto sc->path_c
      * so vfs_overlay_prepare_unix_bind() rejects bind("/tmp/nonexistent/") with -ENOENT,
      * ensures lower-only parent directories exist in upper_dir, and rejects existing
      * entries with -EADDRINUSE before bind(). */
@@ -4254,7 +4254,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
                 }
                 vnet_record_bind(fd, U_AF_INET, sin.sin_addr, NULL,
                                  orig_port, mapped_port, port_remapped);
-                /* V2-R2-H-04(c): Skip ephemeral wildcard 0.0.0.0:0 binds so outbound client
+                /* Skip ephemeral wildcard 0.0.0.0:0 binds so outbound client
                  * sockets never evict server slots; ephemeral TCP servers are recorded in
                  * vnet_on_listen(). DO record ephemeral SOCK_DGRAM explicit loopback binds
                  * (127.0.0.1:0 / virt_ip_be:0) since UDP sockets never call listen()! */
@@ -4312,7 +4312,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
                         vnet_make_v4mapped_v6(sin6 + 8, g_state.cfg.virt_ip_be);
                     }
                 } else if (orig_is_lo6) {
-                    /* V3-H-04: Always map explicit [::1] binds (regardless of IPV6_V6ONLY)
+                    /* Always map explicit [::1] binds (regardless of IPV6_V6ONLY)
                      * to shadow_ip_be (::ffff:127.11.a.b) so RFC 6724 dual-bind
                      * ([::1]:p + 127.0.0.1:p) succeeds cleanly without EADDRINUSE and
                      * IPv4 127.0.0.1 never mis-routes to a [::1] listener! */
@@ -4342,7 +4342,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
                     v6_orig_kind = VNET_V6_ORIG_ANY;
                     int dualstack = vnet_is_v6_dualstack(fd);
                     if (!dualstack && shadow_ip_be != 0U) {
-                        /* V3-P8-01 Case B: Guest set IPV6_V6ONLY=1 (e.g. Nginx
+                        /* Case B: Guest set IPV6_V6ONLY=1 (e.g. Nginx
                          * listen 80; listen [::]:80 ipv6only=on;). Clear kernel
                          * IPV6_V6ONLY=0 so Linux binds ::ffff:<shadow_ip_be>
                          * (127.11.a.b), isolated from BOTH other containers AND
@@ -4361,7 +4361,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
                         v6_flags |= VNET_V6F_V6ONLY_OVR;
                         bound_done = 1;
                     } else {
-                        /* V3-H-04: Dual-stack wildcard [::]:port (V6ONLY=0) binds
+                        /* Dual-stack wildcard [::]:port (V6ONLY=0) binds
                          * ::ffff:<virt_ip_be> (127.10.a.b) and honestly returns
                          * -EADDRINUSE if 0.0.0.0:port is already bound! */
                         vnet_make_v4mapped_v6(sin6 + 8, g_state.cfg.virt_ip_be);
@@ -4369,7 +4369,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
                         bound_done = 1;
                     }
                 } else if (orig_is_any6 && orig_port == 0U && !vnet_is_v6_dualstack(fd)) {
-                    /* V3-M-06: Isolate ephemeral bind([::]:0, IPV6_V6ONLY=1) onto
+                    /* Isolate ephemeral bind([::]:0, IPV6_V6ONLY=1) onto
                      * ::ffff:<shadow_ip_be>:0 (127.11.a.b) so both ephemeral servers and
                      * clients stay isolated per-container and IPv6-only (rejecting 127.0.0.1),
                      * while preserving virtual IPV6_V6ONLY=1 via VNET_V6F_V6ONLY_OVR! */
@@ -4439,7 +4439,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
 }
 
 /*
- * V2-R2-H-04(c): Hook called from sigsys.c after listen(fd, backlog) == 0 when
+ * Hook called from sigsys.c after listen(fd, backlog) == 0 when
  * NET_REMAP is active. Records ephemeral-bound (port 0) and auto-bound listening
  * sockets into .vnet_listeners.bin with their actual bound port & socket inode.
  */
@@ -4515,7 +4515,7 @@ void vnet_on_listen(int fd) {
 }
 
 /*
- * 100% passive, zero-race container listener lookup (V2-R2-H-04 + V2-M-03).
+ * 100% passive, zero-race container listener lookup.
  *
  * Scans <shm_dir>/.vnet_listeners.bin (falling back to g_local_pub_listeners[]
  * when shm_dir is empty) — NEVER calls bind(pfd) from connect()/sendto()/sendmsg()!
@@ -4600,7 +4600,7 @@ static int vnet_virt_target_is_bound(int caller_fd, uint16_t mapped_port) {
  * Check if an original guest destination is a container loopback target that
  * was rewritten to virt_ip_be:mapped_port; if virt_ip_be:mapped_port has NO
  * live container listener, route either to container IPV6_V6ONLY [::1]:mapped_port
- * (V2-M-03) or back to host loopback with the ORIGINAL un-offset port (V2-R2-H-04).
+ * or back to host loopback with the ORIGINAL un-offset port.
  */
 static void vnet_resolve_loopback_target(
     int         fd,
@@ -4691,7 +4691,7 @@ static void vnet_resolve_loopback_target(
                 return;
             }
             if ((bound & VNET_BOUND_V4) && shadow_ip != 0U) {
-                /* V3-H-04: Only an IPv4-only listener exists on this port (no V6_PRIMARY /
+                /* Only an IPv4-only listener exists on this port (no V6_PRIMARY /
                  * V6_SHADOW): route [::1] to shadow_ip_be so it fails -ECONNREFUSED! */
                 if (!vnet_is_v6_dualstack(fd)) {
                     int zero = 0;
@@ -4756,13 +4756,22 @@ long vnet_connect(int fd, long addr, long addrlen) {
         } else if (pr > 0) {
             ret = raw_syscall(U_NR_connect, fd, addr, addrlen, 0, 0, 0);
         } else {
-            ret = raw_syscall(U_NR_connect, fd, (long)(uintptr_t)sc->misc,
-                              new_len, 0, 0, 0);
-            if (ret == -U_ECONNREFUSED && is_abstract &&
-                (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
-                /* Standalone Try-Guest-First fallback to host abstract socket
-                 * (e.g. Termux:X11 @/tmp/.X11-unix/X0, PulseAudio, sidecars). */
-                ret = raw_syscall(U_NR_connect, fd, addr, addrlen, 0, 0, 0);
+            int dac_rc = 0;
+            if (!is_abstract) {
+                dac_rc = sigsys_nonroot_check_unix_connect_dac(
+                    sc->path_c, use_shadow ? sc->path_b : sc->path_a);
+            }
+            if (dac_rc < 0) {
+                ret = dac_rc;
+            } else {
+                ret = raw_syscall(U_NR_connect, fd, (long)(uintptr_t)sc->misc,
+                                  new_len, 0, 0, 0);
+                if (ret == -U_ECONNREFUSED && is_abstract &&
+                    (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
+                    /* Standalone Try-Guest-First fallback to host abstract socket
+                     * (e.g. Termux:X11 @/tmp/.X11-unix/X0, PulseAudio, sidecars). */
+                    ret = raw_syscall(U_NR_connect, fd, addr, addrlen, 0, 0, 0);
+                }
             }
         }
         ulexec_release_scratch(sc);
@@ -4890,11 +4899,20 @@ long vnet_sendto(int fd, long buf, long len, long flags, long addr, long addrlen
         } else if (pr > 0) {
             ret = raw_syscall(U_NR_sendto, fd, buf, len, flags, addr, addrlen);
         } else {
-            ret = raw_syscall(U_NR_sendto, fd, buf, len, flags,
-                              (long)(uintptr_t)sc->misc, new_len);
-            if (ret == -U_ECONNREFUSED && is_abstract &&
-                (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
-                ret = raw_syscall(U_NR_sendto, fd, buf, len, flags, addr, addrlen);
+            int dac_rc = 0;
+            if (!is_abstract) {
+                dac_rc = sigsys_nonroot_check_unix_connect_dac(
+                    sc->path_c, use_shadow ? sc->path_b : sc->path_a);
+            }
+            if (dac_rc < 0) {
+                ret = dac_rc;
+            } else {
+                ret = raw_syscall(U_NR_sendto, fd, buf, len, flags,
+                                  (long)(uintptr_t)sc->misc, new_len);
+                if (ret == -U_ECONNREFUSED && is_abstract &&
+                    (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
+                    ret = raw_syscall(U_NR_sendto, fd, buf, len, flags, addr, addrlen);
+                }
             }
         }
         ulexec_release_scratch(sc);
@@ -5292,14 +5310,23 @@ long vnet_sendmsg(int fd, long msg_ptr, long flags) {
         } else if (pr > 0) {
             ret = raw_syscall(U_NR_sendmsg, fd, send_msg_arg, flags, 0, 0, 0);
         } else {
-            mh.msg_name    = sc->misc;
-            mh.msg_namelen = (uint32_t)new_len;
-            ret = raw_syscall(U_NR_sendmsg, fd, (long)(uintptr_t)&mh, flags, 0, 0, 0);
-            if (ret == -U_ECONNREFUSED && is_abstract &&
-                (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
-                mh.msg_name    = orig_name;
-                mh.msg_namelen = orig_namelen;
+            int dac_rc = 0;
+            if (!is_abstract) {
+                dac_rc = sigsys_nonroot_check_unix_connect_dac(
+                    sc->path_c, use_shadow ? sc->path_b : sc->path_a);
+            }
+            if (dac_rc < 0) {
+                ret = dac_rc;
+            } else {
+                mh.msg_name    = sc->misc;
+                mh.msg_namelen = (uint32_t)new_len;
                 ret = raw_syscall(U_NR_sendmsg, fd, (long)(uintptr_t)&mh, flags, 0, 0, 0);
+                if (ret == -U_ECONNREFUSED && is_abstract &&
+                    (g_state.cfg.flags & ULEXEC_FLAG_HOST_ABSTRACT)) {
+                    mh.msg_name    = orig_name;
+                    mh.msg_namelen = orig_namelen;
+                    ret = raw_syscall(U_NR_sendmsg, fd, (long)(uintptr_t)&mh, flags, 0, 0, 0);
+                }
             }
         }
         ulexec_release_scratch(sc);
@@ -5396,7 +5423,7 @@ long vnet_sendmmsg(int fd, long msgvec_ptr, long vlen, long flags) {
  * ========================================================================= */
 
 static void vnet_unremap_unix_addr(int fd, long addr, uint32_t *io_alen, uint32_t buf_cap) {
-    /* CRITICAL (V2-H-07): Kernel sets *io_alen to untruncated length which may
+    /* CRITICAL: Kernel sets *io_alen to untruncated length which may
      * EXCEED caller's buf_cap! Clamp EVERY read/write strictly to avail = min(*io_alen, buf_cap). */
     if (!(g_state.cfg.flags & ULEXEC_FLAG_UNIX_REMAP) || addr == 0 ||
         *io_alen <= 2U || buf_cap <= 2U) {
@@ -5477,7 +5504,7 @@ static void vnet_unremap_unix_addr(int fd, long addr, uint32_t *io_alen, uint32_
     }
 }
 
-/* Un-remap privileged port strictly for loopback addresses (V2-H-06). */
+/* Un-remap privileged port strictly for loopback addresses. */
 static void vnet_unremap_ip_port(long addr, uint32_t alen, uint32_t buf_cap,
                                  int fd, int is_local_sock) {
     uint16_t off = vnet_safe_port_offset();
@@ -5525,7 +5552,7 @@ static void vnet_unremap_ip_port(long addr, uint32_t alen, uint32_t buf_cap,
         }
 
         /* Untracked fd: check active remapped-listener table FIRST so accept4()-ed
-         * TCP child sockets un-remap cleanly back to 80/443 (V2-H-06)! */
+         * TCP child sockets un-remap cleanly back to 80/443! */
         if (vnet_lookup_listener(fam, ip4_be, ip6, port, &orig)) {
             port_be = vnet_bswap16(orig);
             u_memcpy((uint8_t *)(uintptr_t)addr + 2, &port_be, 2U);
@@ -5581,7 +5608,7 @@ static int vnet_fd_local_is_shadow(int fd) {
 }
 
 /* Un-remap isolated IPv4-mapped IPv6 addresses (::ffff:127.10.a.b / ::ffff:127.11.a.b)
- * back to [::] or [::1] for getsockname / getpeername / recv* (V3-P8-01, V3-M-06). */
+ * back to [::] or [::1] for getsockname / getpeername / recv*. */
 static void vnet_unremap_v6_addr(long addr, uint32_t alen, uint32_t buf_cap,
                                  int fd, int is_local_sock) {
     if (g_state.cfg.virt_ip_be == 0U || addr == 0) {
@@ -5860,7 +5887,7 @@ long vnet_recvmmsg(int fd, long msgvec_ptr, long vlen, long flags, long timeout_
         return raw_syscall(U_NR_recvmmsg, fd, msgvec_ptr, vlen, flags, timeout_ptr, 0);
     }
 
-    /* Save caller's original msg_namelen capacities BEFORE kernel overwrites them (V2-H-07)! */
+    /* Save caller's original msg_namelen capacities BEFORE kernel overwrites them! */
     u_mmsghdr_t *vec = (u_mmsghdr_t *)(uintptr_t)msgvec_ptr;
     if (g_nl_active) {
         long limit = (vlen > 1024L) ? 1024L : vlen;
@@ -6041,7 +6068,7 @@ void vnet_on_rename_shadow(
     size_t new_hlen = u_strlen(new_host);
 
     if (new_hlen < 100U) {
-        /* Long (>100B) shadow socket renamed to a short (<100B) path (V2-H-07):
+        /* Long (>100B) shadow socket renamed to a short (<100B) path:
          * move the real socket inode directly onto new_host and unlink old .vp
          * so ZERO shadow .sock/.vp files are leaked in sock_dir! */
         long rr = raw_syscall(U_NR_renameat, U_AT_FDCWD, (long)(uintptr_t)old_shadow,
@@ -6138,7 +6165,7 @@ static __attribute__((noinline)) int vnet_build_tmp_shadow(char *out, size_t out
     u_fmt_uint(u_atomic_inc_u32(&g_vnet_ex_seq), seq_s, sizeof(seq_s));
     size_t tid_len = u_strlen(tid_s);
     size_t seq_len = u_strlen(seq_s);
-    /* V2-R7-L-01: Enforce strict < 108U (sizeof(sun_path)) + out_sz bound. */
+    /* Enforce strict < 108U (sizeof(sun_path)) + out_sz bound. */
     size_t total = dlen + 3U + tid_len + 1U + seq_len + 5U;
     if (total >= 108U || total >= out_sz) {
         return -1;
@@ -6157,7 +6184,7 @@ static __attribute__((noinline)) int vnet_build_tmp_shadow(char *out, size_t out
 }
 
 /*
- * V2-R5-L-01 & V2-R6-L-01: Update BOTH directions after renameat2(host_a, host_b, RENAME_EXCHANGE) == 0.
+ * Update BOTH directions after renameat2(host_a, host_b, RENAME_EXCHANGE) == 0.
  * Uses ulexec_acquire_scratch() so stack frame stays <= 256B under SIGSYS altstack budget.
  * Safely swaps shadow backing files (never clobbering either live socket, including cross-FS
  * -EXDEV short<->long exchanges via unique temp name inside sock_dir), updates BOTH symlinks,

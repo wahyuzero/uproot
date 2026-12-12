@@ -125,8 +125,8 @@ static uint32_t popcount64_u32(uint64_t v) {
  * 2. Real Kernel Hardware Capability Probes
  * ========================================================================= */
 
-/* VERIFY-ON-DEVICE(snapdragon-adreno): Probe /dev/kgsl-3d0 DEVICE_INFO + GPUMEM_ALLOC_ID
- * SELinux check on physical Snapdragon Adreno A6xx/A7xx/A8xx hardware. */
+/* Probe /dev/kgsl-3d0 DEVICE_INFO + GPUMEM_ALLOC_ID SELinux permission
+ * (verified on physical Snapdragon 680 / Adreno 610 A6xx hardware). */
 void ugpu_probe_kgsl(ugpu_kgsl_info_t *out) {
     memset(out, 0, sizeof(*out));
     struct stat st;

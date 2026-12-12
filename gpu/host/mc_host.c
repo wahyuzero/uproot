@@ -313,10 +313,10 @@ static void destroy_session_unlocked(mc_session_t *s) {
 }
 
 static mc_session_t *find_session_locked(uint32_t sid, uint64_t owner_conn) {
-    if (sid == 0) return NULL;
+    if (sid == 0U || owner_conn == 0ULL) return NULL;
     for (int i = 0; i < MC_MAX_SESSIONS; i++) {
         if (g_mc_sessions[i].used && g_mc_sessions[i].id == sid &&
-            (owner_conn == 0ULL || g_mc_sessions[i].owner_conn == owner_conn)) {
+            g_mc_sessions[i].owner_conn == owner_conn) {
             return &g_mc_sessions[i];
         }
     }
@@ -350,6 +350,7 @@ static void refresh_output_format(mc_session_t *s) {
  * into clean tightly-packed NV12 inside s->out_map. */
 static int normalize_output_to_nv12(mc_session_t *s, const uint8_t *src, size_t src_sz,
                                     ugpu_mc_decode_rep_t *rep) {
+    if (!src || !s->out_map || s->out_map == MAP_FAILED) return -EIO;
     uint32_t raw_w = (s->out_raw_w > 0) ? (uint32_t)s->out_raw_w : s->width;
     uint32_t raw_h = (s->out_raw_h > 0) ? (uint32_t)s->out_raw_h : s->height;
     uint32_t stride = (s->out_stride > 0) ? (uint32_t)s->out_stride : raw_w;
@@ -362,32 +363,48 @@ static int normalize_output_to_nv12(mc_session_t *s, const uint8_t *src, size_t 
         s->crop_r >= s->crop_l && s->crop_b >= s->crop_t) {
         cl = (uint32_t)s->crop_l & ~1U;
         ct = (uint32_t)s->crop_t & ~1U;
+        if (cl >= stride || ct >= slice_h) return -EIO;
         disp_w = (uint32_t)(s->crop_r - s->crop_l + 1);
         disp_h = (uint32_t)(s->crop_b - s->crop_t + 1);
-        if (cl + disp_w > stride) disp_w = stride - cl;
-        if (ct + disp_h > slice_h) disp_h = slice_h - ct;
+        if (disp_w > stride - cl) disp_w = stride - cl;
+        if (disp_h > slice_h - ct) disp_h = slice_h - ct;
     }
     disp_w &= ~1U;
     disp_h &= ~1U;
     if (disp_w < 2U || disp_h < 2U) return -EINVAL;
 
-    size_t dst_y_sz = (size_t)disp_w * (size_t)disp_h;
-    size_t dst_uv_sz = dst_y_sz / 2U;
-    if (dst_y_sz + dst_uv_sz > s->out_size) return -ENOSPC;
+    uint64_t dst_y_sz64 = (uint64_t)disp_w * (uint64_t)disp_h;
+    uint64_t dst_uv_sz64 = dst_y_sz64 / 2ULL;
+    if (dst_y_sz64 > (uint64_t)s->out_size || dst_uv_sz64 > (uint64_t)s->out_size - dst_y_sz64) return -ENOSPC;
+    size_t dst_y_sz = (size_t)dst_y_sz64;
+    size_t dst_uv_sz = (size_t)dst_uv_sz64;
 
-    size_t src_y_plane = (size_t)stride * (size_t)slice_h;
-    if (src_y_plane + (size_t)stride * ((size_t)disp_h / 2U) > src_sz) {
+    uint32_t uv_h = disp_h / 2U;
+    uint32_t uv_w_half = disp_w / 2U;
+    uint64_t need_uv_rows = (uint64_t)(ct / 2U) + (uint64_t)uv_h;
+    uint64_t need_uv_span = (need_uv_rows > 0ULL)
+        ? ((need_uv_rows - 1ULL) * (uint64_t)stride + (uint64_t)cl + (uint64_t)disp_w)
+        : 0ULL;
+    uint64_t src_y_plane64 = (uint64_t)stride * (uint64_t)slice_h;
+    if (src_y_plane64 > (uint64_t)src_sz || need_uv_span > (uint64_t)src_sz - src_y_plane64) {
         /* Fallback: slice_h may equal raw_h or disp_h on some OMX codecs */
-        if ((size_t)stride * (size_t)raw_h * 3U / 2U <= src_sz) {
+        uint64_t raw_y_plane = (uint64_t)stride * (uint64_t)raw_h;
+        uint64_t disp_y_plane = (uint64_t)stride * (uint64_t)disp_h;
+        if (raw_h >= ct + disp_h && raw_y_plane <= (uint64_t)src_sz &&
+            need_uv_span <= (uint64_t)src_sz - raw_y_plane) {
             slice_h = raw_h;
-            src_y_plane = (size_t)stride * (size_t)slice_h;
-        } else if ((size_t)stride * (size_t)disp_h * 3U / 2U <= src_sz) {
+            src_y_plane64 = raw_y_plane;
+        } else if (ct == 0U && disp_y_plane <= (uint64_t)src_sz &&
+                   need_uv_span <= (uint64_t)src_sz - disp_y_plane) {
             slice_h = disp_h;
-            src_y_plane = (size_t)stride * (size_t)slice_h;
+            src_y_plane64 = disp_y_plane;
         } else {
             return -EIO;
         }
     }
+    uint64_t src_y_end = (uint64_t)(ct + disp_h - 1U) * (uint64_t)stride + (uint64_t)cl + (uint64_t)disp_w;
+    if (src_y_end > (uint64_t)src_sz) return -EIO;
+    size_t src_y_plane = (size_t)src_y_plane64;
 
     uint8_t *dst_y = (uint8_t *)s->out_map;
     uint8_t *dst_uv = dst_y + dst_y_sz;
@@ -404,15 +421,21 @@ static int normalize_output_to_nv12(mc_session_t *s, const uint8_t *src, size_t 
     }
 
     /* Copy & normalize UV plane */
-    uint32_t uv_h = disp_h / 2U;
-    uint32_t uv_w_half = disp_w / 2U;
     if (s->out_cf == MC_CF_YUV420_PLANAR) {
         /* I420 (separate U and V planes) -> NV12 interleaved UV */
-        size_t u_stride = stride / 2U;
-        size_t u_plane_sz = u_stride * (slice_h / 2U);
+        uint64_t u_stride64 = (uint64_t)(stride / 2U);
+        uint64_t u_plane_sz64 = u_stride64 * (uint64_t)(slice_h / 2U);
+        uint64_t v_off64 = src_y_plane64 + u_plane_sz64;
+        uint64_t uv_row_end = (uint64_t)(cl / 2U) + (uint64_t)uv_w_half;
+        uint64_t v_span64 = (uint64_t)(ct / 2U + uv_h - 1U) * u_stride64 + uv_row_end;
+        if (u_stride64 < uv_row_end || v_off64 > (uint64_t)src_sz ||
+            v_span64 > (uint64_t)src_sz - v_off64) {
+            return -EIO;
+        }
+        size_t u_stride = (size_t)u_stride64;
+        size_t u_plane_sz = (size_t)u_plane_sz64;
         const uint8_t *src_u = src + src_y_plane;
         const uint8_t *src_v = src_u + u_plane_sz;
-        if ((size_t)(src_v - src) + u_stride * (ct / 2U + uv_h) > src_sz) return -EIO;
         for (uint32_t y = 0; y < uv_h; y++) {
             const uint8_t *ru = src_u + (size_t)(ct / 2U + y) * u_stride + (cl / 2U);
             const uint8_t *rv = src_v + (size_t)(ct / 2U + y) * u_stride + (cl / 2U);
@@ -475,11 +498,12 @@ static void mc_decode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_
         }
         if (oidx >= 0) {
             if (bi.flags & MC_FLAG_END_OF_STREAM) rep->flags |= UGPU_MC_FLAG_EOS;
-            if (bi.size > 0) {
+            if (bi.size > 0 && bi.offset >= 0) {
                 size_t obsz = 0;
                 uint8_t *obuf = g_mc_api.getOutputBuffer(s->codec, (size_t)oidx, &obsz);
-                if (obuf && (size_t)bi.offset + (size_t)bi.size <= obsz) {
-                    int nrc = normalize_output_to_nv12(s, obuf + bi.offset, (size_t)bi.size, rep);
+                if (obuf && (uint64_t)bi.offset <= (uint64_t)obsz &&
+                    (uint64_t)bi.size <= (uint64_t)obsz - (uint64_t)bi.offset) {
+                    int nrc = normalize_output_to_nv12(s, obuf + (size_t)bi.offset, (size_t)bi.size, rep);
                     if (nrc != 0) rep->status = nrc;
                     rep->pts_us = bi.presentationTimeUs;
                 }
@@ -497,6 +521,7 @@ static void mc_decode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_
 static void mc_encode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_encode_rep_t *rep) {
     uint64_t deadline = ugpu_now_ns() + (uint64_t)(timeout_ms ? timeout_ms : 10U) * 1000000ULL;
     size_t written = 0;
+    int has_frame_data = 0;
     for (;;) {
         uint64_t now = ugpu_now_ns();
         int64_t rem_us = (now < deadline) ? (int64_t)((deadline - now) / 1000ULL) : 0;
@@ -508,31 +533,43 @@ static void mc_encode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_
             continue;
         }
         if (oidx >= 0) {
+            int is_pure_csd = ((bi.flags & MC_FLAG_CODEC_CONFIG) != 0U) &&
+                              ((bi.flags & MC_FLAG_KEY_FRAME) == 0U);
             if (bi.flags & MC_FLAG_END_OF_STREAM) rep->flags |= UGPU_MC_FLAG_EOS;
-            if (bi.flags & MC_FLAG_CODEC_CONFIG)  rep->flags |= UGPU_MC_FLAG_CSD;
-            if (bi.flags & MC_FLAG_KEY_FRAME)     rep->flags |= UGPU_MC_FLAG_KEYFRAME;
-            if (bi.size > 0) {
+            if (is_pure_csd)                      rep->flags |= UGPU_MC_FLAG_CSD;
+            if (bi.size > 0 && bi.offset >= 0 && s->out_map && s->out_map != MAP_FAILED) {
                 size_t obsz = 0;
                 uint8_t *obuf = g_mc_api.getOutputBuffer(s->codec, (size_t)oidx, &obsz);
-                if (obuf && (size_t)bi.offset + (size_t)bi.size <= obsz &&
-                    written + (size_t)bi.size <= s->out_size) {
-                    memcpy((uint8_t *)s->out_map + written, obuf + bi.offset, (size_t)bi.size);
+                if (obuf && (uint64_t)bi.offset <= (uint64_t)obsz &&
+                    (uint64_t)bi.size <= (uint64_t)obsz - (uint64_t)bi.offset &&
+                    written <= s->out_size &&
+                    (uint64_t)bi.size <= (uint64_t)(s->out_size - written)) {
+                    memcpy((uint8_t *)s->out_map + written, obuf + (size_t)bi.offset, (size_t)bi.size);
                     written += (size_t)bi.size;
                     rep->has_packet = 1;
                     rep->out_size = (uint32_t)written;
                     rep->pts_us = bi.presentationTimeUs;
+                    if (bi.flags & MC_FLAG_KEY_FRAME) rep->flags |= UGPU_MC_FLAG_KEYFRAME;
+                    if (!is_pure_csd) has_frame_data = 1;
                 }
             }
             g_mc_api.releaseOutputBuffer(s->codec, (size_t)oidx, false);
-            /* If we just received CSD (SPS/PPS), immediately try to coalesce the following IDR frame
-             * into one complete Annex-B access unit if it arrives within the remaining budget! */
-            if ((bi.flags & MC_FLAG_CODEC_CONFIG) && !(bi.flags & MC_FLAG_END_OF_STREAM)) {
+            /* If we just received pure CSD (SPS/PPS), immediately try to coalesce the following IDR frame
+             * into one complete Annex-B access unit if it arrives within the remaining budget. */
+            if (is_pure_csd && !(bi.flags & MC_FLAG_END_OF_STREAM)) {
                 continue;
             }
-            if (rep->has_packet || (bi.flags & MC_FLAG_END_OF_STREAM)) return;
+            if (rep->has_packet || (bi.flags & MC_FLAG_END_OF_STREAM)) {
+                /* Only keep UGPU_MC_FLAG_CSD when returning a pure CSD packet without frame data. */
+                if (has_frame_data) rep->flags &= ~UGPU_MC_FLAG_CSD;
+                return;
+            }
             continue;
         }
-        if (ugpu_now_ns() >= deadline) return;
+        if (ugpu_now_ns() >= deadline) {
+            if (has_frame_data) rep->flags &= ~UGPU_MC_FLAG_CSD;
+            return;
+        }
     }
 }
 
@@ -540,7 +577,7 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     ugpu_mc_create_rep_t rep;
     memset(&rep, 0, sizeof(rep));
     rep.status = -EINVAL;
-    if (plen < sizeof(ugpu_mc_create_req_t)) {
+    if (owner_conn == 0ULL || plen < sizeof(ugpu_mc_create_req_t)) {
         ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
         return;
     }
@@ -548,7 +585,7 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     memcpy(&req, payload, sizeof(req));
     const char *mime = codec_id_to_mime(req.codec_id);
     if (!mime || req.width < 16 || req.height < 16 || req.width > 4096 || req.height > 4096 ||
-        req.csd_size > 4096U || sizeof(req) + req.csd_size > plen) {
+        req.csd_size > 4096U || (uint64_t)sizeof(req) + (uint64_t)req.csd_size > (uint64_t)plen) {
         ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
         return;
     }
@@ -572,6 +609,7 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     }
     memset(s, 0, sizeof(*s));
     s->used = 1;
+    if (g_mc_next_id == 0U) g_mc_next_id = 1U;
     s->id = g_mc_next_id++;
     s->owner_conn = owner_conn;
     s->codec_id = req.codec_id;
@@ -757,7 +795,7 @@ static void handle_mc_decode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         ugpu_host_reply(r, -ENOENT, &rep, sizeof(rep), NULL, 0);
         return;
     }
-    if (req.in_size > s->in_size) {
+    if (!s->in_map || s->in_map == MAP_FAILED || req.in_size > s->in_size) {
         pthread_mutex_unlock(&s->mtx);
         rep.status = -EINVAL;
         ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
@@ -765,9 +803,13 @@ static void handle_mc_decode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     }
 
     rep.status = 0;
+    /* Safety guard: a packet flagged with both CSD and KEYFRAME carries an IDR access unit
+     * (e.g. coalesced SPS/PPS+IDR); never pass MC_FLAG_CODEC_CONFIG or skip output polling for it. */
+    int is_pure_csd = ((req.flags & UGPU_MC_FLAG_CSD) != 0U) &&
+                      ((req.flags & (UGPU_MC_FLAG_KEYFRAME | UGPU_MC_FLAG_EOS | UGPU_MC_FLAG_DRAIN)) == 0U);
     uint32_t mc_fl = 0;
     if (req.flags & UGPU_MC_FLAG_KEYFRAME) mc_fl |= MC_FLAG_KEY_FRAME;
-    if (req.flags & UGPU_MC_FLAG_CSD)      mc_fl |= MC_FLAG_CODEC_CONFIG;
+    if (is_pure_csd)                       mc_fl |= MC_FLAG_CODEC_CONFIG;
     if (req.flags & UGPU_MC_FLAG_EOS)      mc_fl |= MC_FLAG_END_OF_STREAM;
 
     /* Submit input packet (pump output if input queue is full to prevent pipeline deadlock) */
@@ -790,7 +832,7 @@ static void handle_mc_decode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     }
     if (!queued && rep.status == 0) rep.status = -EAGAIN;
 
-    if (rep.status == 0 && !rep.has_frame && !(req.flags & UGPU_MC_FLAG_CSD)) {
+    if (rep.status == 0 && !rep.has_frame && !is_pure_csd) {
         uint32_t to = req.timeout_ms ? req.timeout_ms : ((req.flags & (UGPU_MC_FLAG_DRAIN | UGPU_MC_FLAG_EOS)) ? 40U : 8U);
         mc_decode_poll_locked(s, to, &rep);
     }
@@ -822,6 +864,49 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         return;
     }
 
+    int is_eos = (req.flags & UGPU_MC_FLAG_EOS) ? 1 : 0;
+    uint32_t gw = 0, gh = 0, gstr = 0, guv = 0;
+    if (!is_eos) {
+        if (req.width > 16384U || req.height > 16384U) {
+            pthread_mutex_unlock(&s->mtx);
+            rep.status = -EINVAL;
+            ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
+            return;
+        }
+        gw = req.width ? req.width : s->width;
+        gh = req.height ? req.height : s->height;
+        if (gw > s->width) gw = s->width;
+        if (gh > s->height) gh = s->height;
+        /* NV12 4:2:0 encoding requires at least 2 rows so chroma height (gh / 2) >= 1. */
+        if (gw == 0U || gh < 2U || gw > 16384U || gh > 16384U) {
+            pthread_mutex_unlock(&s->mtx);
+            rep.status = -EINVAL;
+            ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
+            return;
+        }
+        gstr = req.stride ? req.stride : gw;
+        if (gstr < gw) {
+            pthread_mutex_unlock(&s->mtx);
+            rep.status = -EINVAL;
+            ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
+            return;
+        }
+        uint64_t y_span = (uint64_t)(gh - 1U) * (uint64_t)gstr + (uint64_t)gw;
+        uint64_t guv64 = req.uv_offset ? (uint64_t)req.uv_offset : ((uint64_t)gstr * (uint64_t)gh);
+        uint64_t uv_h = (uint64_t)(gh / 2U);
+        uint64_t uv_span = (uv_h - 1ULL) * (uint64_t)gstr + (uint64_t)gw;
+        if (!s->in_map || s->in_map == MAP_FAILED ||
+            y_span > (uint64_t)s->in_size ||
+            guv64 > (uint64_t)s->in_size ||
+            uv_span > (uint64_t)s->in_size - guv64) {
+            pthread_mutex_unlock(&s->mtx);
+            rep.status = -EINVAL;
+            ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
+            return;
+        }
+        guv = (uint32_t)guv64;
+    }
+
     rep.status = 0;
     if ((req.flags & UGPU_MC_FLAG_KEYFRAME) && g_mc_api.setParameters) {
         AMediaFormat *pf = g_mc_api.fmt_new();
@@ -832,7 +917,6 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         }
     }
 
-    int is_eos = (req.flags & UGPU_MC_FLAG_EOS) ? 1 : 0;
     int queued = 0;
     for (int attempt = 0; attempt < 20 && !queued; attempt++) {
         ssize_t idx = g_mc_api.dequeueInputBuffer(s->codec, 15000);
@@ -844,17 +928,34 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
             } else {
                 size_t bsz = 0;
                 uint8_t *ibuf = g_mc_api.getInputBuffer(s->codec, (size_t)idx, &bsz);
-                uint32_t gw = req.width ? req.width : s->width;
-                uint32_t gh = req.height ? req.height : s->height;
-                if (gw > s->width) gw = s->width;
-                if (gh > s->height) gh = s->height;
-                uint32_t gstr = req.stride ? req.stride : gw;
-                uint32_t guv  = req.uv_offset ? req.uv_offset : (gstr * gh);
-                uint32_t dstr = (uint32_t)s->in_stride;
-                uint32_t dsh  = (uint32_t)s->in_slice_h;
-                size_t total_dst = (size_t)dstr * (size_t)dsh * 3U / 2U;
+                uint32_t dstr = (s->in_stride > 0) ? (uint32_t)s->in_stride : 0U;
+                uint32_t dsh  = (s->in_slice_h > 0) ? (uint32_t)s->in_slice_h : 0U;
+                uint64_t uv_h = (uint64_t)(gh / 2U);
+                uint64_t dst_y_plane = (uint64_t)dstr * (uint64_t)dsh;
+                uint64_t total_dst64 = dst_y_plane + (dst_y_plane / 2ULL);
+                uint64_t dst_y_span = (uint64_t)(gh - 1U) * (uint64_t)dstr + (uint64_t)gw;
+                uint64_t dst_uv_end = 0ULL;
+                int dst_ok = (ibuf != NULL && dstr >= gw && dsh >= gh &&
+                              dst_y_span <= (uint64_t)bsz && total_dst64 <= (uint64_t)bsz);
+                if (dst_ok) {
+                    if (s->in_cf == MC_CF_YUV420_PLANAR) {
+                        uint64_t u_str = (uint64_t)(dstr / 2U);
+                        uint64_t u_sh  = (uint64_t)(dsh / 2U);
+                        if (u_str < (uint64_t)(gw / 2U) || u_sh < uv_h) {
+                            dst_ok = 0;
+                        } else {
+                            uint64_t dv_off = dst_y_plane + u_str * u_sh;
+                            dst_uv_end = dv_off + (uv_h - 1ULL) * u_str + (uint64_t)(gw / 2U);
+                            if (dst_uv_end > (uint64_t)bsz) dst_ok = 0;
+                        }
+                    } else {
+                        dst_uv_end = dst_y_plane + (uv_h - 1ULL) * (uint64_t)dstr + (uint64_t)gw;
+                        if (dst_uv_end > (uint64_t)bsz) dst_ok = 0;
+                    }
+                }
+                size_t total_dst = (size_t)(dst_uv_end > total_dst64 ? dst_uv_end : total_dst64);
 
-                if (!ibuf || total_dst > bsz || (size_t)guv + (size_t)gstr * (gh / 2U) > s->in_size) {
+                if (!dst_ok || total_dst > bsz) {
                     rep.status = -EINVAL;
                     (void)g_mc_api.queueInputBuffer(s->codec, (size_t)idx, 0, 0, 0, 0);
                 } else {
@@ -864,7 +965,7 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
                         memcpy(ibuf + (size_t)y * dstr, src_y + (size_t)y * gstr, gw);
                     }
                     if (s->in_cf == MC_CF_YUV420_PLANAR) {
-                        uint8_t *du = ibuf + (size_t)dstr * dsh;
+                        uint8_t *du = ibuf + (size_t)dst_y_plane;
                         uint8_t *dv = du + (size_t)(dstr / 2U) * (dsh / 2U);
                         for (uint32_t y = 0; y < gh / 2U; y++) {
                             const uint8_t *ruv = src_uv + (size_t)y * gstr;
@@ -876,7 +977,7 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
                             }
                         }
                     } else {
-                        uint8_t *duv = ibuf + (size_t)dstr * dsh;
+                        uint8_t *duv = ibuf + (size_t)dst_y_plane;
                         for (uint32_t y = 0; y < gh / 2U; y++) {
                             memcpy(duv + (size_t)y * dstr, src_uv + (size_t)y * gstr, gw);
                         }

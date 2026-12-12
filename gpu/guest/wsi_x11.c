@@ -727,16 +727,26 @@ void wsi_x11_set_slots(wsi_surface_t *ws, uint32_t w, uint32_t h,
 static int x11_clamp_damage(const wsi_surface_t *ws, const wsi_rect_t *in_rects, int in_n,
                             wsi_rect_t *out_rects) {
     int n = 0;
-    if (in_rects && in_n > 0 && in_n <= UGPU_WSI_MAX_DAMAGE_RECTS) {
+    int32_t sw = (ws->width > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)ws->width;
+    int32_t sh = (ws->height > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)ws->height;
+    if (in_rects && in_n > 0 && in_n <= UGPU_WSI_MAX_DAMAGE_RECTS && sw > 0 && sh > 0) {
         for (int i = 0; i < in_n; i++) {
             int32_t rx = in_rects[i].x, ry = in_rects[i].y;
             int32_t rw = in_rects[i].w, rh = in_rects[i].h;
             if (rw <= 0 || rh <= 0) continue;
-            if (rx < 0) { rw += rx; rx = 0; }
-            if (ry < 0) { rh += ry; ry = 0; }
-            if (rx >= (int32_t)ws->width || ry >= (int32_t)ws->height) continue;
-            if (rx + rw > (int32_t)ws->width) rw = (int32_t)ws->width - rx;
-            if (ry + rh > (int32_t)ws->height) rh = (int32_t)ws->height - ry;
+            if (rx < 0) {
+                if (rx <= -rw) continue;
+                rw += rx;
+                rx = 0;
+            }
+            if (ry < 0) {
+                if (ry <= -rh) continue;
+                rh += ry;
+                ry = 0;
+            }
+            if (rx >= sw || ry >= sh) continue;
+            if (rw > sw - rx) rw = sw - rx;
+            if (rh > sh - ry) rh = sh - ry;
             if (rw > 0 && rh > 0) {
                 out_rects[n].x = rx;
                 out_rects[n].y = ry;
@@ -749,8 +759,8 @@ static int x11_clamp_damage(const wsi_surface_t *ws, const wsi_rect_t *in_rects,
     if (n == 0) {
         out_rects[0].x = 0;
         out_rects[0].y = 0;
-        out_rects[0].w = (int32_t)ws->width;
-        out_rects[0].h = (int32_t)ws->height;
+        out_rects[0].w = sw;
+        out_rects[0].h = sh;
         n = 1;
     }
     return n;

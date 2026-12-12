@@ -2,6 +2,19 @@
 
 All notable releases and engine milestones of **uProot** are summarized below.
 
+## v0.3.4 — `proot-distro` Compatibility, Core Fixes & Adreno 610 GPU Verification (`2026-12-12`)
+
+### Container & Distro Compatibility
+- **Fixed `proot-distro` `.l2s` symlinks (`#3`, `#5`):** Containers booted with `--from-proot-distro` now resolve host-prefixed link2symlink files and shells cleanly (direct and OverlayFS) while preserving logical `/proc/self/exe` paths.
+- **Core Linux & container fixes:** Improved compatibility for `setpriv`, `capsh`, `/dev/shm` permissions, non-root Unix sockets, `/dev/full`, POSIX ACL responses, `/proc` isolation, signal safety, and OverlayFS/dynamic mounts.
+- **`uproot-distro 0.3.4`:** Added `--minimal` / `--complete` repository profiles, safer archive extraction and input validation, cleaner `umask` / `DISPLAY` defaults, and improved `proot-distro` container discovery.
+
+### Experimental Modular GPU Sidecar (`--gpu`)
+- **Cross-GPU verification:** Verified on physical **Qualcomm Adreno 610 (Snapdragon 680)** alongside **ARM Mali (`Mali-G52 MC2`, `Mali-G76 MP12`)** — OpenGL ES 3.2, Vulkan 1.1, VirGL (`--gpu=drm`), and hardware video (`AMediaCodec` / VA-API) for Bionic and `musl`. Other GPUs remain untested.
+- **Stability & safety fixes:** Fixed Vulkan descriptor layout lifetime on Adreno drivers, MediaCodec H.264/HEVC keyframe flags, multi-thread EGL synchronization, cross-GPU GLES extension filtering, and IPC ring/socket hardening.
+
+---
+
 ## v0.3.3 — Core Wave 1–3, Modular Experimental GPU Sidecar & Community Fix (`2026-12-09`)
 
 > **Release Note & Current Focus:** Many core runtime edge cases are still unfinished because recent development prioritized bringing up the hardware GPU stack first. By design, the GPU layer (`gpu/`) is kept **strictly modular and decoupled** from the freestanding core runtime (`src/`), distributed as an optional separate prebuilt bundle (`uproot-gpu-android-aarch64.tar.gz`) so core-only users remain unaffected while core edge-case fixes and GPU work evolve independently.

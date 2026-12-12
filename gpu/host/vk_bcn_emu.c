@@ -350,25 +350,33 @@ void uvk_bcn_clamp_image_copy(
     for (uint32_t i = 0; i < count; i++) {
         VkImageCopy *r = &out_regs[i];
         if (si) {
-            uint32_t mw = (si->width >> r->srcSubresource.mipLevel); if (!mw) mw = 1U;
-            uint32_t mh = (si->height >> r->srcSubresource.mipLevel); if (!mh) mh = 1U;
-            uint32_t md = (si->depth >> r->srcSubresource.mipLevel); if (!md) md = 1U;
-            if ((uint32_t)r->srcOffset.x < mw && (uint32_t)r->srcOffset.x + r->extent.width > mw)
+            uint32_t smip = r->srcSubresource.mipLevel;
+            uint32_t mw = (smip < 32U) ? (si->width >> smip) : 0U;  if (!mw) mw = 1U;
+            uint32_t mh = (smip < 32U) ? (si->height >> smip) : 0U; if (!mh) mh = 1U;
+            uint32_t md = (smip < 32U) ? (si->depth >> smip) : 0U;  if (!md) md = 1U;
+            if (r->srcOffset.x >= 0 && (uint32_t)r->srcOffset.x < mw &&
+                r->extent.width > mw - (uint32_t)r->srcOffset.x)
                 r->extent.width = mw - (uint32_t)r->srcOffset.x;
-            if ((uint32_t)r->srcOffset.y < mh && (uint32_t)r->srcOffset.y + r->extent.height > mh)
+            if (r->srcOffset.y >= 0 && (uint32_t)r->srcOffset.y < mh &&
+                r->extent.height > mh - (uint32_t)r->srcOffset.y)
                 r->extent.height = mh - (uint32_t)r->srcOffset.y;
-            if ((uint32_t)r->srcOffset.z < md && (uint32_t)r->srcOffset.z + r->extent.depth > md)
+            if (r->srcOffset.z >= 0 && (uint32_t)r->srcOffset.z < md &&
+                r->extent.depth > md - (uint32_t)r->srcOffset.z)
                 r->extent.depth = md - (uint32_t)r->srcOffset.z;
         }
         if (di) {
-            uint32_t mw = (di->width >> r->dstSubresource.mipLevel); if (!mw) mw = 1U;
-            uint32_t mh = (di->height >> r->dstSubresource.mipLevel); if (!mh) mh = 1U;
-            uint32_t md = (di->depth >> r->dstSubresource.mipLevel); if (!md) md = 1U;
-            if ((uint32_t)r->dstOffset.x < mw && (uint32_t)r->dstOffset.x + r->extent.width > mw)
+            uint32_t dmip = r->dstSubresource.mipLevel;
+            uint32_t mw = (dmip < 32U) ? (di->width >> dmip) : 0U;  if (!mw) mw = 1U;
+            uint32_t mh = (dmip < 32U) ? (di->height >> dmip) : 0U; if (!mh) mh = 1U;
+            uint32_t md = (dmip < 32U) ? (di->depth >> dmip) : 0U;  if (!md) md = 1U;
+            if (r->dstOffset.x >= 0 && (uint32_t)r->dstOffset.x < mw &&
+                r->extent.width > mw - (uint32_t)r->dstOffset.x)
                 r->extent.width = mw - (uint32_t)r->dstOffset.x;
-            if ((uint32_t)r->dstOffset.y < mh && (uint32_t)r->dstOffset.y + r->extent.height > mh)
+            if (r->dstOffset.y >= 0 && (uint32_t)r->dstOffset.y < mh &&
+                r->extent.height > mh - (uint32_t)r->dstOffset.y)
                 r->extent.height = mh - (uint32_t)r->dstOffset.y;
-            if ((uint32_t)r->dstOffset.z < md && (uint32_t)r->dstOffset.z + r->extent.depth > md)
+            if (r->dstOffset.z >= 0 && (uint32_t)r->dstOffset.z < md &&
+                r->extent.depth > md - (uint32_t)r->dstOffset.z)
                 r->extent.depth = md - (uint32_t)r->dstOffset.z;
         }
     }
@@ -557,11 +565,11 @@ static VkImageView get_or_create_mip_view(uvk_bcn_ctx_t *ctx, uvk_bcn_img_t *img
 
 int uvk_bcn_record_copy_buf_to_img(
     uvk_bcn_ctx_t *ctx, VkCommandBuffer cb, uint32_t cb_id, uint32_t cmd_pool_id,
-    VkBuffer src_buf, uint32_t dst_img_id, VkImageLayout dst_layout,
+    VkBuffer src_buf, uint64_t src_buf_size, uint32_t dst_img_id, VkImageLayout dst_layout,
     uint32_t region_count, const VkBufferImageCopy *regions) {
     uvk_bcn_img_t *img = find_img(ctx, dst_img_id);
     if (!img) return 0;
-    if (!cb || !src_buf || !regions || region_count == 0) return 1;
+    if (!cb || !src_buf || src_buf_size == 0ULL || !regions || region_count == 0) return 1;
 
     uint32_t mode_flags = 0U;
     int pidx = bcn_pipe_index(img->orig_fmt, &mode_flags);
@@ -601,20 +609,60 @@ int uvk_bcn_record_copy_buf_to_img(
                          ? (uint32_t)(reg->imageOffset.z > 0 ? reg->imageOffset.z : 0)
                          : reg->imageSubresource.baseArrayLayer;
 
+        /* Overflow-safe subtraction clamping on X, Y, and Z/layers */
+        if (dst_x >= mip_w || dst_y >= mip_h) continue;
         uint32_t ext_w = reg->imageExtent.width;
         uint32_t ext_h = reg->imageExtent.height;
-        if (dst_x >= mip_w || dst_y >= mip_h) continue;
-        if (dst_x + ext_w > mip_w) ext_w = mip_w - dst_x;
-        if (dst_y + ext_h > mip_h) ext_h = mip_h - dst_y;
+        if (ext_w > mip_w - dst_x) ext_w = mip_w - dst_x;
+        if (ext_h > mip_h - dst_y) ext_h = mip_h - dst_y;
 
         uint32_t layers = (img->image_type == VK_IMAGE_TYPE_3D)
                           ? reg->imageExtent.depth
                           : reg->imageSubresource.layerCount;
         uint32_t max_z = (img->image_type == VK_IMAGE_TYPE_3D) ? mip_d : img->array_layers;
-        if (layers == VK_REMAINING_ARRAY_LAYERS || dst_z + layers > max_z) {
-            layers = (dst_z < max_z) ? (max_z - dst_z) : 0U;
+        if (dst_z >= max_z) continue;
+        if (layers == VK_REMAINING_ARRAY_LAYERS || layers > max_z - dst_z) {
+            layers = max_z - dst_z;
         }
         if (ext_w == 0 || ext_h == 0 || layers == 0) continue;
+
+        /* Overflow-safe 64-bit block/byte math and strict VkBuffer range validation
+         * performed BEFORE allocating descriptors or recording image layout barriers. */
+        uint64_t row_texels = reg->bufferRowLength ? (uint64_t)reg->bufferRowLength : (uint64_t)ext_w;
+        uint64_t img_texels = reg->bufferImageHeight ? (uint64_t)reg->bufferImageHeight : (uint64_t)ext_h;
+        uint64_t row_blocks64 = (row_texels + 3ULL) >> 2;
+        if (row_blocks64 == 0ULL) row_blocks64 = 1ULL;
+        uint64_t col_blocks64 = (img_texels + 3ULL) >> 2;
+        if (col_blocks64 == 0ULL) col_blocks64 = 1ULL;
+        if (row_blocks64 > UINT32_MAX || col_blocks64 > UINT32_MAX) continue;
+        if (row_blocks64 > UINT32_MAX / col_blocks64) continue;
+        uint64_t slice_blocks64 = row_blocks64 * col_blocks64;
+
+        uint64_t ext_bx = ((uint64_t)ext_w + 3ULL) >> 2; if (!ext_bx) ext_bx = 1ULL;
+        uint64_t ext_by = ((uint64_t)ext_h + 3ULL) >> 2; if (!ext_by) ext_by = 1ULL;
+
+        uint64_t layers_m1 = (uint64_t)(layers - 1U);
+        if (layers_m1 > 0ULL && slice_blocks64 > UINT64_MAX / layers_m1) continue;
+        uint64_t t_layers = layers_m1 * slice_blocks64;
+        uint64_t ext_by_m1 = ext_by - 1ULL;
+        if (ext_by_m1 > 0ULL && row_blocks64 > UINT64_MAX / ext_by_m1) continue;
+        uint64_t t_rows = ext_by_m1 * row_blocks64;
+        if (t_layers > UINT64_MAX - t_rows) continue;
+        uint64_t needed_blocks = t_layers + t_rows;
+        if (needed_blocks > UINT64_MAX - ext_bx) continue;
+        needed_blocks += ext_bx;
+
+        if (needed_blocks > UINT64_MAX / (uint64_t)blk_bytes) continue;
+        uint64_t data_bytes = needed_blocks * (uint64_t)blk_bytes;
+
+        uint64_t aligned_off = reg->bufferOffset & ~(align - 1ULL);
+        uint64_t byte_rem = reg->bufferOffset - aligned_off;
+        if (byte_rem > UINT64_MAX - data_bytes) continue;
+        uint64_t range = byte_rem + data_bytes;
+
+        if (aligned_off > src_buf_size || range == 0ULL || range > src_buf_size - aligned_off) {
+            continue;
+        }
 
         VkImageView iv = get_or_create_mip_view(ctx, img, mip);
         if (!iv) continue;
@@ -642,22 +690,6 @@ int uvk_bcn_record_copy_buf_to_img(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 0, NULL, 0, NULL, 1, &ib_pre);
 
-        uint32_t row_texels = reg->bufferRowLength ? reg->bufferRowLength : reg->imageExtent.width;
-        uint32_t img_texels = reg->bufferImageHeight ? reg->bufferImageHeight : reg->imageExtent.height;
-        uint32_t row_blocks = (row_texels + 3U) >> 2; if (!row_blocks) row_blocks = 1U;
-        uint32_t col_blocks = (img_texels + 3U) >> 2; if (!col_blocks) col_blocks = 1U;
-        uint32_t slice_blocks = row_blocks * col_blocks;
-
-        uint32_t ext_bx = (ext_w + 3U) >> 2; if (!ext_bx) ext_bx = 1U;
-        uint32_t ext_by = (ext_h + 3U) >> 2; if (!ext_by) ext_by = 1U;
-        uint64_t needed_blocks = (uint64_t)(layers - 1U) * (uint64_t)slice_blocks +
-                                 (uint64_t)(ext_by - 1U) * (uint64_t)row_blocks +
-                                 (uint64_t)ext_bx;
-
-        uint64_t aligned_off = reg->bufferOffset & ~(align - 1ULL);
-        uint64_t byte_rem = reg->bufferOffset - aligned_off;
-        uint64_t range = byte_rem + needed_blocks * (uint64_t)blk_bytes;
-
         VkDescriptorBufferInfo dbi = { src_buf, aligned_off, range };
         VkDescriptorImageInfo dii = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL };
         VkWriteDescriptorSet ws[2];
@@ -678,8 +710,8 @@ int uvk_bcn_record_copy_buf_to_img(
 
         uvk_bcn_pc_t pc;
         pc.src_u32_offset = (uint32_t)(byte_rem >> 2);
-        pc.row_blocks     = row_blocks;
-        pc.slice_blocks   = slice_blocks;
+        pc.row_blocks     = (uint32_t)row_blocks64;
+        pc.slice_blocks   = (uint32_t)slice_blocks64;
         pc.dst_x          = dst_x;
         pc.dst_y          = dst_y;
         pc.dst_z          = dst_z;
@@ -689,7 +721,9 @@ int uvk_bcn_record_copy_buf_to_img(
 
         ctx->fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_layout, 0, 1, &ds, 0, NULL);
         ctx->fn.vkCmdPushConstants(cb, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        ctx->fn.vkCmdDispatch(cb, (ext_w + 7U) >> 3, (ext_h + 7U) >> 3, layers);
+        uint32_t gx = (uint32_t)(((uint64_t)ext_w + 7ULL) >> 3);
+        uint32_t gy = (uint32_t)(((uint64_t)ext_h + 7ULL) >> 3);
+        ctx->fn.vkCmdDispatch(cb, gx, gy, layers);
 
         VkImageMemoryBarrier ib_post = ib_pre;
         ib_post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

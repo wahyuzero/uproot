@@ -28,6 +28,28 @@
 #define MSG_NOSIGNAL 0x4000
 #endif
 
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC       0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS       1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS       1034
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL       0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK     0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW       0x0004
+#endif
+
 static inline void ugpu_cpu_relax(void) {
 #if defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
@@ -68,10 +90,23 @@ uint64_t ugpu_spin_ns(void) {
     return atomic_load_explicit(&cached_ns, memory_order_relaxed);
 }
 
+int ugpu_seal_memfd(int fd) {
+    if (fd < 0) return -1;
+    int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    return (fcntl(fd, F_ADD_SEALS, seals) == 0) ? 0 : -1;
+}
+
 int ugpu_create_memfd(const char *name, size_t size) {
     int fd = -1;
+    int allow_seal = 0;
 #ifdef __NR_memfd_create
-    fd = (int)syscall(__NR_memfd_create, name ? name : "uproot_gpu", 1U /* MFD_CLOEXEC */);
+    fd = (int)syscall(__NR_memfd_create, name ? name : "uproot_gpu",
+                      MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd >= 0) {
+        allow_seal = 1;
+    } else if (errno == EINVAL) {
+        fd = (int)syscall(__NR_memfd_create, name ? name : "uproot_gpu", MFD_CLOEXEC);
+    }
 #endif
     if (fd < 0 && (errno == ENOSYS || errno == EPERM || errno == EINVAL)) {
         /* Fallback for Linux < 3.17 or restricted memfd */
@@ -86,9 +121,14 @@ int ugpu_create_memfd(const char *name, size_t size) {
         }
     }
     if (fd < 0) return -1;
-    if (size > 0 && ftruncate(fd, (off_t)size) != 0) {
-        close(fd);
-        return -1;
+    if (size > 0) {
+        if (ftruncate(fd, (off_t)size) != 0) {
+            close(fd);
+            return -1;
+        }
+        if (allow_seal) {
+            (void)ugpu_seal_memfd(fd);
+        }
     }
     return fd;
 }
@@ -158,9 +198,35 @@ int ugpu_send_fds(int sock_fd, const void *data, size_t len, const int *fds, int
     return 0;
 }
 
+static int ugpu_poll_readable(int fd, int timeout_ms) {
+    uint64_t deadline = ugpu_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    for (;;) {
+        uint64_t now = ugpu_now_ns();
+        if (now >= deadline) return -ETIMEDOUT;
+        int rem_ms = (int)((deadline - now + 999999ULL) / 1000000ULL);
+        if (rem_ms < 1) rem_ms = 1;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr > 0) {
+            if (pfd.revents & POLLIN) return 0;
+            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return -EPIPE;
+        } else if (pr == 0) {
+            return -ETIMEDOUT;
+        } else if (errno != EINTR) {
+            return -errno;
+        }
+    }
+}
+
 int ugpu_recv_fds(int sock_fd, void *data, size_t len, int *fds, int max_fds, int *out_nfds) {
     if (out_nfds) *out_nfds = 0;
     if (sock_fd < 0) return -1;
+
+    int pr = ugpu_poll_readable(sock_fd, 2000);
+    if (pr != 0) return pr;
 
     uint8_t dummy = 0;
     struct iovec iov;
@@ -201,6 +267,12 @@ int ugpu_recv_fds(int sock_fd, void *data, size_t len, int *fds, int max_fds, in
     size_t recvd = (size_t)n;
     uint8_t *p = (uint8_t *)iov.iov_base;
     while (recvd < iov.iov_len) {
+        int rpr = ugpu_poll_readable(sock_fd, 2000);
+        if (rpr != 0) {
+            for (int i = 0; i < got_fds; i++) close(fds[i]);
+            if (out_nfds) *out_nfds = 0;
+            return rpr;
+        }
         ssize_t r;
         do {
             r = recv(sock_fd, p + recvd, iov.iov_len - recvd, 0);
@@ -577,8 +649,14 @@ int ugpu_guest_call_sync(ugpu_ring_t *r, uint32_t opcode, uint32_t extra_flags,
     return st;
 }
 
-int ugpu_host_next_pkt(ugpu_ring_t *r, const uproot_gpu_pkt_t **out_pkt,
-                       const uint8_t **out_payload, uint32_t *out_next_head) {
+static int ugpu_host_next_pkt_core(ugpu_ring_t *r, const uproot_gpu_pkt_t **out_pkt,
+                                   uproot_gpu_pkt_t *out_hdr,
+                                   const uint8_t **out_payload, uint32_t *out_next_head) {
+    if (!r || !r->hdr || !r->c2h_buf ||
+        r->c2h_cap < (uint32_t)sizeof(uproot_gpu_pkt_t) * 2U ||
+        (r->c2h_cap & (r->c2h_cap - 1U)) != 0U) {
+        return -EPROTO;
+    }
     uint32_t mask = r->c2h_cap - 1U;
     for (;;) {
         uint32_t head = r->local_head;
@@ -629,23 +707,62 @@ int ugpu_host_next_pkt(ugpu_ring_t *r, const uproot_gpu_pkt_t **out_pkt,
             }
         }
 
+        /* Validate unread ring span and header alignment before reading shared memory */
+        uint32_t avail = tail - head;
+        if (avail < (uint32_t)sizeof(uproot_gpu_pkt_t) || avail > r->c2h_cap) {
+            return -EPROTO;
+        }
         uint32_t pos = head & mask;
+        if ((pos & 7U) != 0U || (uint64_t)pos + sizeof(uproot_gpu_pkt_t) > (uint64_t)r->c2h_cap) {
+            return -EPROTO;
+        }
+
+        /* Snapshot header fields once from shared memory to prevent TOCTOU double-fetch */
         const uproot_gpu_pkt_t *pkt = (const uproot_gpu_pkt_t *)(r->c2h_buf + pos);
-        uint32_t op = pkt->opcode_flags & UGPU_OP_MASK;
-        uint32_t plen = pkt->payload_len;
-        uint32_t step = (uint32_t)sizeof(uproot_gpu_pkt_t) + UGPU_ALIGN8(plen);
+        uint32_t op_flags = __atomic_load_n(&pkt->opcode_flags, __ATOMIC_RELAXED);
+        uint32_t plen     = __atomic_load_n(&pkt->payload_len,  __ATOMIC_RELAXED);
+
+        /* Overflow-safe 64-bit framing validation against ring capacity and unread bytes */
+        if ((uint64_t)plen > (uint64_t)r->c2h_cap - sizeof(uproot_gpu_pkt_t)) {
+            return -EPROTO;
+        }
+        uint64_t step64 = (uint64_t)sizeof(uproot_gpu_pkt_t) + (((uint64_t)plen + 7ULL) & ~7ULL);
+        if (step64 == 0ULL || step64 > (uint64_t)avail ||
+            (uint64_t)pos + step64 > (uint64_t)r->c2h_cap) {
+            return -EPROTO;
+        }
+        uint32_t step = (uint32_t)step64;
+        uint32_t op = op_flags & UGPU_OP_MASK;
 
         if (op == UGPU_OP_WRAP) {
+            /* Wrap sentinel must consume the exact tail remainder up to c2h_cap */
+            if ((uint64_t)pos + step64 != (uint64_t)r->c2h_cap) {
+                return -EPROTO;
+            }
             r->local_head = head + step;
             atomic_store_explicit(&r->hdr->c2h_head, r->local_head, memory_order_release);
             continue;
         }
 
         if (out_pkt) *out_pkt = pkt;
+        if (out_hdr) {
+            out_hdr->opcode_flags = op_flags;
+            out_hdr->payload_len  = plen;
+        }
         if (out_payload) *out_payload = (const uint8_t *)(pkt + 1);
         if (out_next_head) *out_next_head = head + step;
         return 1;
     }
+}
+
+int ugpu_host_next_pkt_snap(ugpu_ring_t *r, uproot_gpu_pkt_t *out_hdr,
+                            const uint8_t **out_payload, uint32_t *out_next_head) {
+    return ugpu_host_next_pkt_core(r, NULL, out_hdr, out_payload, out_next_head);
+}
+
+int ugpu_host_next_pkt(ugpu_ring_t *r, const uproot_gpu_pkt_t **out_pkt,
+                       const uint8_t **out_payload, uint32_t *out_next_head) {
+    return ugpu_host_next_pkt_core(r, out_pkt, NULL, out_payload, out_next_head);
 }
 
 void ugpu_host_consume(ugpu_ring_t *r, uint32_t next_head, int publish_now) {

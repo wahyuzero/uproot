@@ -176,7 +176,7 @@ _Static_assert(offsetof(u_shmid64_ds_t, shm_lpid) == 84, "shm_lpid offset");
 _Static_assert(offsetof(u_shmid64_ds_t, shm_nattch) == 88, "shm_nattch offset");
 
 #if defined(__x86_64__)
-/* Linux x86_64 <asm/sembuf.h>: sizeof = 104, sem_ctime @ 64, sem_nsems @ 80 (V2-R2-H-01). */
+/* Linux x86_64 <asm/sembuf.h>: sizeof = 104, sem_ctime @ 64, sem_nsems @ 80. */
 typedef struct {
     u_ipc64_perm_t sem_perm;    /* offset 0  */
     int64_t        sem_otime;   /* offset 48 */
@@ -323,7 +323,7 @@ static vshm_shm_table_t *volatile g_shm_tbl = NULL;
 static vshm_sem_table_t *volatile g_sem_tbl = NULL;
 
 /* =========================================================================
- * Signal-Safe, Fork-Safe, Cross-Process Locking (V2-M-02 + V2-R3-H-03)
+ * Signal-Safe, Fork-Safe, Cross-Process Locking
  * ========================================================================= */
 
 static inline int32_t vshm_to_vpid(int32_t host_pid) {
@@ -350,7 +350,7 @@ static int vshm_tid_is_dead(int32_t pid, int32_t tid) {
 }
 
 /* Single atomic 64-bit ((pid << 32) | tid) lock: fork() can NEVER see tid!=0 && pid==0,
- * and FUTEX_WAIT is NEVER invoked with expected value 0 (V2-R3-H-03). */
+ * and FUTEX_WAIT is NEVER invoked with expected value 0. */
 static void vshm_local_lock(uint64_t *saved_mask) {
     u_mask_async_signals(saved_mask);
     uint32_t my_tid = u_host_tid();
@@ -586,7 +586,7 @@ static __attribute__((noinline)) void *vshm_map_shared_table_locked(
         return NULL;
     }
 
-    /* Serialize concurrent cross-process table creation & magic init via kernel flock (V2-R3-H-03). */
+    /* Serialize concurrent cross-process table creation & magic init via kernel flock. */
     vshm_flock_retry((int)fd, U_LOCK_EX);
 
     uint8_t stbuf[160];
@@ -681,7 +681,7 @@ static __attribute__((noinline)) vshm_sem_table_t *vshm_ensure_sem_table(void) {
 }
 
 /* =========================================================================
- * SysV Shared Memory Emulation (V2-H-08)
+ * SysV Shared Memory Emulation
  * ========================================================================= */
 
 static vshm_seg_t *vshm_find_seg_locked(vshm_shm_table_t *tbl, int shmid) {
@@ -702,7 +702,7 @@ static vshm_seg_t *vshm_find_key_locked(vshm_shm_table_t *tbl, int32_t key) {
     return NULL;
 }
 
-/* Kernel-atomic fork/exec/exit attach probe (V2-H-08):
+/* Kernel-atomic fork/exec/exit attach probe:
  * Each shmat() holds a shared flock(LOCK_SH) on tdshm_<shmid>.bin (auto-duplicated
  * into forked children and auto-closed on execve/exit via O_CLOEXEC).
  * Testing flock(LOCK_EX | LOCK_NB) on a fresh open() returns -EAGAIN if ANY
@@ -1028,7 +1028,7 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
         return -U_EACCES;
     }
     seg_size = seg->size;
-    /* V2-H-08 TOCTOU fix: pin pid_att BEFORE releasing lock so concurrent IPC_RMID
+    /* TOCTOU fix: pin pid_att BEFORE releasing lock so concurrent IPC_RMID
      * cannot unlink backing file or clear seg->in_use during openat/mmap! */
     vshm_inc_pid_att_locked(tbl, (int)shmid, pid);
     u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
@@ -1049,7 +1049,7 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
     }
 
     /* Acquire shared flock(LOCK_SH) on backing fd so forked children keep segment pinned
-     * automatically in the kernel even if parent detaches or exits (V2-H-08)! */
+     * automatically in the kernel even if parent detaches or exits! */
     vshm_flock_retry((int)fd, U_LOCK_SH | U_LOCK_NB);
 
     size_t map_sz = (seg_size > 0ULL) ? (size_t)seg_size : pg;
@@ -1203,7 +1203,7 @@ long vshm_shmdt(long shmaddr) {
     return (ur < 0) ? ur : 0;
 }
 
-/* V2-R4-M-03: Protect active vshm lock_fds from guest close()/close_range()/dup2()/dup3(). */
+/* Protect active vshm lock_fds from guest close()/close_range()/dup2()/dup3(). */
 int vshm_is_lock_fd(int fd) {
     if (fd < 0 || !(g_state.cfg.flags & ULEXEC_FLAG_VSHM) || g_active_lock_fds == 0U) {
         return 0;
@@ -1249,7 +1249,7 @@ int vshm_collect_lock_fds(unsigned int first, unsigned int last,
     return count;
 }
 
-/* V2-R4-M-03: Called on chained execve (_TDOCKER_CHAIN=1) to clear stale
+/* Called on chained execve (_TDOCKER_CHAIN=1) to clear stale
  * tbl->pid_att[my_pid] entries when the previous process image called execve()
  * without shmdt() (kernel already unmapped SHM and closed O_CLOEXEC lock_fds). */
 void vshm_on_execve_cleanup(void) {
@@ -1536,7 +1536,7 @@ static void vshm_clear_undos_for_sem_locked(vshm_sem_table_t *tbl, int semid, in
     }
 }
 
-/* Sweep dead waiter threads (SIGKILLed during semop wait) so ncnt/zcnt never leak (V2-R3-M-03). */
+/* Sweep dead waiter threads (SIGKILLed during semop wait) so ncnt/zcnt never leak. */
 static void vshm_sweep_dead_waiters_locked(vshm_sem_table_t *tbl) {
     for (int i = 0; i < VSHM_MAX_WAITERS; i++) {
         if (!tbl->waiters[i].in_use) {
@@ -1999,7 +1999,7 @@ static __attribute__((noinline)) int vshm_semop_check_perm_locked(
                                set->mode, caller_euid, caller_egid, req_rwx);
 }
 
-/* Internal semtimedop core with 64-bit monotonic deadline support (V2-C-03 + V2-R3-H-02). */
+/* Internal semtimedop core with 64-bit monotonic deadline support. */
 static long vshm_semtimedop_core(long semid, long sops_ptr, long nsops,
                                  int has_timeout, int64_t rel_sec, int64_t rel_nsec) {
     if (semid <= 0 || nsops <= 0) {
@@ -2106,7 +2106,7 @@ static long vshm_semtimedop_core(long semid, long sops_ptr, long nsops,
             }
         }
 
-        /* V2-R3-H-02: Cumulative multi-op SEM_UNDO dry-run validation!
+        /* Cumulative multi-op SEM_UNDO dry-run validation!
          * Aggregate cumulative deltas per unique sem_num across the entire batch,
          * verify EVERY cumulative adj stays within [-SEMVMX, +SEMVMX], AND verify
          * total net new undo slots fit in tbl->undos[] BEFORE committing. */

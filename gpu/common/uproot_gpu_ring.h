@@ -39,8 +39,9 @@ typedef struct {
 int ugpu_send_fds(int sock_fd, const void *data, size_t len, const int *fds, int nfds);
 int ugpu_recv_fds(int sock_fd, void *data, size_t len, int *fds, int max_fds, int *out_nfds);
 
-/* Portable memfd creation (with unlink-tmp fallback for kernels < 3.17) */
+/* Portable memfd creation (with MFD_ALLOW_SEALING + unlink-tmp fallback for kernels < 3.17) */
 int ugpu_create_memfd(const char *name, size_t size);
+int ugpu_seal_memfd(int fd);
 
 /* Portable DMA-BUF / file FD byte-size query (lseek SEEK_END first for 4.14 ION!) */
 size_t ugpu_fd_size(int fd);
@@ -74,9 +75,11 @@ int ugpu_guest_send_async(ugpu_ring_t *r, uint32_t opcode, uint32_t extra_flags,
 int ugpu_ring_check_peer_dead(ugpu_ring_t *r);
 
 /* Host consumer API (C2H -> H2C) */
-/* Returns 1 if packet ready, 0 if peer disconnected / EOF, -1 on error */
+/* Returns 1 if packet ready, 0 if peer disconnected / EOF, -EPROTO on framing error, -1 on error */
 int  ugpu_host_next_pkt(ugpu_ring_t *r, const uproot_gpu_pkt_t **out_pkt,
                         const uint8_t **out_payload, uint32_t *out_next_head);
+int  ugpu_host_next_pkt_snap(ugpu_ring_t *r, uproot_gpu_pkt_t *out_hdr,
+                             const uint8_t **out_payload, uint32_t *out_next_head);
 void ugpu_host_consume(ugpu_ring_t *r, uint32_t next_head, int publish_now);
 int  ugpu_host_reply(ugpu_ring_t *r, int32_t status, const void *data, uint32_t len,
                      const int *fds, int nfds);

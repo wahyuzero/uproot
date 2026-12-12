@@ -7,6 +7,9 @@
 #define UPROOT_GPUD_H
 
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 /* Build-time API headers: Khronos EGL / OpenGL ES headers (Apache-2.0 / MIT);
  * actual host libraries (libEGL/libGLESv3/libandroid) are loaded via dlopen(). */
@@ -82,7 +85,7 @@ typedef struct {
     uint32_t          caps;
     int               force_memfd;
     int               verbose;
-    int               blit_present_state; /* 0=untested, 1=glBlitFramebuffer OK, -1=shader fallback */
+    _Atomic int       blit_present_state; /* 0=untested, 1=glBlitFramebuffer OK, -1=shader fallback */
     ugpu_caps_reply_t caps_reply;
 } ugpu_host_api_t;
 
@@ -98,10 +101,23 @@ typedef struct {
     GLuint       present_fbo;
 } ugpu_swap_slot_t;
 
+#define UGPU_DEF_GL_FBO 1U
+#define UGPU_DEF_GL_TEX 2U
+#define UGPU_DEF_GL_RB  3U
+#define UGPU_MAX_DEF_GL 16384U
+
+typedef struct {
+    uint8_t kind;
+    GLuint  id;
+} ugpu_def_gl_t;
+
 typedef struct {
     int              used;
     uint32_t         id;
     int32_t          owner_pid;
+    pthread_mutex_t *mtx;
+    uint32_t         refcnt;
+    int              destroying;
     uint32_t         width;
     uint32_t         height;
     uint32_t         depth_bits;
@@ -125,18 +141,25 @@ typedef struct {
 } ugpu_host_surf_t;
 
 typedef struct {
-    int        used;
-    uint32_t   id;
-    int32_t    owner_pid;
-    EGLContext egl_ctx;
-    EGLSurface dummy_pbuf;
-    int        client_major;
-    int        client_minor;
-    int        ver_probed;        /* 1 once actual promoted GLES major version has been probed */
-    int        ever_made_current;
-    int        discard_ext_state; /* 0=untested, 1=GL_EXT_discard_framebuffer OK, -1=unavailable */
-    GLuint     saved_draw_fbo;
-    GLuint     saved_read_fbo;
+    int            used;
+    uint32_t       id;
+    int32_t        owner_pid;
+    uint32_t       in_use;
+    int            destroying;
+    EGLContext     egl_ctx;
+    EGLSurface     dummy_pbuf;
+    int            client_major;
+    int            client_minor;
+    int            ver_probed;        /* 1 once actual promoted GLES major version has been probed */
+    int            ever_made_current;
+    int            discard_ext_state; /* 0=untested, 1=GL_EXT_discard_framebuffer OK, -1=unavailable */
+    GLuint         saved_draw_fbo;
+    GLuint         saved_read_fbo;
+
+    /* Deferred GLES object deletions queued when surfaces are destroyed/resized non-current */
+    ugpu_def_gl_t *def_gl;
+    uint32_t       def_gl_cnt;
+    uint32_t       def_gl_cap;
 
     /* Lazy-initialized per-context helper objects for Y-flip/swizzle present & client arrays */
     GLuint     present_prog;
@@ -150,20 +173,43 @@ typedef struct {
     size_t     scratch_vbo_cap;
     GLuint     scratch_ibo;
     size_t     scratch_ibo_cap;
+
+    /* Tracked GL pixel store state for bounds-checked ReadPixels / Tex*Image* */
+    int32_t    pack_align;
+    int32_t    pack_row_len;
+    int32_t    pack_skip_rows;
+    int32_t    pack_skip_pixels;
+    int32_t    unpack_align;
+    int32_t    unpack_row_len;
+    int32_t    unpack_skip_rows;
+    int32_t    unpack_skip_pixels;
+    int32_t    unpack_img_height;
+    int32_t    unpack_skip_images;
 } ugpu_host_ctx_t;
 
+typedef struct ugpu_host_thread ugpu_host_thread_t;
+
 typedef struct {
-    ugpu_ring_t ring;
-    uint32_t    thread_id;
-    int32_t     peer_pid;
-    uint32_t    cur_ctx_id;
-    uint32_t    cur_draw_surf_id;
-    uint32_t    cur_read_surf_id;
-    GLuint      guest_draw_fbo;
-    GLuint      guest_read_fbo;
-    GLuint      guest_vao;
-    int         gl_major;
-} ugpu_host_thread_t;
+    ugpu_host_thread_t *th;
+    ugpu_host_surf_t   *surf;
+    ugpu_host_surf_t   *surf2;
+    pthread_mutex_t    *held_mtx;
+} ugpu_surf_op_guard_t;
+
+struct ugpu_host_thread {
+    ugpu_ring_t          ring;
+    uint32_t             thread_id;
+    int32_t              peer_pid;
+    uint32_t             cur_ctx_id;
+    ugpu_host_ctx_t     *cur_ctx; /* Pinned via cur_ctx->in_use++ while bound on this thread */
+    uint32_t             cur_draw_surf_id;
+    uint32_t             cur_read_surf_id;
+    GLuint               guest_draw_fbo;
+    GLuint               guest_read_fbo;
+    GLuint               guest_vao;
+    int                  gl_major;
+    ugpu_surf_op_guard_t surf_guard; /* Heap-resident SIGBUS cleanup state (never stack-allocated) */
+};
 
 extern ugpu_host_api_t g_api;
 extern pthread_mutex_t g_reg_mtx;
@@ -179,7 +225,15 @@ int   ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flag
 GLuint ugpu_host_resolve_fbo(ugpu_host_thread_t *th, GLenum target, GLuint guest_fbo);
 int    ugpu_host_ensure_surf_gl(ugpu_host_thread_t *th, ugpu_host_surf_t *s);
 void   ugpu_host_destroy_surf_gl(ugpu_host_surf_t *s);
-int    ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
+void   ugpu_host_surf_extract_gl(ugpu_host_surf_t *s, ugpu_def_gl_t *out,
+                                 uint32_t *out_cnt, uint32_t *out_owner_ctx);
+void   ugpu_host_defer_gl_locked(uint32_t owner_ctx_id,
+                                 const ugpu_def_gl_t *items, uint32_t cnt);
+void   ugpu_host_delete_gl_items(const ugpu_def_gl_t *items, uint32_t cnt);
+void   ugpu_host_surf_release_locked(ugpu_host_thread_t *th, ugpu_host_surf_t *s);
+void   ugpu_host_surf_op_guard_cleanup_cb(void *arg);
+int    ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_ctx_t *ctx,
+                              ugpu_host_surf_t *s,
                               int flip_y, int want_fence, int *out_fence_fd);
 typedef struct {
     int         active;
@@ -199,8 +253,23 @@ typedef struct {
 } ugpu_host_dmabuf_img_t;
 
 extern ugpu_host_dmabuf_img_t g_egl_dmabufs[UGPU_MAX_IMG];
+extern int32_t g_egl_img_pids[UGPU_MAX_IMG];
 
-EGLImageKHR ugpu_host_lookup_egl_image(uint32_t id);
+static inline int ugpu_pid_owns(int32_t peer_pid, int32_t owner_pid) {
+    if (peer_pid > 0 && owner_pid > 0 && owner_pid != peer_pid) return 0;
+    return 1;
+}
+
+EGLImageKHR ugpu_host_lookup_egl_image(uint32_t id, int32_t peer_pid);
+
+/* Per-thread SIGBUS fault guard & LIFO cleanup stack for shared-memory accesses */
+typedef void (*ugpu_bus_cleanup_fn)(void *ctx);
+extern _Thread_local sigjmp_buf g_ugpu_bus_jmp;
+extern _Thread_local volatile sig_atomic_t g_ugpu_bus_armed;
+void ugpu_bus_push_cleanup(ugpu_bus_cleanup_fn fn, void *ctx);
+void ugpu_bus_pop_cleanup(void);
+void ugpu_bus_run_cleanups(void);
+void ugpu_bus_unlock_mtx_cb(void *mtx);
 
 /* Phase 6 Tahap 3A/3B — Core Vulkan 1.1 + Zink host executor (lazy dlopen, isolated 0x4000..0x40FF) */
 int  ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,

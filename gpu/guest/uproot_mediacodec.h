@@ -6,7 +6,12 @@
 /*
  * Public Guest C API for uProot AMediaCodec Hardware Video Decode/Encode.
  * Communicates with host uproot-gpud via 1:1 lock-free memfd ringbuffer +
- * zero-copy shared memfd buffers (works under both --gpu and --gpu=drm!).
+ * zero-copy shared memfd buffers (works under both --gpu and --gpu=drm).
+ *
+ * Discovery: load via dlopen("libuproot_mediacodec.so", RTLD_NOW) or open
+ * /usr/lib/libuproot_mediacodec.so (and /usr/lib/<multiarch>/libuproot_mediacodec.so).
+ * Note: /usr/lib/.uproot is intentionally absent in --gpu=drm mode so stock Mesa
+ * VirGL/Venus never loads sidecar EGL/Vulkan ICDs.
  */
 #ifndef UPROOT_GUEST_MEDIACODEC_H
 #define UPROOT_GUEST_MEDIACODEC_H

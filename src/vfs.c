@@ -423,11 +423,11 @@ static int vfs_join_prefix_tail(
 }
 
 /* Canonical host realpaths of g_state.cfg.mounts[i].src for symlink-safe
- * forward & reverse mount lookup (V2-R3-M-01). */
+ * forward & reverse mount lookup. */
 static char g_mount_real_src[ULEXEC_MAX_MOUNTS][ULEXEC_MAX_PATH];
 
 /* Canonical host realpaths of internal runtime dirs sock_dir, shm_dir,
- * rootfs (lowerdir), and upper_dir (V2-R3-M-01 / V3-P5-02). */
+ * rootfs (lowerdir), and upper_dir. */
 static char g_sock_dir_real[ULEXEC_MAX_PATH];
 static char g_shm_dir_real[ULEXEC_MAX_PATH];
 static char g_rootfs_real[ULEXEC_MAX_PATH];
@@ -575,16 +575,26 @@ static int vfs_is_vaapi_driver_vpath(const char *vpath, size_t vlen) {
 }
 
 static int vfs_is_mc_lib_vpath(const char *vpath, size_t vlen) {
-    if (vlen == (sizeof("/usr/lib/libuproot_mediacodec.so") - 1U)) {
+    switch (vlen) {
+    case sizeof("/usr/lib/libuproot_mediacodec.so") - 1U:
         return (u_memcmp(vpath, "/usr/lib/libuproot_mediacodec.so",
                          sizeof("/usr/lib/libuproot_mediacodec.so") - 1U) == 0);
-    }
-    if (vlen == (sizeof("/usr/lib/.uproot/libuproot_mediacodec.so") - 1U) &&
-        (g_state.gpu_enabled & 1U) != 0U) {
-        return (u_memcmp(vpath, "/usr/lib/.uproot/libuproot_mediacodec.so",
+    case sizeof("/usr/lib/.uproot/libuproot_mediacodec.so") - 1U:
+        return ((g_state.gpu_enabled & 1U) != 0U &&
+                u_memcmp(vpath, "/usr/lib/.uproot/libuproot_mediacodec.so",
                          sizeof("/usr/lib/.uproot/libuproot_mediacodec.so") - 1U) == 0);
+    case sizeof("/usr/lib/x86_64-linux-gnu/libuproot_mediacodec.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/x86_64-linux-gnu/libuproot_mediacodec.so",
+                         sizeof("/usr/lib/x86_64-linux-gnu/libuproot_mediacodec.so") - 1U) == 0);
+    case sizeof("/usr/lib/aarch64-linux-gnu/libuproot_mediacodec.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/aarch64-linux-gnu/libuproot_mediacodec.so",
+                         sizeof("/usr/lib/aarch64-linux-gnu/libuproot_mediacodec.so") - 1U) == 0);
+    case sizeof("/usr/lib/arm-linux-gnueabihf/libuproot_mediacodec.so") - 1U:
+        return (u_memcmp(vpath, "/usr/lib/arm-linux-gnueabihf/libuproot_mediacodec.so",
+                         sizeof("/usr/lib/arm-linux-gnueabihf/libuproot_mediacodec.so") - 1U) == 0);
+    default:
+        return 0;
     }
-    return 0;
 }
 
 static int vfs_try_gpu_host_candidate(
@@ -712,6 +722,11 @@ static int vfs_is_gpu_ro_vpath(const char *vpath) {
         return 0;
     }
     size_t vlen = u_strlen(vpath);
+    if (vpath[1] == 't' && g_state.gpu_sock[0] == '/' &&
+        ((vlen == 21U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock", 21U) == 0) ||
+         (vlen == 24U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock.mc", 24U) == 0))) {
+        return 1;
+    }
     if (vlen < 16U || vlen > 52U || vpath[1] != 'u') {
         return 0;
     }
@@ -728,6 +743,82 @@ static int vfs_is_gpu_ro_vpath(const char *vpath) {
     }
     if ((g_state.gpu_enabled & 2U) != 0U && vfs_is_direct_egl_vpath(vpath, vlen)) {
         return 1;
+    }
+    return 0;
+}
+
+/* Virtual GPU vproc files/dirs served synthetically by vproc.c (must not fail
+ * with -EACCES if a lower OverlayFS directory like /usr/lib/.uproot has mode 0000). */
+static int vfs_is_gpu_vproc_vpath(const char *vpath, size_t vlen) {
+    if (g_state.gpu_enabled == 0U || !vpath || vlen < 16U || vpath[0] != '/') {
+        return 0;
+    }
+    if (vpath[1] == 'u' &&
+        (g_state.gpu_egl_lib[0] == '/' || g_state.gpu_vk_icd[0] == '/') &&
+        vlen == 16U && u_memcmp(vpath, "/usr/lib/.uproot", 16U) == 0) {
+        return 1;
+    }
+    if (vpath[1] == 'e') {
+        if (g_state.gpu_egl_lib[0] == '/' &&
+            vlen == 38U && u_memcmp(vpath, "/etc/glvnd/egl_vendor.d/00_uproot.json", 38U) == 0) {
+            return 1;
+        }
+        if (g_state.gpu_vk_icd[0] == '/' &&
+            vlen == 36U && u_memcmp(vpath, "/etc/vulkan/icd.d/00_uproot_icd.json", 36U) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Virtual GPU paths (ICDs, sockets, virtual ICD dirs/JSONs) that must short-circuit
+ * before OverlayFS lowerdir traversal when GPU mode is enabled. */
+static int vfs_is_gpu_virtual_vpath(const char *vpath, size_t vlen, int include_icd_dirs) {
+    if (g_state.gpu_enabled == 0U || !vpath || vlen < 10U || vpath[0] != '/') {
+        return 0;
+    }
+    if (vpath[1] == 'u') {
+        if ((vlen == 16U && u_memcmp(vpath, "/usr/lib/.uproot", 16U) == 0) ||
+            (vlen > 17U && u_memcmp(vpath, "/usr/lib/.uproot/", 17U) == 0)) {
+            return 1;
+        }
+        if (vfs_is_vaapi_driver_vpath(vpath, vlen) ||
+            vfs_is_mc_lib_vpath(vpath, vlen)) {
+            return 1;
+        }
+        if ((g_state.gpu_enabled & 2U) != 0U &&
+            g_state.gpu_egl_lib[0] == '/' &&
+            vfs_is_direct_egl_vpath(vpath, vlen)) {
+            return 1;
+        }
+    } else if (vpath[1] == 'e') {
+        if (g_state.gpu_egl_lib[0] == '/') {
+            if (vlen == 38U &&
+                u_memcmp(vpath, "/etc/glvnd/egl_vendor.d/00_uproot.json", 38U) == 0) {
+                return 1;
+            }
+            if (include_icd_dirs &&
+                ((vlen == 10U && u_memcmp(vpath, "/etc/glvnd", 10U) == 0) ||
+                 (vlen == 23U && u_memcmp(vpath, "/etc/glvnd/egl_vendor.d", 23U) == 0))) {
+                return 1;
+            }
+        }
+        if (g_state.gpu_vk_icd[0] == '/') {
+            if (vlen == 36U &&
+                u_memcmp(vpath, "/etc/vulkan/icd.d/00_uproot_icd.json", 36U) == 0) {
+                return 1;
+            }
+            if (include_icd_dirs &&
+                ((vlen == 11U && u_memcmp(vpath, "/etc/vulkan", 11U) == 0) ||
+                 (vlen == 17U && u_memcmp(vpath, "/etc/vulkan/icd.d", 17U) == 0))) {
+                return 1;
+            }
+        }
+    } else if (vpath[1] == 't' && g_state.gpu_sock[0] == '/') {
+        if ((vlen == 21U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock", 21U) == 0) ||
+            (vlen == 24U && u_memcmp(vpath, "/tmp/.uproot-gpu.sock.mc", 24U) == 0)) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -911,6 +1002,12 @@ static int map_vpath_to_host(
     }
 
     if (vfs_overlay_active()) {
+        if (g_state.gpu_enabled != 0U && vfs_is_gpu_vproc_vpath(vpath, vlen)) {
+            if (out_passthrough) {
+                *out_passthrough = 1;
+            }
+            return ovl_join_upper(vpath, vlen, out_host, out_host_sz, out_host_len);
+        }
         return vfs_overlay_map_vpath(vpath, vlen, out_host, out_host_sz, out_host_len, out_mode);
     }
 
@@ -964,14 +1061,14 @@ static int vfs_has_internal_runtime_dirs(void) {
 
 /*
  * Return 1 if either a user :ro mount OR an internal runtime dir (sock_dir /
- * shm_dir) requires write/mutation protection (V2-R3-M-01 Layer 2).
+ * shm_dir) requires write/mutation protection.
  */
 int vfs_has_protected_paths(void) {
     return (vfs_has_ro_mounts() || vfs_has_internal_runtime_dirs()) ? 1 : 0;
 }
 
 /*
- * V2-R3-M-01 Layer 2: Return 1 if host_path equals or is under internal
+ * Return 1 if host_path equals or is under internal
  * runtime directories g_state.cfg.sock_dir or g_state.cfg.shm_dir (or their
  * canonical host realpaths), else 0.
  */
@@ -1113,7 +1210,7 @@ int vfs_is_ro_host_path(const char *host_path) {
     if (!host_path || host_path[0] != '/') {
         return 0;
     }
-    /* V2-R3-M-01 Layer 2: Always block guest mutations into sock_dir / shm_dir
+    /* Always block guest mutations into sock_dir / shm_dir
      * (even when 0 user :ro mounts are configured). */
     if (vfs_is_internal_runtime_host_path(host_path)) {
         return 1;
@@ -1203,7 +1300,7 @@ int vfs_is_ro_host_path(const char *host_path) {
 }
 
 /*
- * V3-C-02: Return 1 if OverlayFS is active and host_path lies inside the shared
+ * Return 1 if OverlayFS is active and host_path lies inside the shared
  * immutable OCI lowerdir (g_state.cfg.rootfs or g_rootfs_real), excluding
  * upper_dir and any more-specific RW bind mounts.
  */
@@ -1316,6 +1413,158 @@ int vfs_overlay_fd_is_lower(int fd) {
     }
     ulexec_release_scratch(sc);
     return res;
+}
+
+static inline size_t vfs_match_proot_l2s_prefix(
+    const char *buf,
+    size_t      len,
+    const char *pfx,
+    size_t      plen
+) {
+    if (!pfx || plen <= 1U) {
+        return 0U;
+    }
+    if (len > plen + 6U &&
+        u_memcmp(buf, pfx, plen) == 0 &&
+        u_memcmp(buf + plen, "/.l2s/", 6U) == 0) {
+        return plen;
+    }
+    /* Android /data/data/<pkg> <-> /data/user/0/<pkg> alias (strictly /.l2s/ only). */
+    if (plen > 11U &&
+        u_memcmp(pfx, "/data/data/", 11U) == 0) {
+        size_t mlen = plen + 2U;
+        if (len > mlen + 6U &&
+            u_memcmp(buf, "/data/user/0/", 13U) == 0 &&
+            u_memcmp(buf + 13U, pfx + 11U, plen - 11U) == 0 &&
+            u_memcmp(buf + mlen, "/.l2s/", 6U) == 0) {
+            return mlen;
+        }
+    } else if (plen > 13U &&
+               u_memcmp(pfx, "/data/user/0/", 13U) == 0) {
+        size_t mlen = plen - 2U;
+        if (len > mlen + 6U &&
+            u_memcmp(buf, "/data/data/", 11U) == 0 &&
+            u_memcmp(buf + 11U, pfx + 13U, plen - 13U) == 0 &&
+            u_memcmp(buf + mlen, "/.l2s/", 6U) == 0) {
+            return mlen;
+        }
+    }
+    return 0U;
+}
+
+/*
+ * Strip a host rootfs / OverlayFS layer prefix from a PRoot link2symlink
+ * absolute symlink target ("<host_rootfs>/.l2s/<rest>" -> "/.l2s/<rest>").
+ *
+ * Security boundary: ONLY rewrites when buf strictly starts with a configured
+ * rootfs/lower/upper prefix (or Android /data/data <-> /data/user/0 alias of it,
+ * length > 1) followed immediately by "/.l2s/" and a non-empty suffix.
+ * Never strips any other host path.
+ */
+__attribute__((noinline)) size_t vfs_strip_proot_l2s_host_prefix(char *buf, size_t len) {
+    if (!buf || len <= 6U || buf[0] != '/') {
+        return len;
+    }
+
+    const vfs_cache_meta_t *meta = vfs_cache_meta();
+    int meta_ok = meta->ready ? 1 : 0;
+
+    size_t best_plen = 0U;
+
+    if (g_state.cfg.rootfs[0] == '/') {
+        size_t plen = meta_ok ? (size_t)meta->rootfs_trim_len
+                              : vfs_trim_len(g_state.cfg.rootfs);
+        size_t mlen = vfs_match_proot_l2s_prefix(buf, len, g_state.cfg.rootfs, plen);
+        if (mlen > best_plen) {
+            best_plen = mlen;
+        }
+    }
+    if (g_rootfs_real[0] == '/') {
+        size_t plen = meta_ok ? (size_t)meta->rootfs_real_len
+                              : vfs_trim_len(g_rootfs_real);
+        size_t mlen = vfs_match_proot_l2s_prefix(buf, len, g_rootfs_real, plen);
+        if (mlen > best_plen) {
+            best_plen = mlen;
+        }
+    }
+
+    if (vfs_overlay_active()) {
+        if (g_state.cfg.upper_dir[0] == '/') {
+            size_t plen = meta_ok ? (size_t)meta->upper_trim_len
+                                  : vfs_trim_len(g_state.cfg.upper_dir);
+            size_t mlen = vfs_match_proot_l2s_prefix(buf, len, g_state.cfg.upper_dir, plen);
+            if (mlen > best_plen) {
+                best_plen = mlen;
+            }
+        }
+        if (g_upper_dir_real[0] == '/') {
+            size_t plen = meta_ok ? (size_t)meta->upper_real_len
+                                  : vfs_trim_len(g_upper_dir_real);
+            size_t mlen = vfs_match_proot_l2s_prefix(buf, len, g_upper_dir_real, plen);
+            if (mlen > best_plen) {
+                best_plen = mlen;
+            }
+        }
+        uint32_t nlow = ovl_lower_count();
+        for (uint32_t li = 0U; li < nlow; li++) {
+            if (g_state.ovl_lowers[li][0] == '/') {
+                size_t plen = g_state.ovl_lower_lens[li];
+                if (plen == 0U) {
+                    plen = vfs_trim_len(g_state.ovl_lowers[li]);
+                }
+                while (plen > 1U && g_state.ovl_lowers[li][plen - 1U] == '/') {
+                    plen--;
+                }
+                size_t mlen = vfs_match_proot_l2s_prefix(buf, len, g_state.ovl_lowers[li], plen);
+                if (mlen > best_plen) {
+                    best_plen = mlen;
+                }
+            }
+            if (g_ovl_lower_real[li][0] == '/') {
+                size_t plen = (g_ovl_lower_real_len[li] > 0U)
+                              ? g_ovl_lower_real_len[li]
+                              : vfs_trim_len(g_ovl_lower_real[li]);
+                size_t mlen = vfs_match_proot_l2s_prefix(buf, len, g_ovl_lower_real[li], plen);
+                if (mlen > best_plen) {
+                    best_plen = mlen;
+                }
+            }
+        }
+    }
+
+    if (best_plen > 1U && best_plen + 6U < len) {
+        /* Reject empty tail or any ".." path component after "/.l2s/" so
+         * targets like "<rootfs>/.l2s/../t/plain.txt" are not normalized. */
+        const char *rest = buf + best_plen + 6U;
+        size_t rlen = len - best_plen - 6U;
+        size_t ri = 0U;
+        int has_comp = 0;
+        while (ri < rlen) {
+            while (ri < rlen && rest[ri] == '/') {
+                ri++;
+            }
+            if (ri >= rlen) {
+                break;
+            }
+            size_t cs = ri;
+            while (ri < rlen && rest[ri] != '/') {
+                ri++;
+            }
+            size_t cl = ri - cs;
+            if (cl == 2U && rest[cs] == '.' && rest[cs + 1U] == '.') {
+                return len;
+            }
+            has_comp = 1;
+        }
+        if (!has_comp) {
+            return len;
+        }
+        size_t new_len = len - best_plen;
+        u_memmove(buf, buf + best_plen, new_len);
+        buf[new_len] = '\0';
+        return new_len;
+    }
+    return len;
 }
 
 /* Parse a non-negative decimal integer segment up to '/' or '\0'. */
@@ -1734,7 +1983,7 @@ static int vfs_walk_host_path(
  *
  * Walks any subpath component-by-component on the host filesystem (following up
  * to VFS_MAX_SYMLINKS symlink hops) so RW symlinks pointing to RO host paths
- * cannot bypass :ro enforcement (V2-R3-M-01).
+ * cannot bypass :ro enforcement.
  */
 static __attribute__((noinline)) int vfs_resolve_proc_fd_internal(
     const char *vpath,
@@ -1887,15 +2136,16 @@ static __attribute__((noinline)) int vfs_resolve_proc_fd_internal(
         return 0;
     }
 
-    int has_ro = vfs_has_ro_mounts();
-    int ovl_on = vfs_overlay_active();
+    int has_ro      = vfs_has_ro_mounts();
+    int has_vmnt_ro = (vmnt_has_mounts() && vmnt_has_ro_mounts()) ? 1 : 0;
+    int ovl_on      = vfs_overlay_active();
     long n = raw_syscall(U_NR_readlinkat, U_AT_FDCWD, (long)(uintptr_t)proc_link,
                          (long)(uintptr_t)sc->path_c, (long)(sizeof(sc->path_c) - 1U), 0, 0);
     if (n == -U_ENAMETOOLONG || n >= (long)(sizeof(sc->path_c) - 1U)) {
-        /* V2-R3-M-01 / V3-C-02: Deep path (> 4095 B) truncated or -ENAMETOOLONG -> fail closed
-         * when any :ro mount or OverlayFS is active; otherwise check sock_dir/shm_dir. */
+        /* Deep path (> 4095 B) truncated or -ENAMETOOLONG -> fail closed when any
+         * :ro mount, dynamic RO vmount, or OverlayFS is active; otherwise check sock_dir/shm_dir. */
         if (out_is_ro) {
-            if (has_ro || ovl_on) {
+            if (has_ro || has_vmnt_ro || ovl_on) {
                 *out_is_ro = 1;
                 ulexec_release_scratch(sc);
                 return 1;
@@ -1940,10 +2190,10 @@ static __attribute__((noinline)) int vfs_resolve_proc_fd_internal(
         out_is_ro ? &hit_ro : NULL
     );
     if (walk_err != 0) {
-        /* V2-R3-M-01 / V3-C-02: Unresolvable host walk (-ENAMETOOLONG, -ELOOP, etc.) -> fail closed
-         * when any :ro mount or OverlayFS is active, or when sock_dir/shm_dir was hit. */
+        /* Unresolvable host walk (-ENAMETOOLONG, -ELOOP, etc.) -> fail closed
+         * when any :ro mount, dynamic RO vmount, or OverlayFS is active, or when sock_dir/shm_dir was hit. */
         if (out_is_ro) {
-            if (has_ro || ovl_on || hit_ro ||
+            if (has_ro || has_vmnt_ro || ovl_on || hit_ro ||
                 vfs_is_internal_runtime_host_path(sc->path_c) ||
                 vfs_is_internal_runtime_host_path(sc->path_a)) {
                 *out_is_ro = 1;
@@ -1968,13 +2218,29 @@ static __attribute__((noinline)) int vfs_resolve_proc_fd_internal(
     if (out_is_ro) {
         if (hit_ro || vfs_is_ro_host_path(sc->path_a) ||
             (ovl_on && vfs_is_overlay_lower_host_path(sc->path_a)) ||
-            (mapped_v && vfs_is_ro_vpath_direct(sc->path_c))) {
+            (mapped_v && (vfs_is_ro_vpath_direct(sc->path_c) ||
+                          (vmnt_has_mounts() && vmnt_is_ro_vpath(sc->path_c))))) {
             *out_is_ro = 1;
         }
     }
 
     ulexec_release_scratch(sc);
     return 1;
+}
+
+static __attribute__((noinline)) int vfs_check_proc_fd_ro(const char *vpath) {
+    char alias_buf[256];
+    const char *vp = vpath;
+    if (vmnt_has_vproc_mounts()) {
+        vp = vmnt_vproc_alias(vpath, alias_buf, sizeof(alias_buf));
+    }
+    if (u_strncmp(vp, "/proc/", 6U) == 0 || u_strncmp(vp, "/dev/", 5U) == 0) {
+        int ro = 0;
+        if (vfs_resolve_proc_fd_internal(vp, NULL, 0U, NULL, 0U, NULL, &ro) && ro) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int vfs_resolve_proc_fd_vpath(
@@ -1988,9 +2254,9 @@ int vfs_resolve_proc_fd_vpath(
 
 /*
  * Return 1 if normalized virtual container path vpath falls under a mount
- * marked ULEXEC_MOUNT_RO OR resolves via /proc/.../{fd,cwd,root} / /dev/fd/<N>
- * to a protected :ro mount, OverlayFS lowerdir (V3-C-02), or internal runtime
- * dir (sock_dir / shm_dir) (V2-R3-M-01).
+ * marked ULEXEC_MOUNT_RO / dynamic MS_RDONLY OR resolves via /proc/.../{fd,cwd,root}
+ * or /dev/fd/<N> to a protected :ro mount, dynamic RO mount, OverlayFS lowerdir,
+ * or internal runtime dir (sock_dir / shm_dir).
  */
 int vfs_is_ro_vpath(const char *vpath) {
     if (!vpath || vpath[0] != '/') {
@@ -2002,10 +2268,11 @@ int vfs_is_ro_vpath(const char *vpath) {
     if (vmnt_is_ro_vpath(vpath)) {
         return 1;
     }
-    int has_ro = vfs_has_ro_mounts();
-    int ovl_on = vfs_overlay_active();
-    /* Fast exit when no :ro mounts, no OverlayFS, and no internal runtime dirs exist. */
-    if (!has_ro && !ovl_on && !vfs_has_internal_runtime_dirs()) {
+    int has_ro   = vfs_has_ro_mounts();
+    int has_vmnt = vmnt_has_mounts();
+    int ovl_on   = vfs_overlay_active();
+    /* Fast exit when no :ro mounts, no dynamic mounts, no OverlayFS, and no internal runtime dirs exist. */
+    if (!has_ro && !has_vmnt && !ovl_on && !vfs_has_internal_runtime_dirs()) {
         return 0;
     }
 
@@ -2013,12 +2280,11 @@ int vfs_is_ro_vpath(const char *vpath) {
         return 1;
     }
 
-    /* V2-R3-M-01 / V3-C-02: Close /proc/<self|thread-self|pid|1>/fd/<N>[/<subpath>],
-     * /proc/.../{cwd,root}, and /dev/fd/<N> :ro mount, OverlayFS lowerdir &
-     * sock_dir/shm_dir bypasses. */
-    if (u_strncmp(vpath, "/proc/", 6U) == 0 || u_strncmp(vpath, "/dev/", 5U) == 0) {
-        int ro = 0;
-        if (vfs_resolve_proc_fd_internal(vpath, NULL, 0U, NULL, 0U, NULL, &ro) && ro) {
+    /* Close /proc/<self|thread-self|pid|1>/fd/<N>[/<subpath>], /proc/.../{cwd,root},
+     * mounted proc aliases, and /dev/fd/<N> :ro / dynamic MS_RDONLY / lowerdir bypasses. */
+    if (u_strncmp(vpath, "/proc/", 6U) == 0 || u_strncmp(vpath, "/dev/", 5U) == 0 ||
+        vmnt_has_vproc_mounts()) {
+        if (vfs_check_proc_fd_ro(vpath)) {
             return 1;
         }
     }
@@ -2425,7 +2691,7 @@ static inline size_t vfs_vpath_pop_confined(char *vp, size_t len) {
  * 2. vfs_resolve_at
  * ========================================================================= */
 
-/* V2-R3-M-01 Layer 1: Verify shadow target is an actual host Unix socket
+/* Verify shadow target is an actual host Unix socket
  * (S_IFSOCK) via lstat, never a symlink or regular file. Marked noinline so
  * vfs_resolve_at stack usage stays minimal in SIGSYS contexts. */
 __attribute__((noinline)) int vfs_is_real_unix_socket(const char *host_path) {
@@ -3077,6 +3343,138 @@ static __attribute__((noinline)) int ovl_resolve_step(
     return 0;
 }
 
+static __attribute__((noinline)) int vfs_dirfd_is_dir(int dirfd) {
+    struct u_stat dst;
+    long sr = raw_syscall(U_NR_fstat, (long)dirfd, (long)(uintptr_t)&dst, 0, 0, 0, 0);
+    if (sr < 0) {
+        return 0;
+    }
+    return ((dst.st_mode & VFS_S_IFMT) == VFS_S_IFDIR) ? 1 : 0;
+}
+
+/*
+ * Check whether cur_vpath refers to a passthrough /proc/{self,thread-self,<pid>}
+ * [/task/<tid>]/root magic link (including dynamic VMNT_TYPE_PROC aliases).
+ *
+ * Returns:
+ *   1 : valid proc root link — caller must reset cur_vpath to guest virtual root
+ *       (honoring virt_chroot_vpath) and advance symlink hop counter.
+ *   0 : not a passthrough proc root link.
+ *  <0 : negative errno (-U_ENOENT / -U_EACCES) if proc target does not exist.
+ */
+static __attribute__((noinline)) int vfs_check_proc_root_link(
+    const char *cur_vpath,
+    size_t      cur_len,
+    char       *tmp_buf,
+    size_t      tmp_cap
+) {
+    if (!cur_vpath || cur_len < 11U || cur_vpath[0] != '/') {
+        return 0;
+    }
+    const char *vp = cur_vpath;
+    if (vmnt_has_vproc_mounts()) {
+        vp = vmnt_vproc_alias(cur_vpath, tmp_buf, tmp_cap);
+    }
+    if (u_strncmp(vp, "/proc/", 6U) != 0) {
+        return 0;
+    }
+    const char *p = vp + 6U;
+    int is_self = 0;
+    int32_t pid_val = 0;
+    if (u_strncmp(p, "self/", 5U) == 0) {
+        is_self = 1;
+        p += 5U;
+    } else if (u_strncmp(p, "thread-self/", 12U) == 0) {
+        is_self = 1;
+        p += 12U;
+    } else if (*p >= '1' && *p <= '9') {
+        uint64_t num = 0ULL;
+        while (*p >= '0' && *p <= '9') {
+            if (num <= 0x7fffffffULL) {
+                num = num * 10ULL + (uint64_t)(*p - '0');
+            }
+            p++;
+        }
+        if (*p != '/' || num == 0ULL || num > 0x7fffffffULL) {
+            return 0;
+        }
+        pid_val = (int32_t)num;
+        p++;
+    } else {
+        return 0;
+    }
+
+    int has_task = 0;
+    int32_t tid_val = 0;
+    if (u_strncmp(p, "task/", 5U) == 0) {
+        const char *tp = p + 5U;
+        if (*tp < '1' || *tp > '9') {
+            return 0;
+        }
+        uint64_t tnum = 0ULL;
+        while (*tp >= '0' && *tp <= '9') {
+            if (tnum <= 0x7fffffffULL) {
+                tnum = tnum * 10ULL + (uint64_t)(*tp - '0');
+            }
+            tp++;
+        }
+        if (*tp != '/' || tnum == 0ULL || tnum > 0x7fffffffULL) {
+            return 0;
+        }
+        has_task = 1;
+        tid_val  = (int32_t)tnum;
+        p = tp + 1U;
+    }
+
+    if (u_strcmp(p, "root") != 0) {
+        return 0;
+    }
+
+    int is_pt = 0;
+    int mr = map_vpath_to_host(cur_vpath, cur_len, tmp_buf, tmp_cap, NULL, &is_pt, NULL);
+    if (mr < 0) {
+        return mr;
+    }
+    if (!is_pt) {
+        return 0;
+    }
+
+    if (!is_self || has_task) {
+        char hproc[64];
+        u_memcpy(hproc, "/proc/", 6U);
+        size_t hp = 6U;
+        if (is_self) {
+            u_memcpy(hproc + hp, "self", 4U);
+            hp += 4U;
+        } else {
+            int32_t rpid = (pid_val == 1 && g_state.init_pid > 1) ? g_state.init_pid : pid_val;
+            u_fmt_int((int)rpid, hproc + hp, sizeof(hproc) - hp);
+            hp = u_strlen(hproc);
+        }
+        if (has_task) {
+            int32_t rtid = (tid_val == 1 && g_state.init_pid > 1) ? g_state.init_pid : tid_val;
+            if (hp + 24U >= sizeof(hproc)) {
+                return -U_ENAMETOOLONG;
+            }
+            u_memcpy(hproc + hp, "/task/", 6U);
+            hp += 6U;
+            u_fmt_int((int)rtid, hproc + hp, sizeof(hproc) - hp);
+            hp = u_strlen(hproc);
+        }
+        if (hp + 6U > sizeof(hproc)) {
+            return -U_ENAMETOOLONG;
+        }
+        u_memcpy(hproc + hp, "/root", 6U);
+        struct u_stat pst;
+        long sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)hproc,
+                              (long)(uintptr_t)&pst, U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        if (sr < 0) {
+            return (sr == -U_ESRCH) ? -U_ENOENT : (int)sr;
+        }
+    }
+    return 1;
+}
+
 int vfs_resolve_at_mode(
     int         dirfd,
     const char *path,
@@ -3201,10 +3599,19 @@ int vfs_resolve_at_mode(
 
             if (vfs_host_to_virtual(sc->path_c, cur_vpath, sizeof(sc->path_a)) == 0) {
                 cur_len = u_strlen(cur_vpath);
+                if (cur_len >= 11U && u_memcmp(cur_vpath + cur_len - 5U, "/root", 5U) == 0 &&
+                    !vfs_dirfd_is_dir(dirfd)) {
+                    ret = -U_ENOTDIR;
+                    goto out;
+                }
             } else {
-                /* dirfd points to an unmounted host path outside rootfs (e.g. /proc/self/root):
+                if (!vfs_dirfd_is_dir(dirfd)) {
+                    ret = -U_ENOTDIR;
+                    goto out;
+                }
+                /* dirfd points to an unmounted host path outside rootfs:
                  * walk host path component-by-component with symlink expansion so ".." and
-                 * RW symlinks pointing to RO host mounts are fully resolved (V2-R3-M-01). */
+                 * RW symlinks pointing to RO host mounts are fully resolved. */
                 int walk_err = vfs_walk_host_path(
                     sc->path_c, init_path, fmode,
                     sc->path_a, sizeof(sc->path_a),
@@ -3416,6 +3823,16 @@ int vfs_resolve_at_mode(
         cur_vpath[cur_len] = '\0';
         have_cached_host = 0;
 
+        /* Block host-escape and sensitive metadata paths under /proc/<non-guest-pid>/. */
+        if ((cur_len >= 8U && cur_vpath[1] == 'p' && u_memcmp(cur_vpath, "/proc/", 6U) == 0) ||
+            vmnt_has_vproc_mounts()) {
+            int pblk = vproc_check_host_proc_access(cur_vpath);
+            if (pblk < 0) {
+                ret = pblk;
+                goto out;
+            }
+        }
+
         int should_follow = has_more ||
                             (followed_by_slash && fmode != VFS_NOFOLLOW_PARENT) ||
                             (fmode == VFS_FOLLOW_FINAL);
@@ -3423,6 +3840,39 @@ int vfs_resolve_at_mode(
                                  !uphl_final_followed &&
                                  fmode == VFS_NOFOLLOW_FINAL &&
                                  (g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM)) ? 1 : 0;
+
+        /* Confine /proc/{self,thread-self,<guest_pid>,1}[/task/<tid>]/root (including
+         * mounted proc aliases) to guest virtual root / active virtual chroot. */
+        if (should_follow && comp_len == 4U &&
+            comp[0] == 'r' && comp[1] == 'o' && comp[2] == 'o' && comp[3] == 't' &&
+            ((cur_len >= 11U && cur_vpath[1] == 'p' && u_memcmp(cur_vpath, "/proc/", 6U) == 0) ||
+             vmnt_has_vproc_mounts())) {
+            int prr = vfs_check_proc_root_link(cur_vpath, cur_len, sc->misc, sizeof(sc->misc));
+            if (prr < 0) {
+                ret = prr;
+                goto out;
+            }
+            if (prr > 0) {
+                hops++;
+                if (hops > VFS_MAX_SYMLINKS) {
+                    ret = -U_ELOOP;
+                    goto out;
+                }
+                vfs_reset_to_vroot(cur_vpath, sizeof(sc->path_a), &cur_len);
+                have_cached_host  = 0;
+                ovl_ctx.synced    = 0;
+                last_step_mode    = 0U;
+                last_step_ovl     = 0;
+                last_step_not_lnk = 0;
+                checked_start_dir = 0;
+                track_parent      = 0;
+                parent_cache_done = 1;
+                if (uphl_allow_start < rem_pos) {
+                    uphl_allow_start = rem_pos;
+                }
+                continue;
+            }
+        }
 
         /* Special virtual interception for /proc/<self|thread-self|my_pid|1>/exe. */
         if (!g_state.virt_chroot_active && should_follow &&
@@ -3537,7 +3987,11 @@ int vfs_resolve_at_mode(
             }
         }
 
-        int use_ovl_step = (ovl_on && vfs_find_mount(cur_vpath, cur_len, NULL) < 0) ? 1 : 0;
+        int use_ovl_step = (ovl_on &&
+                            vfs_find_mount(cur_vpath, cur_len, NULL) < 0 &&
+                            !(vmnt_has_mounts() && vmnt_covers_vpath(cur_vpath, cur_len)) &&
+                            !(g_state.gpu_enabled != 0U &&
+                              vfs_is_gpu_virtual_vpath(cur_vpath, cur_len, 1))) ? 1 : 0;
         if (use_ovl_step) {
             ovl_loc_t step_loc  = OVL_NONE;
             uint32_t  step_mode = 0U;
@@ -3573,6 +4027,9 @@ int vfs_resolve_at_mode(
                 }
                 if (n > 0) {
                     sc->misc[n] = '\0';
+                    long orig_n = n;
+                    n = (long)vfs_strip_proot_l2s_host_prefix(sc->misc, (size_t)n);
+                    int is_proot_l2s = (n < orig_n) ? 1 : 0;
                     int is_uphl_target = ((g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM) &&
                                           vfs_is_uphl_target_str(sc->misc)) ? 1 : 0;
                     int follow_this = should_follow;
@@ -3616,7 +4073,7 @@ int vfs_resolve_at_mode(
                             ret = -U_ENAMETOOLONG;
                             goto out;
                         }
-                        if (is_uphl_target && !has_more && keep_uphl_vpath &&
+                        if ((is_uphl_target || is_proot_l2s) && !has_more && keep_uphl_vpath &&
                             !saved_uphl_vpath && out_vpath && out_vpath_sz > 0U) {
                             if (cur_len + 1U > out_vpath_sz) {
                                 ret = -U_ENAMETOOLONG;
@@ -3713,6 +4170,9 @@ int vfs_resolve_at_mode(
                     }
                     if (n > 0) {
                         sc->misc[n] = '\0';
+                        long orig_n = n;
+                        n = (long)vfs_strip_proot_l2s_host_prefix(sc->misc, (size_t)n);
+                        int is_proot_l2s = (n < orig_n) ? 1 : 0;
                         int is_uphl_target = ((g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM) &&
                                               vfs_is_uphl_target_str(sc->misc)) ? 1 : 0;
                         int follow_this = should_follow;
@@ -3724,7 +4184,7 @@ int vfs_resolve_at_mode(
                             /* Preserve AF_UNIX 108B shadow symlink target (<sock_dir>/<flat>.sock)
                              * so stat()/chmod()/faccessat() resolve to the real host shadow socket
                              * instead of re-rooting <sock_dir> inside container rootfs.
-                             * V2-R3-M-01 Layer 1: Strictly validate flat basename + ".sock" suffix via
+                             * Strictly validate flat basename + ".sock" suffix via
                              * vnet_is_shadow_target() AND verify via lstat that the target is a real
                              * S_IFSOCK (never a symlink/regular file planted inside <sock_dir>). */
                             if (!is_uphl_target &&
@@ -3762,7 +4222,7 @@ int vfs_resolve_at_mode(
                                 ret = -U_ENAMETOOLONG;
                                 goto out;
                             }
-                            if (is_uphl_target && !has_more && keep_uphl_vpath &&
+                            if ((is_uphl_target || is_proot_l2s) && !has_more && keep_uphl_vpath &&
                                 !saved_uphl_vpath && out_vpath && out_vpath_sz > 0U) {
                                 if (cur_len + 1U > out_vpath_sz) {
                                     ret = -U_ENAMETOOLONG;
@@ -3826,7 +4286,8 @@ int vfs_resolve_at_mode(
         /* #5: Non-root ancestor traverse DAC (X_OK) on resolved intermediate directories. */
         if (has_more && check_dac && !uphl_allowed && have_cached_host &&
             (!last_step_ovl || (last_step_mode & VFS_S_IFMT) == VFS_S_IFDIR) &&
-            !vfs_is_pseudo_fs_vpath(cur_vpath)) {
+            !vfs_is_pseudo_fs_vpath(cur_vpath) &&
+            !(g_state.gpu_enabled != 0U && vfs_is_gpu_vproc_vpath(cur_vpath, cur_len))) {
             if (sigsys_nonroot_check_dir_dac(cur_vpath, sc->path_c,
                                              chk_uid, chk_gid, 1) < 0) {
                 ret = -U_EACCES;
@@ -6622,7 +7083,7 @@ long vfs_linkat_emulated(
 
     /* Handle AT_EMPTY_PATH with empty oldpath (links open file descriptor olddirfd or AT_FDCWD). */
     if ((flags & U_AT_EMPTY_PATH) && oldpath[0] == '\0') {
-        /* V2-R3-M-01 / V3-C-02: Reject hardlinks sourced from a read-only mount,
+        /* Reject hardlinks sourced from a read-only mount,
          * OverlayFS lowerdir, or internal runtime dir (sock_dir / shm_dir). */
         int has_ro = vfs_has_ro_mounts();
         int ovl_on = vfs_overlay_active();
@@ -6703,7 +7164,7 @@ long vfs_linkat_emulated(
     if (ret < 0) {
         goto out;
     }
-    /* V2-R3-M-01: Reject hardlinks from :ro mount to :rw destination (prevents writing RO inode). */
+    /* Reject hardlinks from :ro mount to :rw destination (prevents writing RO inode). */
     if (vfs_is_ro_vpath(old_vpath) || vfs_is_ro_host_path(old_host)) {
         ret = -U_EROFS;
         goto out;
@@ -6716,7 +7177,7 @@ long vfs_linkat_emulated(
             goto out;
         }
     } else if (vfs_overlay_active() && vfs_is_overlay_lower_host_path(old_host)) {
-        /* V3-C-02: Never allow hardlinking a lowerdir inode via non-overlay paths. */
+        /* Never allow hardlinking a lowerdir inode via non-overlay paths. */
         ret = -U_EROFS;
         goto out;
     }
@@ -6892,7 +7353,6 @@ out:
 
 /* =========================================================================
  * 5. Native Userspace OverlayFS / Copy-on-Write & Merged getdents64
- *    (V3-P5-02, V3-P5-03, V3-P5-04)
  * ========================================================================= */
 
 #define OVL_SLAB_DIRS      256
@@ -6922,11 +7382,12 @@ typedef struct {
 static ovl_dir_slot_t g_ovl_dirs[OVL_SLAB_DIRS];
 static char *volatile g_ovl_dir_vpaths = NULL; /* lazily mmap'd [OVL_SLAB_DIRS][4096] */
 static ovl_dir_extra_slab_t *volatile g_ovl_extra_slabs[OVL_MAX_SLABS]; /* index 1..OVL_MAX_SLABS-1 */
-static volatile int      g_ovl_dir_cap   = OVL_SLAB_DIRS;
-static volatile uint32_t g_ovl_dir_lock  = 0U;
-static volatile uint32_t g_ovl_dir_count = 0U;
+static volatile int      g_ovl_dir_cap            = OVL_SLAB_DIRS;
+static volatile uint32_t g_ovl_dir_lock           = 0U;
+static volatile uint32_t g_ovl_dir_count          = 0U;
+static volatile uint32_t g_ovl_untrapped_dir_count = 0U;
 
-/* TD-R5-3 (V3-R4-M-01): Per-mfd active-reader pin table protected by g_ovl_dir_lock. */
+/* Per-mfd active-reader pin table protected by g_ovl_dir_lock. */
 #define OVL_MFD_PIN_MAX 256
 typedef struct {
     int      mfd;
@@ -6960,13 +7421,20 @@ static inline ovl_dir_slot_t *ovl_slot_ptr(int slot) {
 
 static inline void ovl_recount_dirs_locked(void) {
     uint32_t cnt = 0U;
+    uint32_t untrapped = 0U;
     int cap = g_ovl_dir_cap;
+    int band_lo = OVL_DIR_FD_BASE;
+    int band_hi = OVL_FD_BAND_END;
     for (int i = 0; i < cap; i++) {
         ovl_dir_slot_t *s = ovl_slot_ptr(i);
         if (s && s->in_use) {
             cnt++;
+            if (s->dir_fd < band_lo || s->dir_fd > band_hi) {
+                untrapped++;
+            }
         }
     }
+    u_atomic_store32_rel(&g_ovl_untrapped_dir_count, untrapped);
     u_atomic_store32_rel(&g_ovl_dir_count, cnt);
 }
 
@@ -7160,7 +7628,16 @@ int vfs_is_overlay_vpath(const char *vpath) {
         return 0;
     }
     size_t vlen = vfs_trim_len(vpath);
-    return (vfs_cache_find_mount(vpath, vlen, NULL) < 0) ? 1 : 0;
+    if (vfs_cache_find_mount(vpath, vlen, NULL) >= 0) {
+        return 0;
+    }
+    if (vmnt_has_mounts() && vmnt_covers_vpath(vpath, vlen)) {
+        return 0;
+    }
+    if (g_state.gpu_enabled != 0U && vfs_is_gpu_virtual_vpath(vpath, vlen, 0)) {
+        return 0;
+    }
+    return 1;
 }
 
 static int ovl_is_hidden_name(const char *name) {
@@ -7211,7 +7688,7 @@ static int ovl_has_wh_component(const char *vpath, size_t vlen) {
 }
 
 /*
- * V3-C-01: Open directory (base_dir + vpath[0..vlen)) strictly step-by-step
+ * Open directory (base_dir + vpath[0..vlen)) strictly step-by-step
  * with O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC on EVERY component
  * inside base_dir. Prevents symlink traversal & TOCTOU directory escapes!
  */
@@ -7508,6 +7985,10 @@ static int ovl_build_wh_for_vpath(
     size_t base_len  = vlen - slash - 1U;
     if (base_len == 0U) {
         return -U_EINVAL;
+    }
+    /* Whiteout filename ".wh.<base>" must not exceed POSIX NAME_MAX (255). */
+    if (base_len > 251U) {
+        return -U_ENAMETOOLONG;
     }
     const vfs_cache_meta_t *meta = vfs_cache_meta();
     size_t ulen = (meta->ready && meta->upper_trim_len > 0U)
@@ -8302,7 +8783,7 @@ static __attribute__((noinline)) int vfs_overlay_prepare_create(
     return ovl_join_upper(vpath, vlen, out_upper, out_upper_sz, NULL);
 }
 
-/* V3-H-05: Prepare AF_UNIX bind() path in OverlayFS mode. */
+/* Prepare AF_UNIX bind() path in OverlayFS mode. */
 int vfs_overlay_prepare_unix_bind(
     const char *vpath,
     char       *out_upper,
@@ -8517,7 +8998,7 @@ static __attribute__((noinline)) int ovl_copy_up_single(
         raw_syscall(U_NR_fchmod, dst_fd, (long)(st.st_mode & 0777U), 0, 0, 0, 0);
         raw_syscall(U_NR_close, dst_fd, 0, 0, 0, 0, 0);
 
-        /* V3-M-01: Publish temp copy-up atomically with RENAME_NOREPLACE so concurrent
+        /* Publish temp copy-up atomically with RENAME_NOREPLACE so concurrent
          * writers never overwrite an already-modified upper file with stale lower data. */
         long rr = raw_syscall(U_NR_renameat2, U_AT_FDCWD, (long)(uintptr_t)tmp_path,
                               U_AT_FDCWD, (long)(uintptr_t)upper_path,
@@ -8597,7 +9078,7 @@ int vfs_overlay_copy_up_if_lower(
     }
     if (loc == OVL_LOWER) {
         if (truncate_only) {
-            /* V3-H-02: Validate type & write permission BEFORE creating an empty upper copy! */
+            /* Validate type & write permission BEFORE creating an empty upper copy! */
             uint32_t ft = mode & VFS_S_IFMT;
             if (ft == VFS_S_IFDIR) {
                 return -U_EISDIR;
@@ -8658,7 +9139,7 @@ int vfs_overlay_copy_up_fd(
     long n = raw_syscall(U_NR_readlinkat, U_AT_FDCWD, (long)(uintptr_t)link_path,
                          (long)(uintptr_t)sc->path_a, (long)(sizeof(sc->path_a) - 1U), 0, 0);
     if (n == -U_ENAMETOOLONG || n >= (long)(sizeof(sc->path_a) - 1U)) {
-        /* V3-M-02: Fail closed on truncated /proc/self/fd link instead of mutating lowerdir! */
+        /* Fail closed on truncated /proc/self/fd link instead of mutating lowerdir! */
         ret = -U_ENAMETOOLONG;
         goto out;
     }
@@ -8674,7 +9155,7 @@ int vfs_overlay_copy_up_fd(
 
     if (vfs_host_to_virtual(sc->path_a, sc->path_b, sizeof(sc->path_b)) != 0 ||
         !vfs_is_overlay_vpath(sc->path_b)) {
-        /* V3-C-02: Lowerdir path could not map cleanly to an overlay vpath -> fail closed! */
+        /* Lowerdir path could not map cleanly to an overlay vpath -> fail closed! */
         ret = -U_EROFS;
         goto out;
     }
@@ -8845,6 +9326,97 @@ static int ovl_try_dup_to_band(int fd, long dup_cmd, int band_base, int skip_slo
     return -1;
 }
 
+/* Reap closed or reused untrapped OverlayFS dir slots (e.g. from low-FD dup2/dup3
+ * where close() bypasses the seccomp FD trap band) so backing merged_fds cannot leak. */
+static __attribute__((noinline)) void ovl_reap_stale_untrapped_dirs(void) {
+    if (u_atomic_load32_acq(&g_ovl_untrapped_dir_count) == 0U) {
+        return;
+    }
+    struct {
+        int      slot;
+        int      dir_fd;
+        uint64_t dev;
+        uint64_t ino;
+    } snap[16];
+    uint8_t stale[16];
+    int band_lo = OVL_DIR_FD_BASE;
+    int band_hi = OVL_FD_BAND_END;
+    uint64_t saved_mask;
+
+    int scan = 0;
+    for (;;) {
+        int cnt = 0;
+        u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
+        int cap = g_ovl_dir_cap;
+        while (scan < cap && cnt < 16) {
+            ovl_dir_slot_t *s = ovl_slot_ptr(scan);
+            if (s && s->in_use && (s->dir_fd < band_lo || s->dir_fd > band_hi)) {
+                snap[cnt].slot   = scan;
+                snap[cnt].dir_fd = s->dir_fd;
+                snap[cnt].dev    = s->st_dev;
+                snap[cnt].ino    = s->st_ino;
+                cnt++;
+            }
+            scan++;
+        }
+        u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+
+        if (cnt == 0) {
+            break;
+        }
+
+        int any_stale = 0;
+        for (int k = 0; k < cnt; k++) {
+            stale[k] = 0U;
+            if (raw_syscall(U_NR_fcntl, (long)snap[k].dir_fd, U_F_GETFD, 0, 0, 0, 0) < 0) {
+                stale[k] = 1U;
+                any_stale = 1;
+                continue;
+            }
+            struct u_stat cst;
+            if (raw_syscall(U_NR_fstat, (long)snap[k].dir_fd,
+                            (long)(uintptr_t)&cst, 0, 0, 0, 0) < 0 ||
+                cst.st_dev != snap[k].dev ||
+                cst.st_ino != snap[k].ino) {
+                stale[k] = 1U;
+                any_stale = 1;
+            }
+        }
+        if (!any_stale) {
+            continue;
+        }
+
+        int to_close[16];
+        int n_close = 0;
+        int changed = 0;
+        u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
+        for (int k = 0; k < cnt; k++) {
+            if (!stale[k]) continue;
+            ovl_dir_slot_t *s = ovl_slot_ptr(snap[k].slot);
+            if (s && s->in_use && s->dir_fd == snap[k].dir_fd &&
+                s->st_dev == snap[k].dev && s->st_ino == snap[k].ino) {
+                if (s->merged_fd >= 0) {
+                    int rfd = ovl_mfd_retire_locked(s->merged_fd);
+                    if (rfd >= 0 && n_close < 16) {
+                        to_close[n_close++] = rfd;
+                    }
+                }
+                s->in_use    = 0;
+                s->merged_fd = -1;
+                changed = 1;
+            }
+        }
+        if (changed) {
+            ovl_recount_dirs_locked();
+        }
+        u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+
+        for (int k = 0; k < n_close; k++) {
+            raw_syscall(U_NR_close, to_close[k], 0, 0, 0, 0, 0);
+        }
+    }
+}
+
 static __attribute__((noinline)) int ovl_dir_track_fd(
     int         dir_fd,
     const char *vpath,
@@ -8855,11 +9427,13 @@ static __attribute__((noinline)) int ovl_dir_track_fd(
         return dir_fd;
     }
     if (g_state.virt_nofile_active &&
+        !(dir_fd >= OVL_DIR_FD_BASE && dir_fd <= OVL_FD_BAND_END) &&
         (uint64_t)dir_fd >= g_state.virt_nofile_cur) {
         raw_syscall(U_NR_close, (long)dir_fd, 0, 0, 0, 0, 0);
         return -U_EMFILE;
     }
     ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
     struct u_stat st;
     if (raw_syscall(U_NR_fstat, dir_fd, (long)(uintptr_t)&st, 0, 0, 0, 0) < 0) {
         return dir_fd;
@@ -8907,7 +9481,7 @@ static __attribute__((noinline)) int ovl_dir_track_fd(
     }
     u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
 
-    /* V3-H-03 & V3-R2-M-01: Probe for closed/reused dir_fd slots in small batches
+    /* Probe for closed/reused dir_fd slots in small batches
      * WITHOUT holding g_ovl_dir_lock across fstat() syscalls. */
     struct {
         int      in_use;
@@ -9135,7 +9709,7 @@ long vfs_overlay_open_mode(
     int clear_wh = 0;
 
     if (is_tmpfile) {
-        /* V3-M-07: O_TMPFILE creates an unnamed regular file inside directory vpath.
+        /* O_TMPFILE creates an unnamed regular file inside directory vpath.
          * Ensure directory vpath exists in upper_dir even when lower-only! */
         if (loc == OVL_NONE || loc == OVL_WHITEOUT) {
             ret = -U_ENOENT;
@@ -9190,7 +9764,7 @@ long vfs_overlay_open_mode(
             ret = -U_ELOOP;
             goto out;
         }
-        /* V3-H-02: Validate O_DIRECTORY and S_IFDIR BEFORE any copy-up/truncation! */
+        /* Validate O_DIRECTORY and S_IFDIR BEFORE any copy-up/truncation! */
         if ((oflags & U_O_DIRECTORY) && (exist_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
             ret = -U_ENOTDIR;
             goto out;
@@ -9201,7 +9775,7 @@ long vfs_overlay_open_mode(
         }
         int trunc_only = ((oflags & U_O_TRUNC) && (exist_mode & VFS_S_IFMT) == VFS_S_IFREG) ? 1 : 0;
         if ((exist_mode & VFS_S_IFMT) == VFS_S_IFREG && !fake_root_0) {
-            /* V3-H-02: Check BOTH R_OK (when O_RDONLY/O_RDWR) and W_OK (when O_WRONLY/O_RDWR/O_TRUNC)
+            /* Check BOTH R_OK (when O_RDONLY/O_RDWR) and W_OK (when O_WRONLY/O_RDWR/O_TRUNC)
              * on lower file BEFORE creating an empty upper copy. */
             int accmode = oflags & 3;
             int need_acc = 0;
@@ -9384,22 +9958,10 @@ long vfs_overlay_mknod(const char *vpath, long mode, long dev) {
         if (ret == -U_EACCES && fake_root_0) {
             ret = vfs_fakeroot_retry_mknodat(sc->path_a, mode, dev);
         }
-        if ((ret == -U_EPERM || ret == -U_EACCES) &&
-            (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT)) {
+        if (ret == -U_EPERM || ret == -U_EACCES) {
             uint32_t ftype = (uint32_t)mode & VFS_S_IFMT;
             if (ftype == 0020000U /* S_IFCHR */ || ftype == 0060000U /* S_IFBLK */) {
-                long pmode  = (mode & 0777L) ? (mode & 0777L) : 0666L;
-                int  oflags = U_O_WRONLY | U_O_CREAT | VFS_O_EXCL | U_O_CLOEXEC;
-                long fd     = vfs_rel_openat(sc->path_a, oflags, pmode);
-                if (fd == -U_EACCES && fake_root_0) {
-                    fd = vfs_fakeroot_openat_retry(sc->path_a, oflags, pmode);
-                }
-                if (fd >= 0) {
-                    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
-                    ret = 0;
-                } else {
-                    ret = fd;
-                }
+                ret = -U_EPERM;
             }
         }
         if (ret == 0) {
@@ -9800,8 +10362,8 @@ static int ovl_hset_mark(
 /* Return 1 if merged overlay directory vpath is empty, 0 if non-empty, <0 on error.
  * Multi-layer aware (#7): walks upper + eligible lowers in self_lmask top-down with
  * hash-set whiteout tracking so mid-layer .wh.* hiding deeper lower entries allows rmdir().
- * V3-C-01: Uses O_NOFOLLOW step-by-step on upper and every lower.
- * V3-M-02: Fails closed on -EACCES / -ELOOP / -ENAMETOOLONG / getdents64 error! */
+ * Uses O_NOFOLLOW step-by-step on upper and every lower.
+ * Fails closed on -EACCES / -ELOOP / -ENAMETOOLONG / getdents64 error! */
 static __attribute__((noinline)) int ovl_dir_is_empty(
     const char *vpath,
     uint16_t    self_lmask
@@ -9964,6 +10526,8 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
 
     long ret = 0;
     int is_rmdir = (flags & U_AT_REMOVEDIR) ? 1 : 0;
+    int need_wh = (anc_lmask != 0U && ovl_any_lower_exists_mask(vpath, vlen, anc_lmask, NULL)) ? 1 : 0;
+    int upper_mutated = 0;
 
     if (is_rmdir) {
         if ((st_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
@@ -9979,13 +10543,20 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
             ret = -U_ENOTEMPTY;
             goto out;
         }
+        if (need_wh) {
+            int we = ovl_build_wh_for_vpath(vpath, vlen, sc->path_c, sizeof(sc->path_c));
+            if (we < 0) {
+                ret = we;
+                goto out;
+            }
+        }
         if (loc == OVL_UPPER) {
             size_t uhost_len = 0U;
             ret = ovl_join_upper(vpath, vlen, sc->path_a, sizeof(sc->path_a), &uhost_len);
             if (ret < 0) {
                 goto out;
             }
-            /* V3-M-04: Move upper dir to a hidden sibling .tdovl_tmp_* BEFORE removing
+            /* Move upper dir to a hidden sibling .tdovl_tmp_* BEFORE removing
              * internal .wh.* markers so failure (-EACCES / concurrent -ENOTEMPTY) never
              * resurrects whiteout-hidden lowerdir entries! */
             ret = ovl_build_tmp_sibling(sc->path_a, uhost_len, sc->path_b, sizeof(sc->path_b));
@@ -10041,11 +10612,21 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
                 }
                 goto out;
             }
+            upper_mutated = 1;
         }
     } else {
         if ((st_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
             ret = -U_EISDIR;
             goto out;
+        }
+        /* Pre-validate whiteout filename length (".wh." + base <= 255) before
+         * unlinking an upper copy so -ENAMETOOLONG never destroys upper edits. */
+        if (need_wh) {
+            int we = ovl_build_wh_for_vpath(vpath, vlen, sc->path_c, sizeof(sc->path_c));
+            if (we < 0) {
+                ret = we;
+                goto out;
+            }
         }
         if (loc == OVL_UPPER) {
             ret = ovl_join_upper(vpath, vlen, sc->path_a, sizeof(sc->path_a), NULL);
@@ -10060,6 +10641,7 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
             if (ret < 0) {
                 goto out;
             }
+            upper_mutated = 1;
             if (had_shadow) {
                 vnet_cleanup_shadow_file(sc->path_c);
             } else {
@@ -10070,7 +10652,7 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
 
     /* If ANY eligible lowerdir has an entry at vpath,
      * create `.wh.<base>` in parent upper dir so lowerdir entry is hidden. */
-    if (anc_lmask != 0U && ovl_any_lower_exists_mask(vpath, vlen, anc_lmask, NULL)) {
+    if (need_wh) {
         int pe = ovl_ensure_parent_dirs(vpath);
         if (pe < 0) {
             ret = pe;
@@ -10087,7 +10669,7 @@ long vfs_overlay_unlinkat(const char *vpath, int flags) {
     ret = 0;
 
 out:
-    if (ret == 0 || (loc == OVL_UPPER && !is_rmdir)) {
+    if (ret == 0 || upper_mutated) {
         vfs_cache_invalidate_paths(is_rmdir ? 1 : 0, is_rmdir ? 1 : 0);
     }
     ulexec_release_scratch(sc);
@@ -10097,8 +10679,8 @@ out:
 /*
  * Iteratively copy up all visible lowerdir descendants of directory root_vpath
  * into upper_dir and mark each copied directory opaque bottom-up (for dir rename).
- * V3-C-01: Uses O_NOFOLLOW step-by-step directory opens on both upper and lower.
- * V3-M-04: Replaces deep recursion (18.2 KB stack / depth-16 limit) with a flat
+ * Uses O_NOFOLLOW step-by-step directory opens on both upper and lower.
+ * Replaces deep recursion (18.2 KB stack / depth-16 limit) with a flat
  * mmap-backed BFS worklist supporting arbitrary directory nesting depth!
  */
 #define OVL_TREE_ARENA_SZ    (512U * 1024U)
@@ -10461,7 +11043,7 @@ long vfs_overlay_rename(
         return -U_EINVAL;
     }
 
-    /* V3-M-04: Validate destination directory emptiness BEFORE copying up source tree! */
+    /* Validate destination directory emptiness BEFORE copying up source tree! */
     if (new_in_ovl && !(flags & U_RENAME_EXCHANGE) && new_exists && new_is_dir) {
         int empty = ovl_dir_is_empty(new_vpath, new_self_lmask);
         if (empty < 0) return empty;
@@ -10517,7 +11099,7 @@ long vfs_overlay_rename(
             ret = ovl_join_upper(new_vpath, new_vlen, eff_new, sizeof(sc->path_b), &eff_new_len);
             if (ret < 0) goto out;
             if (new_exists && new_is_dir && new_loc == OVL_UPPER) {
-                /* V3-M-04: Move existing empty upper dir to a temporary backup sibling
+                /* Move existing empty upper dir to a temporary backup sibling
                  * instead of deleting it before renameat(), so -EXDEV/-EACCES restores it! */
                 ret = ovl_build_tmp_sibling(eff_new, eff_new_len, sc->path_c, sizeof(sc->path_c));
                 if (ret < 0) goto out;
@@ -10581,7 +11163,7 @@ long vfs_overlay_rename(
 
         if (is_exchange) {
             vnet_on_exchange_shadow(eff_old, old_vpath, eff_new, new_vpath);
-            /* V3-M-04: On mount <-> overlay RENAME_EXCHANGE, whichever directory landed on
+            /* On mount <-> overlay RENAME_EXCHANGE, whichever directory landed on
              * the overlay side may now cover lowerdir entries without whiteouts -> mark opaque! */
             if (new_in_ovl && !old_in_ovl && old_is_dir) {
                 if (ovl_build_opq_for_dir(eff_new, eff_new_len,
@@ -10603,7 +11185,7 @@ long vfs_overlay_rename(
             vnet_on_rename_shadow(eff_old, NULL, eff_new, new_vpath);
 
             if (new_in_ovl) {
-                /* V3-M-04: When renaming a directory from a bind-mount into OverlayFS,
+                /* When renaming a directory from a bind-mount into OverlayFS,
                  * mark eff_new opaque BEFORE clearing .wh.<new_base> so lowerdir children
                  * at new_vpath never bleed through! */
                 if (!old_in_ovl && old_is_dir) {
@@ -10632,7 +11214,7 @@ out:
 }
 
 /* =========================================================================
- * Merged getdents64 Directory Stream Builder & FD Lifecycle (V3-P5-04)
+ * Merged getdents64 Directory Stream Builder & FD Lifecycle
  * ========================================================================= */
 
 static long ovl_create_merged_backing_fd(void) {
@@ -10766,7 +11348,7 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
         return err;
     }
 
-    /* V3-M-03: Create a unique fresh backing FD; relocation to OVL_MERGED_FD band
+    /* Create a unique fresh backing FD; relocation to OVL_MERGED_FD band
      * happens atomically inside g_ovl_dir_lock ONLY for the winning thread! */
     long mfd = ovl_create_merged_backing_fd();
     if (mfd < 0) {
@@ -10791,7 +11373,7 @@ static __attribute__((noinline)) long ovl_build_merged_dir(
     int seen_dotdot   = 0;
     int check_uphl_dt = (g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM) ? 1 : 0;
 
-    /* V3-C-01 + #7: Open upper + all eligible lower layers in self_lmask strictly with
+    /* Open upper + all eligible lower layers in self_lmask strictly with
      * O_NOFOLLOW | O_DIRECTORY on EVERY component, and verify (st_dev, st_ino) matches
      * the caller's open dir_fd across ANY opened layer so stale-vpath / symlink-swap TOCTOU
      * can NEVER list host directories outside rootfs/lowers/upper! */
@@ -11000,8 +11582,9 @@ static __attribute__((noinline)) int ovl_prepare_dir_stream(
     struct u_stat *out_st
 ) {
     ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
 
-    /* V3-L-02: Reject O_PATH directory FDs with -EBADF (matching Linux kernel). */
+    /* Reject O_PATH directory FDs with -EBADF (matching Linux kernel). */
     long fl = raw_syscall(U_NR_fcntl, (long)fd, 3L /* F_GETFL */, 0, 0, 0, 0);
     if (fl < 0) {
         return (int)fl;
@@ -11101,6 +11684,9 @@ static __attribute__((noinline)) int ovl_prepare_dir_stream(
             return 0;
         }
         ovl_dir_track_fd(fd, vpath_buf, 0, 0);
+        if (!ulexec_is_ovl_dir_band_fd(fd)) {
+            seccomp_install_ovl_dir_oob_lseek_trap();
+        }
         u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
         cap = g_ovl_dir_cap;
         for (int i = 0; i < cap; i++) {
@@ -11339,6 +11925,7 @@ long vfs_overlay_getdents64(int fd, void *dirp, size_t count) {
     ulexec_release_scratch(sc);
 
     int close_mfd = -1;
+    int extra_close_mfd = -1;
     uint64_t saved_mask;
     u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
     if (!(written == 0U && need_more_space)) {
@@ -11350,10 +11937,18 @@ long vfs_overlay_getdents64(int fd, void *dirp, size_t count) {
             if (written == 0U && cur_pos >= total_size) {
                 s->eof_returned = 1U;
             }
+            if (cur_pos >= total_size &&
+                (fd < OVL_DIR_FD_BASE || fd > OVL_FD_BAND_END)) {
+                extra_close_mfd = ovl_mfd_retire_locked(s->merged_fd);
+                s->merged_fd = -1;
+            }
         }
     }
     close_mfd = ovl_mfd_unpin_locked(merged_fd);
     u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+    if (extra_close_mfd >= 0 && extra_close_mfd != close_mfd) {
+        raw_syscall(U_NR_close, extra_close_mfd, 0, 0, 0, 0, 0);
+    }
     if (close_mfd >= 0) {
         raw_syscall(U_NR_close, close_mfd, 0, 0, 0, 0, 0);
     }
@@ -11366,7 +11961,7 @@ long vfs_overlay_getdents64(int fd, void *dirp, size_t count) {
 }
 
 #if defined(__x86_64__) || defined(__arm__)
-/* V3-M-07: Legacy non-64 SYS_getdents() translation from merged overlay stream. */
+/* Legacy non-64 SYS_getdents() translation from merged overlay stream. */
 long vfs_overlay_getdents(int fd, void *dirp, size_t count) {
     if (!vfs_overlay_active()) {
         return vfs_raw_getdents_filtered(fd, dirp, count);
@@ -11486,6 +12081,7 @@ long vfs_overlay_getdents(int fd, void *dirp, size_t count) {
     ulexec_release_scratch(sc);
 
     int close_mfd = -1;
+    int extra_close_mfd = -1;
     uint64_t saved_mask;
     u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
     if (!(written == 0U && need_more_space)) {
@@ -11497,10 +12093,18 @@ long vfs_overlay_getdents(int fd, void *dirp, size_t count) {
             if (written == 0U && cur_pos >= total_size) {
                 s->eof_returned = 1U;
             }
+            if (cur_pos >= total_size &&
+                (fd < OVL_DIR_FD_BASE || fd > OVL_FD_BAND_END)) {
+                extra_close_mfd = ovl_mfd_retire_locked(s->merged_fd);
+                s->merged_fd = -1;
+            }
         }
     }
     close_mfd = ovl_mfd_unpin_locked(merged_fd);
     u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+    if (extra_close_mfd >= 0 && extra_close_mfd != close_mfd) {
+        raw_syscall(U_NR_close, extra_close_mfd, 0, 0, 0, 0, 0);
+    }
     if (close_mfd >= 0) {
         raw_syscall(U_NR_close, close_mfd, 0, 0, 0, 0, 0);
     }
@@ -11554,6 +12158,7 @@ int64_t vfs_overlay_lseek(int fd, int64_t offset, int whence) {
         goto native_lseek;
     }
     ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
     if (u_atomic_load32_acq(&g_ovl_dir_count) == 0U) {
         goto native_lseek;
     }
@@ -11568,63 +12173,98 @@ int64_t vfs_overlay_lseek(int fd, int64_t offset, int whence) {
     int found = 0;
     uint64_t saved_mask;
 
-    u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
-    int cap = g_ovl_dir_cap;
-    for (int i = 0; i < cap; i++) {
-        ovl_dir_slot_t *s = ovl_slot_ptr(i);
-        if (s && s->in_use && s->dir_fd == fd) {
-            if (s->st_dev == st.st_dev && s->st_ino == st.st_ino) {
-                found = 1;
-                if (whence == U_SEEK_SET && offset == 0) {
-                    /* rewinddir(): drop cached merged_fd so next getdents64 refreshes! */
-                    close_mfd       = ovl_mfd_retire_locked(s->merged_fd);
-                    s->merged_fd    = -1;
-                    s->pos          = 0;
-                    s->size         = 0;
-                    s->eof_returned = 0U;
-                    ret = 0;
-                } else if (whence == U_SEEK_SET && offset > 0) {
-                    s->pos = offset;
-                    if (s->size == 0 || offset < s->size) {
+    for (int pass = 0; pass < 2; pass++) {
+        close_mfd = -1;
+        ret = -U_EINVAL;
+        found = 0;
+        int need_materialize = 0;
+
+        u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
+        int cap = g_ovl_dir_cap;
+        for (int i = 0; i < cap; i++) {
+            ovl_dir_slot_t *s = ovl_slot_ptr(i);
+            if (s && s->in_use && s->dir_fd == fd) {
+                if (s->st_dev == st.st_dev && s->st_ino == st.st_ino) {
+                    found = 1;
+                    if (whence == U_SEEK_SET && offset == 0) {
+                        /* rewinddir(): drop cached merged_fd so next getdents64 refreshes! */
+                        close_mfd       = ovl_mfd_retire_locked(s->merged_fd);
+                        s->merged_fd    = -1;
+                        s->pos          = 0;
+                        s->size         = 0;
                         s->eof_returned = 0U;
-                    }
-                    ret = offset;
-                } else if (whence == U_SEEK_CUR) {
-                    int64_t np = s->pos + offset;
-                    if (np < 0) {
-                        ret = -U_EINVAL;
-                    } else {
-                        s->pos = np;
-                        if (s->size == 0 || np < s->size) {
+                        ret = 0;
+                    } else if (whence == U_SEEK_SET && offset > 0) {
+                        s->pos = offset;
+                        if (s->size == 0 || offset < s->size) {
                             s->eof_returned = 0U;
                         }
-                        ret = np;
-                    }
-                } else if (whence == U_SEEK_END) {
-                    int64_t np = s->size + offset;
-                    if (np < 0) {
-                        ret = -U_EINVAL;
-                    } else {
-                        s->pos = np;
-                        if (s->size == 0 || np < s->size) {
-                            s->eof_returned = 0U;
+                        ret = offset;
+                    } else if (whence == U_SEEK_CUR) {
+                        int64_t np = s->pos + offset;
+                        if (np < 0) {
+                            ret = -U_EINVAL;
+                        } else {
+                            s->pos = np;
+                            if (s->size == 0 || np < s->size) {
+                                s->eof_returned = 0U;
+                            }
+                            ret = np;
                         }
-                        ret = np;
+                    } else if (whence == U_SEEK_END) {
+                        if (pass == 0 && s->merged_fd < 0 && s->size == 0) {
+                            need_materialize = 1;
+                        } else if (offset > 0 && s->size > 0x7fffffffffffffffLL - offset) {
+                            ret = -U_EOVERFLOW;
+                        } else {
+                            int64_t np = s->size + offset;
+                            if (np < 0) {
+                                ret = -U_EINVAL;
+                            } else {
+                                s->pos = np;
+                                s->eof_returned = (np >= s->size) ? 1U : 0U;
+                                ret = np;
+                            }
+                        }
                     }
+                } else {
+                    close_mfd    = ovl_mfd_retire_locked(s->merged_fd);
+                    s->in_use    = 0;
+                    s->merged_fd = -1;
+                    ovl_recount_dirs_locked();
                 }
-            } else {
-                close_mfd    = ovl_mfd_retire_locked(s->merged_fd);
-                s->in_use    = 0;
-                s->merged_fd = -1;
-                ovl_recount_dirs_locked();
+                break;
             }
+        }
+        u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+
+        if (close_mfd >= 0) {
+            raw_syscall(U_NR_close, close_mfd, 0, 0, 0, 0, 0);
+        }
+        if (!need_materialize) {
             break;
         }
-    }
-    u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
-
-    if (close_mfd >= 0) {
-        raw_syscall(U_NR_close, close_mfd, 0, 0, 0, 0, 0);
+        int m_slot = -1;
+        int m_mfd  = -1;
+        int64_t m_pos  = 0;
+        int64_t m_size = 0;
+        struct u_stat m_st;
+        int pr = ovl_prepare_dir_stream(fd, &m_slot, &m_mfd, &m_pos, &m_size, &m_st);
+        if (pr < 0) {
+            return (int64_t)pr;
+        }
+        if (m_mfd >= 0) {
+            int unpin_close = -1;
+            u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
+            unpin_close = ovl_mfd_unpin_locked(m_mfd);
+            u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+            if (unpin_close >= 0) {
+                raw_syscall(U_NR_close, unpin_close, 0, 0, 0, 0, 0);
+            }
+        }
+        if (pr == 0) {
+            goto native_lseek;
+        }
     }
     if (!found) {
 native_lseek:
@@ -11725,7 +12365,7 @@ int vfs_overlay_collect_internal_fds(
     return n;
 }
 
-/* V3-R3-L-04: Hold g_ovl_dir_lock across raw_syscall(U_NR_close, fd) for tracked
+/* Hold g_ovl_dir_lock across raw_syscall(U_NR_close, fd) for tracked
  * OverlayFS dirFDs so a concurrent thread reusing fd can NEVER have its fresh
  * slot evicted by a delayed post-close cleanup! */
 int vfs_overlay_try_close_fd(int fd, long *out_ret) {
@@ -11733,6 +12373,7 @@ int vfs_overlay_try_close_fd(int fd, long *out_ret) {
         return 0;
     }
     ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
     if (u_atomic_load32_acq(&g_ovl_dir_count) == 0U) {
         return 0;
     }
@@ -11769,6 +12410,7 @@ void vfs_overlay_on_fd_close(int fd) {
         return;
     }
     ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
     if (u_atomic_load32_acq(&g_ovl_dir_count) == 0U) {
         return;
     }
@@ -11797,6 +12439,7 @@ void vfs_overlay_on_fd_dup(int oldfd, int newfd) {
         return;
     }
     ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
     if (u_atomic_load32_acq(&g_ovl_dir_count) == 0U) {
         return;
     }
@@ -11840,6 +12483,126 @@ void vfs_overlay_on_fd_dup(int oldfd, int newfd) {
         (void)ovl_dir_track_fd(newfd, sc->path_a, 0, 0);
     }
     ulexec_release_scratch(sc);
+}
+
+/* Duplicate a tracked OverlayFS directory FD into the seccomp-trapped band
+ * [ULEXEC_OVL_DIR_FD_BASE..ULEXEC_OVL_FD_BAND_END] so lseek()/close() stay intercepted. */
+__attribute__((noinline)) long vfs_overlay_dup_dir_fd(int oldfd, long min_fd, int cloexec) {
+    if (min_fd < 0L || (int64_t)min_fd > 0x7fffffffLL) {
+        return -U_EINVAL;
+    }
+    long fcmd = cloexec ? U_F_DUPFD_CLOEXEC : U_F_DUPFD;
+    if (!vfs_overlay_active() || oldfd < 0 || u_atomic_load32_acq(&g_ovl_dir_count) == 0U) {
+        long nfd = (min_fd == 0L && !cloexec)
+                   ? raw_syscall(U_NR_dup, (long)oldfd, 0, 0, 0, 0, 0)
+                   : raw_syscall(U_NR_fcntl, (long)oldfd, fcmd, min_fd, 0, 0, 0);
+        if (nfd >= 0 && g_state.virt_nofile_active && (uint64_t)nfd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
+            return -U_EMFILE;
+        }
+        return nfd;
+    }
+    ovl_mfd_reap_fork_unlocked();
+    ovl_reap_stale_untrapped_dirs();
+
+    struct u_stat st;
+    long sr = raw_syscall(U_NR_fstat, (long)oldfd, (long)(uintptr_t)&st, 0, 0, 0, 0);
+    if (sr < 0) {
+        return sr;
+    }
+
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
+        return -U_ENOMEM;
+    }
+    sc->path_a[0] = '\0';
+    int found = 0;
+    int stale_mfd = -1;
+    uint64_t saved_mask;
+
+    u_pid_spin_lock_sig(&g_ovl_dir_lock, &saved_mask);
+    int cap = g_ovl_dir_cap;
+    for (int i = 0; i < cap; i++) {
+        ovl_dir_slot_t *s = ovl_slot_ptr(i);
+        if (s && s->in_use && s->dir_fd == oldfd) {
+            if (s->st_dev == st.st_dev && s->st_ino == st.st_ino) {
+                char *vp = ovl_slot_vpath(i);
+                if (vp) {
+                    u_strcpy_safe(sc->path_a, sizeof(sc->path_a), vp);
+                    found = 1;
+                }
+            } else {
+                stale_mfd    = ovl_mfd_retire_locked(s->merged_fd);
+                s->in_use    = 0;
+                s->merged_fd = -1;
+                ovl_recount_dirs_locked();
+            }
+            break;
+        }
+    }
+    u_pid_spin_unlock_sig(&g_ovl_dir_lock, saved_mask);
+
+    if (stale_mfd >= 0) {
+        raw_syscall(U_NR_close, stale_mfd, 0, 0, 0, 0, 0);
+    }
+
+    if (!found || sc->path_a[0] != '/') {
+        ulexec_release_scratch(sc);
+        long nfd = (min_fd == 0L && !cloexec)
+                   ? raw_syscall(U_NR_dup, (long)oldfd, 0, 0, 0, 0, 0)
+                   : raw_syscall(U_NR_fcntl, (long)oldfd, fcmd, min_fd, 0, 0, 0);
+        if (nfd >= 0 && g_state.virt_nofile_active && (uint64_t)nfd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
+            return -U_EMFILE;
+        }
+        return nfd;
+    }
+
+    long nfd = -U_EMFILE;
+    if (g_state.virt_nofile_active) {
+        long probe = raw_syscall(U_NR_fcntl, (long)oldfd, fcmd, min_fd, 0, 0, 0);
+        if (probe < 0) {
+            ulexec_release_scratch(sc);
+            return probe;
+        }
+        if ((uint64_t)probe >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, probe, 0, 0, 0, 0, 0);
+            ulexec_release_scratch(sc);
+            return -U_EMFILE;
+        }
+        if (probe >= (long)OVL_DIR_FD_BASE && probe <= (long)OVL_FD_BAND_END) {
+            nfd = probe;
+        } else {
+            raw_syscall(U_NR_close, probe, 0, 0, 0, 0, 0);
+        }
+    }
+
+    if (nfd < 0 && min_fd <= (long)OVL_FD_BAND_END) {
+        long start = (min_fd > (long)OVL_DIR_FD_BASE) ? min_fd : (long)OVL_DIR_FD_BASE;
+        int hfd = ovl_try_dup_to_band(oldfd, fcmd, (int)start, -1);
+        if (hfd >= 0) {
+            nfd = (long)hfd;
+        }
+    }
+
+    if (nfd < 0) {
+        nfd = (min_fd == 0L && !cloexec)
+              ? raw_syscall(U_NR_dup, (long)oldfd, 0, 0, 0, 0, 0)
+              : raw_syscall(U_NR_fcntl, (long)oldfd, fcmd, min_fd, 0, 0, 0);
+        if (nfd < 0) {
+            ulexec_release_scratch(sc);
+            return nfd;
+        }
+        if (g_state.virt_nofile_active && (uint64_t)nfd >= g_state.virt_nofile_cur) {
+            raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
+            ulexec_release_scratch(sc);
+            return -U_EMFILE;
+        }
+    }
+
+    (void)ovl_dir_track_fd((int)nfd, sc->path_a, cloexec ? U_O_CLOEXEC : 0, 0);
+    ulexec_release_scratch(sc);
+    return nfd;
 }
 
 void vfs_overlay_on_fd_close_range(unsigned int first, unsigned int last) {

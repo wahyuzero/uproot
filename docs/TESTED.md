@@ -14,9 +14,9 @@ Factual record of Android/Linux hosts and guest distributions verified with `uPr
 
 | Host | Arch / GPU | Kernel (`uname -a` / release) | What Was Tested |
 |---|---|---|---|
-| **Samsung Galaxy Note10+** (`SM-N975F`, Exynos 9825, 12 GB RAM, Android 12 / SDK 31, non-root Termux) | `aarch64` (`4 KB` pages) · **ARM Mali-G76 MP12** | `Linux localhost 4.14.113-24230781 #1 SMP PREEMPT Mon May 9 19:41:47 KST 2022 aarch64 Android` | Core VFS, multi-layer OverlayFS (`--lower`/`--upper`/`--ephemeral`/`--diff`), virtual namespaces (Chromium & Firefox without `--no-sandbox`), Matryoshka mounts & Anti-LMKD/PPK, 10 distro variants, and **experimental `--gpu` & `--gpu=memfd`** (EGL/GLES 3.2, Vulkan 1.1+, Mesa Zink GL 4.2/4.3, GTK4, Weston Wayland, VA-API/`AMediaCodec`, Debian `glibc` + Alpine `musl` + Termux `Bionic`) |
-| **Xiaomi Redmi 14C** (`2409BRN2CY`, MediaTek `mt6768`, ~5.6 GiB RAM, Android 14 / SDK 34, non-root Termux) | `aarch64` (`4 KB` pages) · **ARM Mali-G52 MC2** | `Linux localhost 5.10.209-android12-9-00016-g7c6bbcca33e1-ab12029497 #1 SMP PREEMPT Fri Jun 28 13:58:53 UTC 2024 aarch64 Android` | Core POSIX/VFS/signals/net, multi-layer OverlayFS, `/sdcard` `noexec` ELF/`dlopen`, `GCC`/`Rust`/`Go`/`Node`, X11/Wayland desktops & browsers, `install.sh` + `uproot-distro`, and **experimental `--gpu` & `--gpu=memfd`** (EGL/GLES 3.2, Vulkan 1.1+, Mesa Zink, GTK4, Weston Wayland, VA-API/`AMediaCodec`) |
-| **Xiaomi Redmi 10C** (Qualcomm Snapdragon 680, non-root Termux) | `aarch64` (`4 KB` pages) · Qualcomm Adreno 610 *(GPU not yet tested)* | `Linux localhost 4.19.157-perf-gc9801239f692 #1 SMP PREEMPT Mon Jun 27 19:46:34 WIB 2022 aarch64 Android` | **Core runtime only:** prebuilt `install.sh`, Alpine minirootfs boot, OverlayFS `--upper`, AArch64 fast-path & `--no-fast-svc`, and `uproot-bench` (`--with-proot` + `--syscall`). **`--gpu` has not yet been tested on Snapdragon / Adreno.** |
+| **Samsung Galaxy Note10+** (`SM-N975F`, Exynos 9825, Android 12, non-root Termux) | `aarch64` (`4 KB`) · **ARM Mali-G76 MP12** | `Linux 4.14.113` | Core runtime, OverlayFS, browsers without `--no-sandbox`, 10 distros, and `--gpu` / `--gpu=memfd` / `--gpu=drm` (GLES 3.2, Vulkan 1.1, Mesa Zink, Wayland, VA-API/`AMediaCodec`, `glibc`/`musl`/Bionic) |
+| **Xiaomi Redmi 14C** (`2409BRN2CY`, MediaTek `mt6768`, Android 14, non-root Termux) | `aarch64` (`4 KB`) · **ARM Mali-G52 MC2** | `Linux 5.10.209` | Core runtime, OverlayFS, `/sdcard` execution, toolchains, desktops & browsers, `install.sh` + `uproot-distro`, and `--gpu` / `--gpu=memfd` (GLES 3.2, Vulkan 1.1, Mesa Zink, Wayland, VA-API/`AMediaCodec`) |
+| **Xiaomi Redmi 10C** (Qualcomm Snapdragon 680, Android 11, non-root Termux) | `aarch64` (`4 KB`) · **Qualcomm Adreno 610** | `Linux 4.19.157` | Core runtime, OverlayFS, `uproot-bench`, and `--gpu` / `--gpu=memfd` / `--gpu=drm` (GLES 3.2, Vulkan 1.1, VirGL, Qualcomm `AMediaCodec` H.264/HEVC, `musl` & Bionic) |
 | **GitHub Actions CI (`ubuntu-latest`)** | `x86_64` (`4 KB` pages) | Linux `6.x` | Clean 3-arch builds (`x86_64`, `armv7l`, `aarch64`), `aarch64` NEON/`x28`/frame invariants, and native `x86_64` runtime checks |
 
 ---
@@ -48,16 +48,14 @@ Factual record of Android/Linux hosts and guest distributions verified with `uPr
 ## 3. Known Limitations & Hardware Gaps
 
 ### Kernel & Android Host Constraints
-- **Remaining core edge cases (GPU prioritized first):** Many core syscall/runtime edge cases are still being worked through because recent development prioritized bringing up the GPU stack first. The GPU layer is intentionally kept modular and decoupled from `src/` so core stability work proceeds independently.
-- **GPU testing coverage (Mali-only so far):** `--gpu` and `--gpu=memfd` have only been verified on **2 ARM Mali GPUs (`Mali-G52 MC2`, `Mali-G76 MP12`)**. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested.**
-- **39-bit user VA (tested ARM64 phones: `4.14.113` and `5.10.209`):** `GCC 14` `libasan8` (Debian 13) hardcodes a 48-bit shadow address (`0x500000000000`) and fails with `ENOMEM` on 39-bit VA kernels. `GCC 12` ASan (Debian 12) runs fine on both 39-bit phones.
-- **Linux `< 5.13` (no Landlock LSM):** Arch `pacman 7` filesystem sandboxing requires Landlock; set `DisableSandboxFilesystem` in `/etc/pacman.conf` on pre-5.13 kernels (`alpm` UID switch still works).
-- **Termux rootfs unpacking:** Android blocks `link()` (`EACCES`) and Termux defaults to `umask 0077`. `uproot-distro install` handles rootfs extraction safely.
-- **Unprivileged Android limits:** Real host `CAP_SYS_ADMIN` / `CAP_NET_RAW` syscalls (`mount`, real `chroot`, raw sockets, unprivileged user namespaces) remain blocked by the Android kernel.
+- **GPU testing coverage:** `--gpu` has been verified on **ARM Mali (`G52`, `G76`)** and **Qualcomm Adreno (`610` / Snapdragon 680)**. Newer Adreno, Mali, PowerVR, and Xclipse GPUs remain untested. On proprietary Vulkan 1.1 drivers that lack timeline semaphores (such as Adreno 610), desktop OpenGL uses `--gpu=drm` (VirGL) instead of Zink.
+- **39-bit user VA (tested ARM64 phones):** `GCC 14` ASan (`libasan8`) expects 48-bit VA and fails with `ENOMEM` on 39-bit kernels (`GCC 12` ASan works fine).
+- **Linux `< 5.13` (no Landlock):** Arch `pacman 7` needs `DisableSandboxFilesystem` in `/etc/pacman.conf` on pre-5.13 kernels.
+- **Unprivileged Android limits:** Real host `CAP_SYS_ADMIN` / `CAP_NET_RAW` operations remain blocked by the Android kernel.
 
 ### Not Yet Hardware-Verified
-- **GPU acceleration (`--gpu`) on Qualcomm Snapdragon / Adreno (and PowerVR / Xclipse) GPUs**
-- **Android <= 11 (`Linux 3.5–4.9`) & native 32-bit `armv7l` devices**
+- **Broader Android GPUs** (newer Adreno / Turnip, newer Mali / Valhall, PowerVR, Xclipse)
+- **Android <= 10 (`Linux 3.5–4.9`) & native 32-bit `armv7l` devices**
 - **Android 15–16 (`16 KB` kernel page size)**
 - **ARMv9 BTI hardware & `48-bit` VA ARM64 Android kernels**
 - **RPM / Fedora (`dnf` / `rpm`)**

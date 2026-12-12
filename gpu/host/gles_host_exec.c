@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define UGPU_DMA_BUF_IOCTL_SYNC 0x40086200UL
@@ -344,32 +345,227 @@ void ugpu_host_gles_init_procs(void) {
 }
 
 static ugpu_host_ctx_t *get_cur_ctx(ugpu_host_thread_t *th) {
-    if (!th->cur_ctx_id) return NULL;
-    for (int i = 0; i < UGPU_MAX_CTX; i++) {
-        if (g_ctxs[i].used && g_ctxs[i].id == th->cur_ctx_id) return &g_ctxs[i];
-    }
-    return NULL;
+    /* cur_ctx is pinned via cur_ctx->in_use++ for the entire time it is bound on th */
+    return th ? th->cur_ctx : NULL;
 }
 
-static ugpu_host_surf_t *get_surf_by_id(uint32_t id) {
-    if (!id) return NULL;
-    for (int i = 0; i < UGPU_MAX_SURF; i++) {
-        if (g_surfs[i].used && g_surfs[i].id == id) return &g_surfs[i];
+/* Verify that a host buffer object is actually bound before interpreting guest offset as a GPU buffer offset */
+static int host_has_bound_buffer(ugpu_host_thread_t *th, GLenum binding_pname) {
+    if (!th || !th->cur_ctx_id || !g_gl.GetIntegerv) return 0;
+    if ((binding_pname == 0x88EDU /* GL_PIXEL_PACK_BUFFER_BINDING */ ||
+         binding_pname == 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */ ||
+         binding_pname == 0x8F43U /* GL_DRAW_INDIRECT_BUFFER_BINDING */) &&
+        th->gl_major < 3) {
+        return 0;
     }
-    return NULL;
+    GLint bound = 0;
+    g_gl.GetIntegerv(binding_pname, &bound);
+    return bound != 0;
+}
+
+/* Verify that a guest-supplied string buffer contains a NUL terminator within max_len bytes. */
+static const char *host_cstr_bounded(const uint8_t *p, size_t max_len) {
+    if (!p || max_len == 0) return NULL;
+    if (memchr(p, '\0', max_len) == NULL) return NULL;
+    return (const char *)p;
+}
+
+/* Defense-in-depth validation of DMABUF plane dimensions, stride multiple, and mapped byte span. */
+static int host_dmabuf_plane_valid(uint32_t w, uint32_t h, uint32_t bpp, uint32_t pitch, size_t avail) {
+    if (w == 0U || h == 0U || w > 8192U || h > 8192U || bpp == 0U) return 0;
+    if (pitch == 0U || (pitch % bpp) != 0U) return 0;
+    uint64_t row_bytes = (uint64_t)w * (uint64_t)bpp;
+    if ((uint64_t)pitch < row_bytes) return 0;
+    uint64_t span = (uint64_t)pitch * (uint64_t)(h - 1U) + row_bytes;
+    return span <= (uint64_t)avail;
+}
+
+static uint64_t host_gl_type_size(GLenum type) {
+    switch (type) {
+    case GL_BYTE:
+    case GL_UNSIGNED_BYTE:  return 1ULL;
+    case GL_SHORT:
+    case GL_UNSIGNED_SHORT:
+    case GL_HALF_FLOAT:
+    case 0x8D61 /* GL_HALF_FLOAT_OES */: return 2ULL;
+    case GL_INT:
+    case GL_UNSIGNED_INT:
+    case GL_FLOAT:
+    case GL_FIXED:          return 4ULL;
+    default:                return 4ULL; /* conservative upper bound for unknown component type */
+    }
+}
+
+static uint64_t host_gl_pixel_bpp(GLenum format, GLenum type) {
+    switch (type) {
+    case 0x8032 /* GL_UNSIGNED_BYTE_3_3_2 */:
+    case 0x8362 /* GL_UNSIGNED_BYTE_2_3_3_REV */: return 1ULL;
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case 0x8364 /* GL_UNSIGNED_SHORT_5_6_5_REV */:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case 0x8365 /* GL_UNSIGNED_SHORT_4_4_4_4_REV */:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+    case 0x8366 /* GL_UNSIGNED_SHORT_1_5_5_5_REV */: return 2ULL;
+    case 0x8035 /* GL_UNSIGNED_INT_8_8_8_8 */:
+    case 0x8367 /* GL_UNSIGNED_INT_8_8_8_8_REV */:
+    case 0x8036 /* GL_UNSIGNED_INT_10_10_10_2 */:
+    case GL_UNSIGNED_INT_2_10_10_10_REV:
+    case GL_INT_2_10_10_10_REV:
+    case GL_UNSIGNED_INT_10F_11F_11F_REV:
+    case GL_UNSIGNED_INT_5_9_9_9_REV:
+    case GL_UNSIGNED_INT_24_8: return 4ULL;
+    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: return 8ULL;
+    default: break;
+    }
+    uint64_t comps = 4ULL;
+    switch (format) {
+    case GL_RED:
+    case GL_RED_INTEGER:
+    case GL_ALPHA:
+    case GL_LUMINANCE:
+    case GL_DEPTH_COMPONENT:
+    case 0x1901 /* GL_STENCIL_INDEX */: comps = 1ULL; break;
+    case GL_RG:
+    case GL_RG_INTEGER:
+    case GL_LUMINANCE_ALPHA:
+    case GL_DEPTH_STENCIL: comps = 2ULL; break;
+    case GL_RGB:
+    case GL_RGB_INTEGER:
+    case 0x8C40 /* GL_SRGB */:
+    case 0x80E0 /* GL_BGR_EXT */: comps = 3ULL; break;
+    case GL_RGBA:
+    case GL_RGBA_INTEGER:
+    case GL_BGRA_EXT:
+    case 0x8C42 /* GL_SRGB_ALPHA */:
+    case 0x8C43 /* GL_SRGB8_ALPHA8 */: comps = 4ULL; break;
+    default: comps = 4ULL; break;
+    }
+    return comps * host_gl_type_size(type);
+}
+
+/* Overflow-safe byte-span computation for GLES pixel pack/unpack transfers.
+ * Returns 1 on valid dimensions (writing byte count to *out_bytes), 0 on negative dims or overflow. */
+static int host_gl_image_bytes_checked(int32_t width, int32_t height, int32_t depth,
+                                       GLenum format, GLenum type,
+                                       int32_t align, int32_t row_len,
+                                       int32_t skip_rows, int32_t skip_pixels,
+                                       int32_t img_height, int32_t skip_images,
+                                       uint64_t *out_bytes) {
+    *out_bytes = 0ULL;
+    if (width < 0 || height < 0 || depth < 0) return 0;
+    if (width == 0 || height == 0 || depth == 0) return 1;
+    uint64_t bpp = host_gl_pixel_bpp(format, type);
+    if (bpp == 0ULL) return 0;
+    uint64_t w = (uint64_t)width;
+    uint64_t h = (uint64_t)height;
+    uint64_t d = (uint64_t)depth;
+    uint64_t rpx = (row_len > 0) ? (uint64_t)row_len : w;
+    if (rpx > UINT64_MAX / bpp) return 0;
+    uint64_t row_b = rpx * bpp;
+    uint64_t al = (align == 1 || align == 2 || align == 4 || align == 8) ? (uint64_t)align : 4ULL;
+    if (row_b > UINT64_MAX - (al - 1ULL)) return 0;
+    uint64_t stride = (row_b + al - 1ULL) & ~(al - 1ULL);
+    uint64_t ih = (img_height > 0) ? (uint64_t)img_height : h;
+    uint64_t sp = (skip_pixels > 0) ? (uint64_t)skip_pixels : 0ULL;
+    uint64_t sr = (skip_rows > 0) ? (uint64_t)skip_rows : 0ULL;
+    uint64_t si = (skip_images > 0) ? (uint64_t)skip_images : 0ULL;
+
+    if (sp > UINT64_MAX - w) return 0;
+    uint64_t last_px = sp + w;
+    if (last_px > UINT64_MAX / bpp) return 0;
+    uint64_t last_row = last_px * bpp;
+
+    if (si > UINT64_MAX - (d - 1ULL)) return 0;
+    uint64_t total_slices = si + (d - 1ULL);
+    if (ih > 0ULL && total_slices > UINT64_MAX / ih) return 0;
+    uint64_t slice_rows = total_slices * ih;
+    if (slice_rows > UINT64_MAX - sr) return 0;
+    uint64_t prefix_rows = slice_rows + sr;
+    if (prefix_rows > UINT64_MAX - (h - 1ULL)) return 0;
+    uint64_t full_rows = prefix_rows + (h - 1ULL);
+    if (stride > 0ULL && full_rows > UINT64_MAX / stride) return 0;
+    uint64_t body = full_rows * stride;
+    if (body > UINT64_MAX - last_row) return 0;
+    *out_bytes = body + last_row;
+    return 1;
+}
+
+static uint64_t host_gl_unif_vec_bytes(uint32_t kind) {
+    switch (kind) {
+    case UGPU_UNIF_1FV: case UGPU_UNIF_1IV: case UGPU_UNIF_1UIV: return 4ULL;
+    case UGPU_UNIF_2FV: case UGPU_UNIF_2IV: case UGPU_UNIF_2UIV: return 8ULL;
+    case UGPU_UNIF_3FV: case UGPU_UNIF_3IV: case UGPU_UNIF_3UIV: return 12ULL;
+    case UGPU_UNIF_4FV: case UGPU_UNIF_4IV: case UGPU_UNIF_4UIV: return 16ULL;
+    default: return 0ULL;
+    }
+}
+
+static uint64_t host_gl_unif_mat_bytes(uint32_t kind) {
+    switch (kind) {
+    case UGPU_UMAT_2FV: return 16ULL;
+    case UGPU_UMAT_3FV: return 36ULL;
+    case UGPU_UMAT_4FV: return 64ULL;
+    case UGPU_UMAT_2X3FV: case UGPU_UMAT_3X2FV: return 24ULL;
+    case UGPU_UMAT_2X4FV: case UGPU_UMAT_4X2FV: return 32ULL;
+    case UGPU_UMAT_3X4FV: case UGPU_UMAT_4X3FV: return 48ULL;
+    default: return 0ULL;
+    }
+}
+
+void ugpu_host_delete_gl_items(const ugpu_def_gl_t *items, uint32_t cnt) {
+    if (!items || cnt == 0) return;
+    for (uint32_t i = 0; i < cnt; i++) {
+        GLuint id = items[i].id;
+        if (!id) continue;
+        if (items[i].kind == UGPU_DEF_GL_FBO) {
+            if (g_gl.DeleteFramebuffers) g_gl.DeleteFramebuffers(1, &id);
+        } else if (items[i].kind == UGPU_DEF_GL_TEX) {
+            if (g_gl.DeleteTextures) g_gl.DeleteTextures(1, &id);
+        } else if (items[i].kind == UGPU_DEF_GL_RB) {
+            if (g_gl.DeleteRenderbuffers) g_gl.DeleteRenderbuffers(1, &id);
+        }
+    }
 }
 
 GLuint ugpu_host_resolve_fbo(ugpu_host_thread_t *th, GLenum target, GLuint guest_fbo) {
     if (guest_fbo != 0) return guest_fbo;
     uint32_t sid = (target == GL_READ_FRAMEBUFFER) ? th->cur_read_surf_id : th->cur_draw_surf_id;
-    ugpu_host_surf_t *s = get_surf_by_id(sid);
-    if (s) {
-        if (!s->gl_ready || s->owner_ctx_id != th->cur_ctx_id) {
-            ugpu_host_ensure_surf_gl(th, s);
+    if (!sid || !th->cur_ctx) return 0;
+
+    ugpu_host_surf_t *s = NULL;
+    pthread_mutex_lock(&g_reg_mtx);
+    for (int i = 0; i < UGPU_MAX_SURF; i++) {
+        if (g_surfs[i].used && !g_surfs[i].destroying && g_surfs[i].id == sid &&
+            ugpu_pid_owns(th->peer_pid, g_surfs[i].owner_pid)) {
+            s = &g_surfs[i];
+            s->refcnt++;
+            break;
         }
-        return s->render_fbo;
     }
-    return 0;
+    pthread_mutex_unlock(&g_reg_mtx);
+    if (!s) return 0;
+
+    th->surf_guard = (ugpu_surf_op_guard_t){ th, s, NULL, NULL };
+    ugpu_bus_push_cleanup(ugpu_host_surf_op_guard_cleanup_cb, &th->surf_guard);
+
+    GLuint fbo = 0;
+    pthread_mutex_lock(s->mtx);
+    th->surf_guard.held_mtx = s->mtx;
+    if (!s->destroying) {
+        ugpu_host_ensure_surf_gl(th, s);
+        fbo = s->render_fbo;
+    }
+    th->surf_guard.held_mtx = NULL;
+    pthread_mutex_unlock(s->mtx);
+
+    ugpu_bus_pop_cleanup();
+    th->surf_guard = (ugpu_surf_op_guard_t){ NULL, NULL, NULL, NULL };
+
+    pthread_mutex_lock(&g_reg_mtx);
+    if (s->destroying) fbo = 0;
+    ugpu_host_surf_release_locked(th, s);
+    pthread_mutex_unlock(&g_reg_mtx);
+    return fbo;
 }
 
 void ugpu_host_destroy_surf_gl(ugpu_host_surf_t *s) {
@@ -405,10 +601,21 @@ int ugpu_host_ensure_surf_gl(ugpu_host_thread_t *th, ugpu_host_surf_t *s) {
         g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_align);
     }
 
-    if (s->gl_ready && s->owner_ctx_id == th->cur_ctx_id) {
-        ugpu_host_destroy_surf_gl(s);
+    if (s->gl_ready) {
+        if (s->owner_ctx_id == th->cur_ctx_id) {
+            ugpu_host_destroy_surf_gl(s);
+        } else {
+            /* Objects belonged to another context; defer their deletion onto that owner context */
+            ugpu_def_gl_t items[3 + 2 * UGPU_SWAP_SLOTS];
+            uint32_t cnt = 0, old_owner = 0;
+            ugpu_host_surf_extract_gl(s, items, &cnt, &old_owner);
+            if (cnt > 0 && old_owner) {
+                pthread_mutex_lock(&g_reg_mtx);
+                ugpu_host_defer_gl_locked(old_owner, items, cnt);
+                pthread_mutex_unlock(&g_reg_mtx);
+            }
+        }
     } else {
-        /* Objects belonged to another context; drop stale IDs */
         s->render_fbo = 0;
         s->render_color_tex = 0;
         s->render_ds_rb = 0;
@@ -582,15 +789,17 @@ static void discard_surf_depth_stencil(ugpu_host_ctx_t *ctx, ugpu_host_surf_t *s
     }
 }
 
-int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
+int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_ctx_t *ctx,
+                           ugpu_host_surf_t *s,
                            int flip_y, int want_fence, int *out_fence_fd) {
     if (out_fence_fd) *out_fence_fd = -1;
-    ugpu_host_ctx_t *ctx = get_cur_ctx(th);
+    if (!ctx) ctx = get_cur_ctx(th);
     if (!ctx || !s || !s->gl_ready) return -1;
 
     ugpu_swap_slot_t *slot = &s->slots[s->cur_slot];
 
     if (s->backing_type == UGPU_BACKING_MEMFD) {
+        if (!slot->memfd_map || slot->memfd_map == MAP_FAILED) return -1;
         /* Universal MEMFD fallback: glReadPixels + Y-flip + RGBA->BGRA into shared memfd */
         GLint prev_read_fbo = 0, prev_pack_align = 4;
         GLint prev_pbo = 0, prev_row_len = 0, prev_skip_rows = 0, prev_skip_px = 0;
@@ -655,9 +864,10 @@ int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
     /* Ultra-fast hardware glBlitFramebuffer Y-flip path (ES 3.0+ & native BGRA AHB):
      * Saves only 3 GL states (read/draw FBO + scissor) instead of 18+ queries + shader/VAO switch!
      * Runtime-probed once on first clean frame; falls back to fullscreen shader if any driver rejects it. */
+    int blit_state = atomic_load_explicit(&g_api.blit_present_state, memory_order_relaxed);
     if (ctx->client_major >= 3 && (g_api.caps & UGPU_CAP_AHB_BGRA) &&
-        g_gl.BlitFramebuffer && g_api.blit_present_state >= 0) {
-        int can_use_blit = (g_api.blit_present_state == 1);
+        g_gl.BlitFramebuffer && blit_state >= 0) {
+        int can_use_blit = (blit_state == 1);
         int probing = 0;
         if (!can_use_blit && g_gl.GetError) {
             /* Only probe when guest has no pending GL error so we never mask guest errors */
@@ -686,9 +896,9 @@ int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
             if (probing) {
                 GLenum post_err = g_gl.GetError();
                 if (post_err == GL_NO_ERROR) {
-                    g_api.blit_present_state = 1;
+                    atomic_store_explicit(&g_api.blit_present_state, 1, memory_order_relaxed);
                 } else {
-                    g_api.blit_present_state = -1;
+                    atomic_store_explicit(&g_api.blit_present_state, -1, memory_order_relaxed);
                     blit_ok = 0;
                 }
             }
@@ -724,7 +934,7 @@ int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
     /* Fast GPU shader path: 1 fullscreen triangle blit from render_color_tex -> AHB present_fbo (Y-flip + auto RB swizzle!) */
     if (ensure_present_shader(ctx) != 0) return -1;
 
-    /* Snapshot exact Mali GL state */
+    /* Snapshot exact host GLES state */
     GLint prev_prog = 0, prev_draw_fbo = 0, prev_read_fbo = 0;
     GLint prev_active_tex = GL_TEXTURE0, prev_tex0 = 0, prev_sampler0 = 0, prev_vbo = 0, prev_vao = 0;
     GLint prev_vp[4] = {0};
@@ -829,7 +1039,7 @@ int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
         g_gl.BindVertexArray((GLuint)prev_vao);
     } else {
         g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_a0_vbo);
-        if (prev_a0_vbo != 0 || prev_a0_ptr != NULL) {
+        if (prev_a0_vbo != 0) {
             g_gl.VertexAttribPointer(0, prev_a0_sz, (GLenum)prev_a0_ty, (GLboolean)prev_a0_norm, prev_a0_str, prev_a0_ptr);
         }
         if (!prev_a0_en) g_gl.DisableVertexAttribArray(0);
@@ -858,30 +1068,165 @@ int ugpu_host_present_surf(ugpu_host_thread_t *th, ugpu_host_surf_t *s,
     return 0;
 }
 
-static uint32_t gl_pname_count(GLenum pname) {
+/* Return exact element count written by glGet{Integer,Float,Boolean,Integer64}v for pname.
+ * Returns:
+ *   > 0 : exact element count (within max_cap)
+ *     0 : valid dynamic array with 0 elements (do not invoke glGet*v)
+ *    -1 : unproxied/unbounded pname or count exceeding max_cap (reject with -EINVAL)
+ */
+static int32_t gl_pname_exact_count(GLenum pname, int has_ctx, uint32_t max_cap) {
     switch (pname) {
+    case GL_COMPRESSED_TEXTURE_FORMATS:
+    case GL_SHADER_BINARY_FORMATS:
+    case GL_PROGRAM_BINARY_FORMATS: {
+        if (!has_ctx || !g_gl.GetIntegerv) return 0;
+        GLint n = 0;
+        if (pname == GL_COMPRESSED_TEXTURE_FORMATS)
+            g_gl.GetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &n);
+        else if (pname == GL_SHADER_BINARY_FORMATS)
+            g_gl.GetIntegerv(GL_NUM_SHADER_BINARY_FORMATS, &n);
+        else
+            g_gl.GetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &n);
+        if (n < 0 || (uint64_t)n > (uint64_t)max_cap) return -1;
+        return (int32_t)n;
+    }
+    /* Reject unproxied vendor/extension array pnames whose output size is dynamic or unguarded */
+    case 0x91B7U: /* GL_SUPPORTED_MULTISAMPLE_MODES_AMD */
+    case 0x9583U: /* GL_TILING_TYPES_EXT */
+    case 0x9597U: /* GL_DEVICE_UUID_EXT */
+    case 0x9598U: /* GL_DRIVER_UUID_EXT */
+    case 0x9599U: /* GL_DEVICE_LUID_EXT */
+    case 0x913EU: /* GL_DOWNSAMPLE_SCALES_IMG */
+        return -1;
+    case 0x92BEU: /* GL_PRIMITIVE_BOUNDING_BOX */
+        return (8U <= max_cap) ? 8 : -1;
     case GL_VIEWPORT:
     case GL_SCISSOR_BOX:
     case GL_COLOR_WRITEMASK:
     case GL_COLOR_CLEAR_VALUE:
     case GL_BLEND_COLOR:
-        return 4;
+    case 0x8E74U: /* GL_PATCH_DEFAULT_OUTER_LEVEL */
+        return (4U <= max_cap) ? 4 : -1;
     case GL_ALIASED_LINE_WIDTH_RANGE:
     case GL_ALIASED_POINT_SIZE_RANGE:
     case GL_DEPTH_RANGE:
     case GL_MAX_VIEWPORT_DIMS:
-        return 2;
-    case GL_COMPRESSED_TEXTURE_FORMATS:
-    case GL_SHADER_BINARY_FORMATS:
-    case GL_PROGRAM_BINARY_FORMATS: {
-        GLint n = 0;
-        if (pname == GL_COMPRESSED_TEXTURE_FORMATS) g_gl.GetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &n);
-        else if (pname == GL_SHADER_BINARY_FORMATS) g_gl.GetIntegerv(GL_NUM_SHADER_BINARY_FORMATS, &n);
-        else g_gl.GetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &n);
-        return (n > 0 && n <= 256) ? (uint32_t)n : 1U;
-    }
+    case 0x825DU: /* GL_VIEWPORT_BOUNDS_RANGE */
+    case 0x8E73U: /* GL_PATCH_DEFAULT_INNER_LEVEL */
+    case 0x8E4EU: /* GL_MULTISAMPLE_LINE_WIDTH_RANGE */
+    case 0x0B22U: /* GL_LINE_WIDTH_RANGE */
+    case 0x0B12U: /* GL_POINT_SIZE_RANGE */
+        return (2U <= max_cap) ? 2 : -1;
     default:
+        return (1U <= max_cap) ? 1 : -1;
+    }
+}
+
+/* Return exact element count (1..4) for valid indexed glGet*i_v pnames, or 0 to reject. */
+static uint32_t gl_indexed_pname_count(GLenum pname) {
+    switch (pname) {
+    case GL_COLOR_WRITEMASK:
+    case GL_VIEWPORT:
+    case GL_SCISSOR_BOX:
+    case 0x8F12U: /* GL_WINDOW_RECTANGLE_EXT */
+        return 4U;
+    case GL_DEPTH_RANGE:
+        return 2U;
+    case 0x8C8FU: /* GL_TRANSFORM_FEEDBACK_BUFFER_BINDING */
+    case 0x8C84U: /* GL_TRANSFORM_FEEDBACK_BUFFER_START */
+    case 0x8C85U: /* GL_TRANSFORM_FEEDBACK_BUFFER_SIZE */
+    case 0x8A28U: /* GL_UNIFORM_BUFFER_BINDING */
+    case 0x8A29U: /* GL_UNIFORM_BUFFER_START */
+    case 0x8A2AU: /* GL_UNIFORM_BUFFER_SIZE */
+    case 0x90D3U: /* GL_SHADER_STORAGE_BUFFER_BINDING */
+    case 0x90D4U: /* GL_SHADER_STORAGE_BUFFER_START */
+    case 0x90D5U: /* GL_SHADER_STORAGE_BUFFER_SIZE */
+    case 0x92C1U: /* GL_ATOMIC_COUNTER_BUFFER_BINDING */
+    case 0x92C2U: /* GL_ATOMIC_COUNTER_BUFFER_START */
+    case 0x92C3U: /* GL_ATOMIC_COUNTER_BUFFER_SIZE */
+    case 0x91BEU: /* GL_MAX_COMPUTE_WORK_GROUP_COUNT */
+    case 0x91BFU: /* GL_MAX_COMPUTE_WORK_GROUP_SIZE */
+    case 0x8E52U: /* GL_SAMPLE_MASK_VALUE */
+    case 0x8F4FU: /* GL_VERTEX_BINDING_BUFFER */
+    case 0x82D6U: /* GL_VERTEX_BINDING_DIVISOR */
+    case 0x82D7U: /* GL_VERTEX_BINDING_OFFSET */
+    case 0x82D8U: /* GL_VERTEX_BINDING_STRIDE */
+    case 0x8F3AU: /* GL_IMAGE_BINDING_NAME */
+    case 0x8F3BU: /* GL_IMAGE_BINDING_LEVEL */
+    case 0x8F3CU: /* GL_IMAGE_BINDING_LAYERED */
+    case 0x8F3DU: /* GL_IMAGE_BINDING_LAYER */
+    case 0x8F3EU: /* GL_IMAGE_BINDING_ACCESS */
+    case 0x906EU: /* GL_IMAGE_BINDING_FORMAT */
+    case GL_BLEND:
+    case 0x8009U: /* GL_BLEND_EQUATION_RGB */
+    case 0x883DU: /* GL_BLEND_EQUATION_ALPHA */
+    case 0x80C9U: /* GL_BLEND_SRC_RGB */
+    case 0x80CBU: /* GL_BLEND_SRC_ALPHA */
+    case 0x80C8U: /* GL_BLEND_DST_RGB */
+    case 0x80CAU: /* GL_BLEND_DST_ALPHA */
+    case GL_SCISSOR_TEST:
+        return 1U;
+    default:
+        return 0U;
+    }
+}
+
+/* Return exact element count (1 or 3) for valid glGetProgramiv pnames, or 0 to reject. */
+static uint32_t gl_programiv_pname_count(GLenum pname) {
+    switch (pname) {
+    case 0x8267U: /* GL_COMPUTE_WORK_GROUP_SIZE */
+        return 3U;
+    case GL_DELETE_STATUS:
+    case GL_LINK_STATUS:
+    case GL_VALIDATE_STATUS:
+    case GL_INFO_LOG_LENGTH:
+    case GL_ATTACHED_SHADERS:
+    case GL_ACTIVE_UNIFORMS:
+    case GL_ACTIVE_UNIFORM_MAX_LENGTH:
+    case GL_ACTIVE_ATTRIBUTES:
+    case GL_ACTIVE_ATTRIBUTE_MAX_LENGTH:
+    case GL_TRANSFORM_FEEDBACK_BUFFER_MODE:
+    case GL_TRANSFORM_FEEDBACK_VARYINGS:
+    case GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH:
+    case GL_ACTIVE_UNIFORM_BLOCKS:
+    case GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH:
+    case GL_PROGRAM_BINARY_RETRIEVABLE_HINT:
+    case GL_PROGRAM_BINARY_LENGTH:
+    case 0x8258U: /* GL_PROGRAM_SEPARABLE */
+    case 0x92D9U: /* GL_ACTIVE_ATOMIC_COUNTER_BUFFERS */
+    case 0x8916U: /* GL_GEOMETRY_LINKED_VERTICES_OUT */
+    case 0x8917U: /* GL_GEOMETRY_LINKED_INPUT_TYPE */
+    case 0x8918U: /* GL_GEOMETRY_LINKED_OUTPUT_TYPE */
+    case 0x887FU: /* GL_GEOMETRY_SHADER_INVOCATIONS */
+    case 0x8DDAU: /* GL_GEOMETRY_VERTICES_OUT_EXT */
+    case 0x8DDBU: /* GL_GEOMETRY_INPUT_TYPE_EXT */
+    case 0x8DDCU: /* GL_GEOMETRY_OUTPUT_TYPE_EXT */
+    case 0x8E75U: /* GL_TESS_CONTROL_OUTPUT_VERTICES */
+    case 0x8E76U: /* GL_TESS_GEN_MODE */
+    case 0x8E77U: /* GL_TESS_GEN_SPACING */
+    case 0x8E78U: /* GL_TESS_GEN_VERTEX_ORDER */
+    case 0x8E79U: /* GL_TESS_GEN_POINT_MODE */
+        return 1U;
+    default:
+        return 0U;
+    }
+}
+
+static int gl_active_ub_scalar_pname(GLenum pname) {
+    switch (pname) {
+    case GL_UNIFORM_BLOCK_BINDING:
+    case GL_UNIFORM_BLOCK_DATA_SIZE:
+    case GL_UNIFORM_BLOCK_NAME_LENGTH:
+    case GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS:
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER:
+    case 0x8A45U: /* GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER */
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER:
+    case 0x84F0U: /* GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER */
+    case 0x84F1U: /* GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER */
+    case 0x90ECU: /* GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER */
         return 1;
+    default:
+        return 0;
     }
 }
 
@@ -949,6 +1294,21 @@ static int is_blocked_gl_ext(const char *tok, size_t len) {
         "GL_QCOM_tiled_rendering",
         "GL_QCOM_framebuffer_foveated",
         "GL_QCOM_texture_foveated",
+        "GL_QCOM_texture_foveated_subsampled_layout",
+        "GL_QCOM_alpha_test",
+        "GL_QCOM_shader_framebuffer_fetch_noncoherent",
+        "GL_QCOM_shader_framebuffer_fetch_rate",
+        "GL_QCOM_validate_shader_binary",
+        "GL_QCOM_shading_rate",
+        "GL_QCOM_motion_estimation",
+        "GL_EXT_blend_func_extended",
+        "GL_EXT_clip_control",
+        "GL_EXT_blit_framebuffer_params",
+        "GL_EXT_fragment_invocation_density",
+        "GL_EXT_debug_label",
+        "GL_EXT_debug_marker",
+        "GL_OES_texture_view",
+        "GL_EXT_texture_view",
         "GL_IMG_multisampled_render_to_texture",
         NULL
     };
@@ -1064,8 +1424,12 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_INTEGERV: {
+        if (plen < 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t pname = 0;
-        if (plen >= 4) memcpy(&pname, payload, 4);
+        memcpy(&pname, payload, 4);
         if (pname == GL_NUM_EXTENSIONS && g_gl.GetString && th->cur_ctx_id) {
             const char *raw = (const char *)g_gl.GetString(GL_EXTENSIONS);
             uint32_t fcnt = 0;
@@ -1084,71 +1448,194 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
             return 0;
         }
-        uint32_t cnt = gl_pname_count(pname);
-        GLint buf[256];
-        memset(buf, 0, cnt * sizeof(GLint));
-        if (g_gl.GetIntegerv && th->cur_ctx_id) g_gl.GetIntegerv(pname, buf);
-        ugpu_host_reply(r, 0, buf, cnt * (uint32_t)sizeof(GLint), NULL, 0);
+        uint32_t max_cap = (uint32_t)(r->h2c_cap / sizeof(GLint));
+        int32_t cnt = gl_pname_exact_count(pname, th->cur_ctx_id != 0, max_cap);
+        if (cnt < 0) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        if (cnt == 0) {
+            ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLint sbuf[64];
+        GLint *hbuf = NULL;
+        GLint *dst = sbuf;
+        if ((uint32_t)cnt > 64U) {
+            hbuf = (GLint *)calloc((size_t)cnt, sizeof(GLint));
+            if (!hbuf) {
+                ugpu_host_reply(r, -ENOMEM, NULL, 0, NULL, 0);
+                return 0;
+            }
+            dst = hbuf;
+        } else {
+            memset(sbuf, 0, sizeof(sbuf));
+        }
+        if (g_gl.GetIntegerv && th->cur_ctx_id) g_gl.GetIntegerv(pname, dst);
+        ugpu_host_reply(r, 0, dst, (uint32_t)cnt * (uint32_t)sizeof(GLint), NULL, 0);
+        free(hbuf);
         return 0;
     }
 
     case UGPU_OP_GL_GET_FLOATV: {
+        if (plen < 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t pname = 0;
-        if (plen >= 4) memcpy(&pname, payload, 4);
-        uint32_t cnt = gl_pname_count(pname);
-        GLfloat buf[16];
-        if (cnt > 16) cnt = 16;
-        memset(buf, 0, cnt * sizeof(GLfloat));
-        if (g_gl.GetFloatv && th->cur_ctx_id) g_gl.GetFloatv(pname, buf);
-        ugpu_host_reply(r, 0, buf, cnt * (uint32_t)sizeof(GLfloat), NULL, 0);
+        memcpy(&pname, payload, 4);
+        uint32_t max_cap = (uint32_t)(r->h2c_cap / sizeof(GLfloat));
+        int32_t cnt = gl_pname_exact_count(pname, th->cur_ctx_id != 0, max_cap);
+        if (cnt < 0) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        if (cnt == 0) {
+            ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLfloat sbuf[64];
+        GLfloat *hbuf = NULL;
+        GLfloat *dst = sbuf;
+        if ((uint32_t)cnt > 64U) {
+            hbuf = (GLfloat *)calloc((size_t)cnt, sizeof(GLfloat));
+            if (!hbuf) {
+                ugpu_host_reply(r, -ENOMEM, NULL, 0, NULL, 0);
+                return 0;
+            }
+            dst = hbuf;
+        } else {
+            memset(sbuf, 0, sizeof(sbuf));
+        }
+        if (g_gl.GetFloatv && th->cur_ctx_id) g_gl.GetFloatv(pname, dst);
+        ugpu_host_reply(r, 0, dst, (uint32_t)cnt * (uint32_t)sizeof(GLfloat), NULL, 0);
+        free(hbuf);
         return 0;
     }
 
     case UGPU_OP_GL_GET_BOOLEANV: {
+        if (plen < 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t pname = 0;
-        if (plen >= 4) memcpy(&pname, payload, 4);
-        uint32_t cnt = gl_pname_count(pname);
-        GLboolean buf[16];
-        if (cnt > 16) cnt = 16;
-        memset(buf, 0, cnt);
-        if (g_gl.GetBooleanv && th->cur_ctx_id) g_gl.GetBooleanv(pname, buf);
-        ugpu_host_reply(r, 0, buf, cnt, NULL, 0);
+        memcpy(&pname, payload, 4);
+        uint32_t max_cap = (uint32_t)(r->h2c_cap / sizeof(GLboolean));
+        int32_t cnt = gl_pname_exact_count(pname, th->cur_ctx_id != 0, max_cap);
+        if (cnt < 0) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        if (cnt == 0) {
+            ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLboolean sbuf[64];
+        GLboolean *hbuf = NULL;
+        GLboolean *dst = sbuf;
+        if ((uint32_t)cnt > 64U) {
+            hbuf = (GLboolean *)calloc((size_t)cnt, sizeof(GLboolean));
+            if (!hbuf) {
+                ugpu_host_reply(r, -ENOMEM, NULL, 0, NULL, 0);
+                return 0;
+            }
+            dst = hbuf;
+        } else {
+            memset(sbuf, 0, sizeof(sbuf));
+        }
+        if (g_gl.GetBooleanv && th->cur_ctx_id) g_gl.GetBooleanv(pname, dst);
+        ugpu_host_reply(r, 0, dst, (uint32_t)cnt * (uint32_t)sizeof(GLboolean), NULL, 0);
+        free(hbuf);
         return 0;
     }
 
     case UGPU_OP_GL_GET_INTEGER64V: {
+        if (plen < 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t pname = 0;
-        if (plen >= 4) memcpy(&pname, payload, 4);
-        GLint64 v = 0;
-        if (g_gl.GetInteger64v && th->cur_ctx_id) g_gl.GetInteger64v(pname, &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(&pname, payload, 4);
+        uint32_t max_cap = (uint32_t)(r->h2c_cap / sizeof(GLint64));
+        int32_t cnt = gl_pname_exact_count(pname, th->cur_ctx_id != 0, max_cap);
+        if (cnt < 0) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        if (cnt == 0) {
+            ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLint64 sbuf[64];
+        GLint64 *hbuf = NULL;
+        GLint64 *dst = sbuf;
+        if ((uint32_t)cnt > 64U) {
+            hbuf = (GLint64 *)calloc((size_t)cnt, sizeof(GLint64));
+            if (!hbuf) {
+                ugpu_host_reply(r, -ENOMEM, NULL, 0, NULL, 0);
+                return 0;
+            }
+            dst = hbuf;
+        } else {
+            memset(sbuf, 0, sizeof(sbuf));
+        }
+        if (g_gl.GetInteger64v && th->cur_ctx_id) g_gl.GetInteger64v(pname, dst);
+        ugpu_host_reply(r, 0, dst, (uint32_t)cnt * (uint32_t)sizeof(GLint64), NULL, 0);
+        free(hbuf);
         return 0;
     }
 
     case UGPU_OP_GL_GET_INTEGERI_V: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint v = 0;
-        if (g_gl.GetIntegeri_v && th->cur_ctx_id) g_gl.GetIntegeri_v(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        uint32_t cnt = gl_indexed_pname_count(a[0]);
+        if (cnt == 0U || cnt > 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLint v[4] = {0, 0, 0, 0};
+        if (g_gl.GetIntegeri_v && th->cur_ctx_id) g_gl.GetIntegeri_v(a[0], a[1], v);
+        ugpu_host_reply(r, 0, v, cnt * (uint32_t)sizeof(GLint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_INTEGER64I_V: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint64 v = 0;
-        if (g_gl.GetInteger64i_v && th->cur_ctx_id) g_gl.GetInteger64i_v(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        uint32_t cnt = gl_indexed_pname_count(a[0]);
+        if (cnt == 0U || cnt > 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLint64 v[4] = {0, 0, 0, 0};
+        if (g_gl.GetInteger64i_v && th->cur_ctx_id) g_gl.GetInteger64i_v(a[0], a[1], v);
+        ugpu_host_reply(r, 0, v, cnt * (uint32_t)sizeof(GLint64), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_BOOLEANI_V: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLboolean v = 0;
-        if (g_gl.GetBooleani_v && th->cur_ctx_id) g_gl.GetBooleani_v(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        uint32_t cnt = gl_indexed_pname_count(a[0]);
+        if (cnt == 0U || cnt > 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLboolean v[4] = {0, 0, 0, 0};
+        if (g_gl.GetBooleani_v && th->cur_ctx_id) g_gl.GetBooleani_v(a[0], a[1], v);
+        ugpu_host_reply(r, 0, v, cnt * (uint32_t)sizeof(GLboolean), NULL, 0);
         return 0;
     }
 
@@ -1156,9 +1643,11 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0}; /* obj_type, count */
         if (plen >= 8) memcpy(a, payload, 8);
         uint32_t cnt = a[1];
-        if (cnt > 4096) cnt = 4096;
+        uint32_t max_cnt = (uint32_t)(r->h2c_cap / sizeof(GLuint));
+        if (max_cnt > 4096U) max_cnt = 4096U;
+        if (cnt > max_cnt) cnt = max_cnt;
         GLuint *ids = (GLuint *)r->h2c_buf;
-        memset(ids, 0, cnt * sizeof(GLuint));
+        memset(ids, 0, (size_t)cnt * sizeof(GLuint));
         if (th->cur_ctx_id && cnt > 0) {
             switch (a[0]) {
             case UGPU_OBJ_BUFFER: if (g_gl.GenBuffers) g_gl.GenBuffers((GLsizei)cnt, ids); break;
@@ -1177,26 +1666,73 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_DELETE_OBJECTS: {
+        int err = 0;
         if (plen >= 8 && th->cur_ctx_id) {
             uint32_t obj_type = 0, cnt = 0;
             memcpy(&obj_type, payload, 4);
             memcpy(&cnt, payload + 4, 4);
             const GLuint *ids = NULL;
-            if (cnt > 0) {
-                if (flags & UGPU_FLAG_BULK) {
-                    if ((size_t)cnt * 4UL <= r->bulk_cap) ids = (const GLuint *)r->bulk_buf;
-                } else if (plen >= 8U + cnt * 4U) {
+            GLuint *bulk_copy = NULL;
+            if (cnt > 65536U) {
+                err = -EINVAL;
+            } else if (cnt > 0U) {
+                uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (uint64_t)(plen - 8U);
+                if ((uint64_t)cnt > avail_src / 4ULL) {
+                    err = -EINVAL;
+                } else if (flags & UGPU_FLAG_BULK) {
+                    bulk_copy = (GLuint *)malloc((size_t)cnt * sizeof(GLuint));
+                    if (bulk_copy) {
+                        memcpy(bulk_copy, r->bulk_buf, (size_t)cnt * sizeof(GLuint));
+                        ids = bulk_copy;
+                    } else {
+                        err = -ENOMEM;
+                    }
+                } else {
                     ids = (const GLuint *)(payload + 8);
                 }
             }
             if (ids) {
                 switch (obj_type) {
-                case UGPU_OBJ_BUFFER: if (g_gl.DeleteBuffers) g_gl.DeleteBuffers((GLsizei)cnt, ids); break;
+                case UGPU_OBJ_BUFFER:
+                    /* Clear any current-VAO attrib referencing a deleted VBO so no dangling non-NULL offset remains */
+                    if (g_gl.GetIntegerv && g_gl.GetVertexAttribiv && g_gl.BindBuffer && g_gl.VertexAttribPointer) {
+                        GLint max_va = 8, prev_ab = 0;
+                        g_gl.GetIntegerv(GL_MAX_VERTEX_ATTRIBS, &max_va);
+                        if (max_va > 32) max_va = 32;
+                        if (max_va < 0) max_va = 0;
+                        g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
+                        int ab_cleared = 0;
+                        for (GLint ai = 0; ai < max_va; ai++) {
+                            GLint ab = 0;
+                            g_gl.GetVertexAttribiv((GLuint)ai, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &ab);
+                            if (ab == 0) continue;
+                            int hit = 0;
+                            for (uint32_t j = 0; j < cnt; j++) {
+                                if (ids[j] == (GLuint)ab) { hit = 1; break; }
+                            }
+                            if (hit) {
+                                if (!ab_cleared) { g_gl.BindBuffer(GL_ARRAY_BUFFER, 0); ab_cleared = 1; }
+                                g_gl.VertexAttribPointer((GLuint)ai, 4, GL_FLOAT, GL_FALSE, 0, NULL);
+                                if (g_gl.DisableVertexAttribArray) g_gl.DisableVertexAttribArray((GLuint)ai);
+                            }
+                        }
+                        if (ab_cleared && prev_ab != 0) {
+                            int prev_del = 0;
+                            for (uint32_t j = 0; j < cnt; j++) {
+                                if (ids[j] == (GLuint)prev_ab) { prev_del = 1; break; }
+                            }
+                            if (!prev_del) g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
+                        }
+                    }
+                    if (g_gl.DeleteBuffers) g_gl.DeleteBuffers((GLsizei)cnt, ids);
+                    break;
                 case UGPU_OBJ_TEXTURE: if (g_gl.DeleteTextures) g_gl.DeleteTextures((GLsizei)cnt, ids); break;
                 case UGPU_OBJ_FRAMEBUFFER:
                     if (g_gl.DeleteFramebuffers) g_gl.DeleteFramebuffers((GLsizei)cnt, ids);
                     /* Per GLES spec, deleting a bound FBO reverts binding to default FBO 0
-                     * (which on host Mali must be remapped back to our surface's render_fbo!). */
+                     * (which on host GLES must be remapped back to our surface's render_fbo!). */
                     for (uint32_t j = 0; j < cnt; j++) {
                         if (ids[j] == 0) continue;
                         if (th->guest_draw_fbo == ids[j]) {
@@ -1228,30 +1764,49 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 case UGPU_OBJ_PROGRAM_PIPELINE: if (g_gl.DeleteProgramPipelines) g_gl.DeleteProgramPipelines((GLsizei)cnt, ids); break;
                 }
             }
+            free(bulk_copy);
+        } else if (plen < 8) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_SHADER_SOURCE: {
+        int err = 0;
         if (plen >= 8 && th->cur_ctx_id && g_gl.ShaderSource) {
             uint32_t shader = 0, slen = 0;
             memcpy(&shader, payload, 4);
             memcpy(&slen, payload + 4, 4);
-            const char *src = (flags & UGPU_FLAG_BULK) ? (const char *)r->bulk_buf : (const char *)(payload + 8);
-            GLint len = (GLint)slen;
-            g_gl.ShaderSource(shader, 1, &src, &len);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (uint64_t)r->bulk_cap
+                : (uint64_t)(plen - 8U);
+            if ((int32_t)slen < 0 || (uint64_t)slen > avail_src) {
+                err = -EINVAL;
+            } else {
+                const char *src = (slen == 0U)
+                    ? ""
+                    : ((flags & UGPU_FLAG_BULK) ? (const char *)r->bulk_buf : (const char *)(payload + 8));
+                GLint len = (GLint)slen;
+                g_gl.ShaderSource(shader, 1, &src, &len);
+            }
+        } else if (plen < 8) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_SHADERIV: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint v = 0;
-        if (g_gl.GetShaderiv && th->cur_ctx_id) g_gl.GetShaderiv(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        GLint v[4] = {0, 0, 0, 0};
+        if (g_gl.GetShaderiv && th->cur_ctx_id) g_gl.GetShaderiv(a[0], a[1], v);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
@@ -1259,7 +1814,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0}; /* shader, bufSize */
         if (plen >= 8) memcpy(a, payload, 8);
         uint32_t maxb = a[1];
-        if (maxb > r->h2c_cap - 8U) maxb = r->h2c_cap - 8U;
+        uint32_t cap = (r->h2c_cap > 8U) ? (r->h2c_cap - 8U) : 0U;
+        if (maxb > cap) maxb = cap;
         GLsizei len = 0;
         char *dst = (char *)r->h2c_buf + 4;
         if (maxb > 0) dst[0] = '\0';
@@ -1267,6 +1823,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             g_gl.GetShaderInfoLog(a[0], (GLsizei)maxb, &len, dst);
         }
         uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && ulen >= maxb) ulen = maxb - 1U;
+        if (maxb == 0) ulen = 0U;
         memcpy(r->h2c_buf, &ulen, 4);
         ugpu_host_reply(r, 0, r->h2c_buf, 4U + ulen + (maxb > 0 ? 1U : 0U), NULL, 0);
         return 0;
@@ -1276,7 +1834,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0};
         if (plen >= 8) memcpy(a, payload, 8);
         uint32_t maxb = a[1];
-        if (maxb > r->h2c_cap - 8U) maxb = r->h2c_cap - 8U;
+        uint32_t cap = (r->h2c_cap > 8U) ? (r->h2c_cap - 8U) : 0U;
+        if (maxb > cap) maxb = cap;
         GLsizei len = 0;
         char *dst = (char *)r->h2c_buf + 4;
         if (maxb > 0) dst[0] = '\0';
@@ -1284,17 +1843,28 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             g_gl.GetShaderSource(a[0], (GLsizei)maxb, &len, dst);
         }
         uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && ulen >= maxb) ulen = maxb - 1U;
+        if (maxb == 0) ulen = 0U;
         memcpy(r->h2c_buf, &ulen, 4);
         ugpu_host_reply(r, 0, r->h2c_buf, 4U + ulen + (maxb > 0 ? 1U : 0U), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_PROGRAMIV: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint v = 0;
-        if (g_gl.GetProgramiv && th->cur_ctx_id) g_gl.GetProgramiv(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        uint32_t cnt = gl_programiv_pname_count(a[1]);
+        if (cnt == 0U || cnt > 4U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLint v[4] = {0, 0, 0, 0};
+        if (g_gl.GetProgramiv && th->cur_ctx_id) g_gl.GetProgramiv(a[0], a[1], v);
+        ugpu_host_reply(r, 0, v, cnt * (uint32_t)sizeof(GLint), NULL, 0);
         return 0;
     }
 
@@ -1302,7 +1872,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0};
         if (plen >= 8) memcpy(a, payload, 8);
         uint32_t maxb = a[1];
-        if (maxb > r->h2c_cap - 8U) maxb = r->h2c_cap - 8U;
+        uint32_t cap = (r->h2c_cap > 8U) ? (r->h2c_cap - 8U) : 0U;
+        if (maxb > cap) maxb = cap;
         GLsizei len = 0;
         char *dst = (char *)r->h2c_buf + 4;
         if (maxb > 0) dst[0] = '\0';
@@ -1310,6 +1881,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             g_gl.GetProgramInfoLog(a[0], (GLsizei)maxb, &len, dst);
         }
         uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && ulen >= maxb) ulen = maxb - 1U;
+        if (maxb == 0) ulen = 0U;
         memcpy(r->h2c_buf, &ulen, 4);
         ugpu_host_reply(r, 0, r->h2c_buf, 4U + ulen + (maxb > 0 ? 1U : 0U), NULL, 0);
         return 0;
@@ -1317,34 +1890,58 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_GET_ATTRIB_LOCATION: {
         GLint loc = -1;
+        int err = 0;
         if (plen >= 5 && g_gl.GetAttribLocation && th->cur_ctx_id) {
-            uint32_t prog = 0;
-            memcpy(&prog, payload, 4);
-            loc = g_gl.GetAttribLocation(prog, (const char *)(payload + 4));
+            const char *name = host_cstr_bounded(payload + 4, (size_t)(plen - 4U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t prog = 0;
+                memcpy(&prog, payload, 4);
+                loc = g_gl.GetAttribLocation(prog, name);
+            }
+        } else if (plen < 5) {
+            err = -EINVAL;
         }
-        ugpu_host_reply(r, 0, &loc, sizeof(loc), NULL, 0);
+        ugpu_host_reply(r, err, &loc, sizeof(loc), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_UNIFORM_LOCATION: {
         GLint loc = -1;
+        int err = 0;
         if (plen >= 5 && g_gl.GetUniformLocation && th->cur_ctx_id) {
-            uint32_t prog = 0;
-            memcpy(&prog, payload, 4);
-            loc = g_gl.GetUniformLocation(prog, (const char *)(payload + 4));
+            const char *name = host_cstr_bounded(payload + 4, (size_t)(plen - 4U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t prog = 0;
+                memcpy(&prog, payload, 4);
+                loc = g_gl.GetUniformLocation(prog, name);
+            }
+        } else if (plen < 5) {
+            err = -EINVAL;
         }
-        ugpu_host_reply(r, 0, &loc, sizeof(loc), NULL, 0);
+        ugpu_host_reply(r, err, &loc, sizeof(loc), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_BIND_ATTRIB_LOCATION: {
+        int err = 0;
         if (plen >= 9 && g_gl.BindAttribLocation && th->cur_ctx_id) {
-            uint32_t prog = 0, idx = 0;
-            memcpy(&prog, payload, 4);
-            memcpy(&idx, payload + 4, 4);
-            g_gl.BindAttribLocation(prog, idx, (const char *)(payload + 8));
+            const char *name = host_cstr_bounded(payload + 8, (size_t)(plen - 8U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t prog = 0, idx = 0;
+                memcpy(&prog, payload, 4);
+                memcpy(&idx, payload + 4, 4);
+                g_gl.BindAttribLocation(prog, idx, name);
+            }
+        } else if (plen < 9) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1367,6 +1964,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 g_gl.GetActiveUniform(a[0], a[1], (GLsizei)maxb, &len, &sz, &ty, nbuf);
         }
         hdr.len = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && hdr.len >= maxb) hdr.len = maxb - 1U;
+        if (maxb == 0) hdr.len = 0U;
         hdr.size = sz;
         hdr.type = ty;
         memcpy(r->h2c_buf, &hdr, sizeof(hdr));
@@ -1376,34 +1975,58 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_BUFFER_DATA: {
         struct { uint32_t target; uint32_t usage; int64_t size; uint32_t has_data; uint32_t data_len; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.BufferData && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.has_data) {
-                dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+            if (req.size < 0) {
+                err = -EINVAL;
+            } else if (req.has_data) {
+                uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (uint64_t)(plen - (uint32_t)sizeof(req));
+                if ((uint64_t)req.size > avail_src) {
+                    err = -EINVAL;
+                } else if (req.size > 0) {
+                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                }
             }
-            g_gl.BufferData(req.target, (GLsizeiptr)req.size, dp, req.usage);
+            if (err == 0) {
+                g_gl.BufferData(req.target, (GLsizeiptr)req.size, dp, req.usage);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_BUFFER_SUB_DATA: {
         struct { uint32_t target; uint32_t pad; int64_t offset; int64_t size; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.BufferSubData && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            const void *dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.BufferSubData(req.target, (GLintptr)req.offset, (GLsizeiptr)req.size, dp);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (uint64_t)r->bulk_cap
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if (req.offset < 0 || req.size < 0 || (uint64_t)req.size > avail_src) {
+                err = -EINVAL;
+            } else if (req.size > 0) {
+                const void *dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                g_gl.BufferSubData(req.target, (GLintptr)req.offset, (GLsizeiptr)req.size, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_BUFFER_SUB_DATA: {
         struct { uint32_t target; uint32_t pad; int64_t offset; int64_t size; } req = {0};
         if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
-        uint32_t want = (uint32_t)req.size;
-        if (want > r->h2c_cap) want = r->h2c_cap;
+        uint32_t want = 0;
+        if (req.offset >= 0 && req.size > 0) {
+            uint64_t w64 = (uint64_t)req.size;
+            if (w64 > (uint64_t)r->h2c_cap) w64 = (uint64_t)r->h2c_cap;
+            want = (uint32_t)w64;
+        }
         if (g_gl.MapBufferRange && g_gl.UnmapBuffer && th->cur_ctx_id && want > 0) {
             void *p = g_gl.MapBufferRange(req.target, (GLintptr)req.offset, (GLsizeiptr)want, GL_MAP_READ_BIT);
             if (p) {
@@ -1423,15 +2046,45 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; int32_t border;
             uint32_t format; uint32_t type; uint32_t has_data; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.TexImage2D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.TexImage2D(req.target, req.level, req.internalformat, req.width, req.height,
-                            req.border, req.format, req.type, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                ugpu_host_ctx_t *ctx = get_cur_ctx(th);
+                if (!ctx) {
+                    err = -EINVAL;
+                } else {
+                    uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                        ? (uint64_t)r->bulk_cap
+                        : (uint64_t)(plen - (uint32_t)sizeof(req));
+                    uint64_t needed = 0ULL;
+                    int ok = host_gl_image_bytes_checked(
+                        req.width, req.height, 1, req.format, req.type,
+                        ctx->unpack_align,
+                        (th->gl_major >= 3) ? ctx->unpack_row_len : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_rows : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_pixels : 0,
+                        0, 0, &needed);
+                    if (!ok || needed > avail_src) {
+                        err = -EINVAL;
+                    } else if (needed > 0ULL) {
+                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    }
+                }
+            }
+            if (err == 0) {
+                g_gl.TexImage2D(req.target, req.level, req.internalformat, req.width, req.height,
+                                req.border, req.format, req.type, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1441,15 +2094,49 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; uint32_t format; uint32_t type;
             uint32_t has_data; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.TexSubImage2D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.TexSubImage2D(req.target, req.level, req.xoff, req.yoff, req.width, req.height,
-                               req.format, req.type, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                ugpu_host_ctx_t *ctx = get_cur_ctx(th);
+                if (!ctx) {
+                    err = -EINVAL;
+                } else {
+                    uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                        ? (uint64_t)r->bulk_cap
+                        : (uint64_t)(plen - (uint32_t)sizeof(req));
+                    uint64_t needed = 0ULL;
+                    int ok = host_gl_image_bytes_checked(
+                        req.width, req.height, 1, req.format, req.type,
+                        ctx->unpack_align,
+                        (th->gl_major >= 3) ? ctx->unpack_row_len : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_rows : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_pixels : 0,
+                        0, 0, &needed);
+                    if (!ok || needed > avail_src) {
+                        err = -EINVAL;
+                    } else if (needed > 0ULL) {
+                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    } else {
+                        err = 1; /* 0x0 sub-upload: safe no-op without passing NULL */
+                    }
+                }
+            } else {
+                err = -EINVAL;
+            }
+            if (err == 0) {
+                g_gl.TexSubImage2D(req.target, req.level, req.xoff, req.yoff, req.width, req.height,
+                                   req.format, req.type, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err < 0 ? err : 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1459,15 +2146,47 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; int32_t depth; int32_t border;
             uint32_t format; uint32_t type; uint32_t has_data; uint32_t pbo_mode; uint32_t pad; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.TexImage3D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.TexImage3D(req.target, req.level, req.internalformat, req.width, req.height, req.depth,
-                            req.border, req.format, req.type, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                ugpu_host_ctx_t *ctx = get_cur_ctx(th);
+                if (!ctx) {
+                    err = -EINVAL;
+                } else {
+                    uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                        ? (uint64_t)r->bulk_cap
+                        : (uint64_t)(plen - (uint32_t)sizeof(req));
+                    uint64_t needed = 0ULL;
+                    int ok = host_gl_image_bytes_checked(
+                        req.width, req.height, req.depth, req.format, req.type,
+                        ctx->unpack_align,
+                        (th->gl_major >= 3) ? ctx->unpack_row_len : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_rows : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_pixels : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_img_height : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_images : 0,
+                        &needed);
+                    if (!ok || needed > avail_src) {
+                        err = -EINVAL;
+                    } else if (needed > 0ULL) {
+                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    }
+                }
+            }
+            if (err == 0) {
+                g_gl.TexImage3D(req.target, req.level, req.internalformat, req.width, req.height, req.depth,
+                                req.border, req.format, req.type, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1477,15 +2196,51 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; int32_t depth; uint32_t format; uint32_t type;
             uint32_t has_data; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.TexSubImage3D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.TexSubImage3D(req.target, req.level, req.xoff, req.yoff, req.zoff,
-                               req.width, req.height, req.depth, req.format, req.type, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                ugpu_host_ctx_t *ctx = get_cur_ctx(th);
+                if (!ctx) {
+                    err = -EINVAL;
+                } else {
+                    uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                        ? (uint64_t)r->bulk_cap
+                        : (uint64_t)(plen - (uint32_t)sizeof(req));
+                    uint64_t needed = 0ULL;
+                    int ok = host_gl_image_bytes_checked(
+                        req.width, req.height, req.depth, req.format, req.type,
+                        ctx->unpack_align,
+                        (th->gl_major >= 3) ? ctx->unpack_row_len : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_rows : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_pixels : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_img_height : 0,
+                        (th->gl_major >= 3) ? ctx->unpack_skip_images : 0,
+                        &needed);
+                    if (!ok || needed > avail_src) {
+                        err = -EINVAL;
+                    } else if (needed > 0ULL) {
+                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    } else {
+                        err = 1;
+                    }
+                }
+            } else {
+                err = -EINVAL;
+            }
+            if (err == 0) {
+                g_gl.TexSubImage3D(req.target, req.level, req.xoff, req.yoff, req.zoff,
+                                   req.width, req.height, req.depth, req.format, req.type, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err < 0 ? err : 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1495,15 +2250,34 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; int32_t border; int32_t imageSize;
             uint32_t has_data; uint32_t pbo_mode; uint32_t pad; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.CompressedTexImage2D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.CompressedTexImage2D(req.target, req.level, req.internalformat, req.width, req.height,
-                                      req.border, req.imageSize, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (uint64_t)(plen - (uint32_t)sizeof(req));
+                if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
+                    err = -EINVAL;
+                } else if (req.imageSize > 0) {
+                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                }
+            } else if (req.imageSize < 0) {
+                err = -EINVAL;
+            }
+            if (err == 0) {
+                g_gl.CompressedTexImage2D(req.target, req.level, req.internalformat, req.width, req.height,
+                                          req.border, req.imageSize, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1513,15 +2287,36 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; uint32_t format; int32_t imageSize;
             uint32_t has_data; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.CompressedTexSubImage2D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.CompressedTexSubImage2D(req.target, req.level, req.xoff, req.yoff, req.width, req.height,
-                                         req.format, req.imageSize, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (uint64_t)(plen - (uint32_t)sizeof(req));
+                if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
+                    err = -EINVAL;
+                } else if (req.imageSize > 0) {
+                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                } else {
+                    err = 1;
+                }
+            } else {
+                err = -EINVAL;
+            }
+            if (err == 0) {
+                g_gl.CompressedTexSubImage2D(req.target, req.level, req.xoff, req.yoff, req.width, req.height,
+                                             req.format, req.imageSize, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err < 0 ? err : 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1531,15 +2326,34 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; int32_t depth; int32_t border; int32_t imageSize;
             uint32_t has_data; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.CompressedTexImage3D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.CompressedTexImage3D(req.target, req.level, req.internalformat, req.width, req.height,
-                                      req.depth, req.border, req.imageSize, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (uint64_t)(plen - (uint32_t)sizeof(req));
+                if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
+                    err = -EINVAL;
+                } else if (req.imageSize > 0) {
+                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                }
+            } else if (req.imageSize < 0) {
+                err = -EINVAL;
+            }
+            if (err == 0) {
+                g_gl.CompressedTexImage3D(req.target, req.level, req.internalformat, req.width, req.height,
+                                          req.depth, req.border, req.imageSize, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1549,15 +2363,36 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t width; int32_t height; int32_t depth; uint32_t format; int32_t imageSize;
             uint32_t has_data; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.CompressedTexSubImage3D && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             const void *dp = NULL;
-            if (req.pbo_mode) dp = (const void *)(uintptr_t)req.pbo_off;
-            else if (req.has_data) dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.CompressedTexSubImage3D(req.target, req.level, req.xoff, req.yoff, req.zoff,
-                                         req.width, req.height, req.depth, req.format, req.imageSize, dp);
+            if (req.pbo_mode) {
+                if (!host_has_bound_buffer(th, 0x88EFU /* GL_PIXEL_UNPACK_BUFFER_BINDING */)) {
+                    err = -EINVAL;
+                } else {
+                    dp = (const void *)(uintptr_t)req.pbo_off;
+                }
+            } else if (req.has_data) {
+                uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (uint64_t)(plen - (uint32_t)sizeof(req));
+                if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
+                    err = -EINVAL;
+                } else if (req.imageSize > 0) {
+                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                } else {
+                    err = 1;
+                }
+            } else {
+                err = -EINVAL;
+            }
+            if (err == 0) {
+                g_gl.CompressedTexSubImage3D(req.target, req.level, req.xoff, req.yoff, req.zoff,
+                                             req.width, req.height, req.depth, req.format, req.imageSize, dp);
+            }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err < 0 ? err : 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1566,22 +2401,47 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int32_t x; int32_t y; int32_t width; int32_t height;
             uint32_t format; uint32_t type; uint32_t byte_len; uint32_t pbo_mode; uint64_t pbo_off;
         } req = {0};
-        if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
+        if (plen < sizeof(req)) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        memcpy(&req, payload, sizeof(req));
         if (req.pbo_mode) {
+            if (!host_has_bound_buffer(th, 0x88EDU /* GL_PIXEL_PACK_BUFFER_BINDING */)) {
+                ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+                return 0;
+            }
             if (g_gl.ReadPixels && th->cur_ctx_id)
                 g_gl.ReadPixels(req.x, req.y, req.width, req.height, req.format, req.type, (void *)(uintptr_t)req.pbo_off);
             ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
             return 0;
         }
+        ugpu_host_ctx_t *ctx = get_cur_ctx(th);
+        uint64_t avail_dst = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)r->h2c_cap;
+        uint64_t needed = 0ULL;
+        int ok = ctx ? host_gl_image_bytes_checked(
+            req.width, req.height, 1, req.format, req.type,
+            ctx->pack_align,
+            (th->gl_major >= 3) ? ctx->pack_row_len : 0,
+            (th->gl_major >= 3) ? ctx->pack_skip_rows : 0,
+            (th->gl_major >= 3) ? ctx->pack_skip_pixels : 0,
+            0, 0, &needed) : 0;
+        if (!ok || needed > avail_dst) {
+            uint32_t zero = 0U;
+            if (flags & UGPU_FLAG_BULK)
+                ugpu_host_reply(r, -EINVAL, &zero, sizeof(zero), NULL, 0);
+            else
+                ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t blen = req.byte_len;
+        if ((uint64_t)blen > avail_dst) blen = (uint32_t)avail_dst;
         if (flags & UGPU_FLAG_BULK) {
-            if (blen > r->bulk_cap) blen = r->bulk_cap;
-            if (g_gl.ReadPixels && th->cur_ctx_id)
+            if (needed > 0ULL && g_gl.ReadPixels && th->cur_ctx_id)
                 g_gl.ReadPixels(req.x, req.y, req.width, req.height, req.format, req.type, r->bulk_buf);
             ugpu_host_reply(r, 0, &blen, sizeof(blen), NULL, 0);
         } else {
-            if (blen > r->h2c_cap) blen = r->h2c_cap;
-            if (g_gl.ReadPixels && th->cur_ctx_id)
+            if (needed > 0ULL && g_gl.ReadPixels && th->cur_ctx_id)
                 g_gl.ReadPixels(req.x, req.y, req.width, req.height, req.format, req.type, r->h2c_buf);
             ugpu_host_reply(r, 0, r->h2c_buf, blen, NULL, 0);
         }
@@ -1639,21 +2499,35 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_VERTEX_ATTRIB_PTR: {
         struct { uint32_t index; int32_t size; uint32_t type; uint32_t normalized; int32_t stride; uint32_t pad; uint64_t offset; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.VertexAttribPointer && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            g_gl.VertexAttribPointer(req.index, req.size, req.type, (GLboolean)req.normalized, req.stride, (const void *)(uintptr_t)req.offset);
+            if (!host_has_bound_buffer(th, GL_ARRAY_BUFFER_BINDING)) {
+                err = -EINVAL;
+            } else {
+                g_gl.VertexAttribPointer(req.index, req.size, req.type, (GLboolean)req.normalized, req.stride, (const void *)(uintptr_t)req.offset);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_VERTEX_ATTRIB_IPTR: {
         struct { uint32_t index; int32_t size; uint32_t type; int32_t stride; uint64_t offset; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.VertexAttribIPointer && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            g_gl.VertexAttribIPointer(req.index, req.size, req.type, req.stride, (const void *)(uintptr_t)req.offset);
+            if (!host_has_bound_buffer(th, GL_ARRAY_BUFFER_BINDING)) {
+                err = -EINVAL;
+            } else {
+                g_gl.VertexAttribIPointer(req.index, req.size, req.type, req.stride, (const void *)(uintptr_t)req.offset);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1684,169 +2558,158 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             uint32_t is_int; int32_t stride; uint32_t data_off; uint32_t pad;
         } scratch_attr_t;
 
+        int err = 0;
         ugpu_host_ctx_t *ctx = get_cur_ctx(th);
         if (ctx && plen >= sizeof(scratch_hdr_t)) {
             scratch_hdr_t sh;
             memcpy(&sh, payload, sizeof(sh));
             const uint8_t *descs_p = payload + sizeof(sh);
-            uint32_t descs_len = sh.num_attribs * (uint32_t)sizeof(scratch_attr_t);
-            const uint8_t *raw = (flags & UGPU_FLAG_BULK) ? r->bulk_buf : (descs_p + descs_len);
+            uint64_t descs_len64 = (uint64_t)sh.num_attribs * (uint64_t)sizeof(scratch_attr_t);
+            uint64_t rem_inline = (uint64_t)(plen - (uint32_t)sizeof(sh));
+            uint64_t total_raw64 = (uint64_t)sh.vbo_bytes + (uint64_t)sh.ibo_bytes;
+            int bounds_ok = (sh.num_attribs <= 64U && descs_len64 <= rem_inline);
+            if (bounds_ok) {
+                uint64_t avail_raw = (flags & UGPU_FLAG_BULK)
+                    ? (uint64_t)r->bulk_cap
+                    : (rem_inline - descs_len64);
+                if (total_raw64 > avail_raw) bounds_ok = 0;
+            }
+            if (!bounds_ok) {
+                err = -EINVAL;
+            } else {
+                const uint8_t *raw = (flags & UGPU_FLAG_BULK) ? r->bulk_buf : (descs_p + (size_t)descs_len64);
 
-            GLint prev_vbo = 0, prev_ibo = 0;
-            g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
-            g_gl.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_ibo);
+                GLint prev_vbo = 0, prev_ibo = 0;
+                g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+                g_gl.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_ibo);
 
-            if (sh.vbo_bytes > 0) {
-                if (!ctx->scratch_vbo) g_gl.GenBuffers(1, &ctx->scratch_vbo);
-                g_gl.BindBuffer(GL_ARRAY_BUFFER, ctx->scratch_vbo);
-                if (sh.vbo_bytes > ctx->scratch_vbo_cap) {
-                    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sh.vbo_bytes, raw, GL_STREAM_DRAW);
-                    ctx->scratch_vbo_cap = sh.vbo_bytes;
-                } else {
-                    g_gl.BufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sh.vbo_bytes, raw);
-                }
-                for (uint32_t i = 0; i < sh.num_attribs; i++) {
-                    scratch_attr_t ad;
-                    memcpy(&ad, descs_p + i * sizeof(ad), sizeof(ad));
-                    if (ad.is_int && g_gl.VertexAttribIPointer) {
-                        g_gl.VertexAttribIPointer(ad.index, ad.size, ad.type, ad.stride, (const void *)(uintptr_t)ad.data_off);
-                    } else if (g_gl.VertexAttribPointer) {
-                        g_gl.VertexAttribPointer(ad.index, ad.size, ad.type, (GLboolean)ad.norm, ad.stride, (const void *)(uintptr_t)ad.data_off);
+                if (sh.vbo_bytes > 0) {
+                    if (!ctx->scratch_vbo) g_gl.GenBuffers(1, &ctx->scratch_vbo);
+                    if (ctx->scratch_vbo) {
+                        g_gl.BindBuffer(GL_ARRAY_BUFFER, ctx->scratch_vbo);
+                        if (sh.vbo_bytes > ctx->scratch_vbo_cap) {
+                            g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sh.vbo_bytes, raw, GL_STREAM_DRAW);
+                            ctx->scratch_vbo_cap = sh.vbo_bytes;
+                        } else {
+                            g_gl.BufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)sh.vbo_bytes, raw);
+                        }
+                        for (uint32_t i = 0; i < sh.num_attribs; i++) {
+                            scratch_attr_t ad;
+                            memcpy(&ad, descs_p + i * sizeof(ad), sizeof(ad));
+                            if (ad.is_int && g_gl.VertexAttribIPointer) {
+                                g_gl.VertexAttribIPointer(ad.index, ad.size, ad.type, ad.stride, (const void *)(uintptr_t)ad.data_off);
+                            } else if (g_gl.VertexAttribPointer) {
+                                g_gl.VertexAttribPointer(ad.index, ad.size, ad.type, (GLboolean)ad.norm, ad.stride, (const void *)(uintptr_t)ad.data_off);
+                            }
+                        }
+                        g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
                     }
                 }
-                g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
-            }
 
-            if (sh.ibo_bytes > 0) {
-                if (!ctx->scratch_ibo) g_gl.GenBuffers(1, &ctx->scratch_ibo);
-                g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->scratch_ibo);
-                if (sh.ibo_bytes > ctx->scratch_ibo_cap) {
-                    g_gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)sh.ibo_bytes, raw + sh.vbo_bytes, GL_STREAM_DRAW);
-                    ctx->scratch_ibo_cap = sh.ibo_bytes;
-                } else {
-                    g_gl.BufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)sh.ibo_bytes, raw + sh.vbo_bytes);
+                int bound_scratch_ibo = 0;
+                if (sh.ibo_bytes > 0) {
+                    if (!ctx->scratch_ibo) g_gl.GenBuffers(1, &ctx->scratch_ibo);
+                    if (ctx->scratch_ibo) {
+                        g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->scratch_ibo);
+                        if (sh.ibo_bytes > ctx->scratch_ibo_cap) {
+                            g_gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)sh.ibo_bytes, raw + sh.vbo_bytes, GL_STREAM_DRAW);
+                            ctx->scratch_ibo_cap = sh.ibo_bytes;
+                        } else {
+                            g_gl.BufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)sh.ibo_bytes, raw + sh.vbo_bytes);
+                        }
+                        bound_scratch_ibo = 1;
+                    }
+                }
+
+                int has_ibo = bound_scratch_ibo || (prev_ibo != 0);
+                if (sh.draw_op == 1 && g_gl.DrawArrays) {
+                    g_gl.DrawArrays(sh.draw_mode, sh.draw_a, sh.draw_count);
+                } else if (sh.draw_op == 2 && g_gl.DrawElements) {
+                    if (!has_ibo) err = -EINVAL;
+                    else g_gl.DrawElements(sh.draw_mode, sh.draw_count, sh.draw_b, (const void *)(uintptr_t)(bound_scratch_ibo ? 0U : (uint32_t)sh.draw_a));
+                } else if (sh.draw_op == 3 && g_gl.DrawArraysInstanced) {
+                    g_gl.DrawArraysInstanced(sh.draw_mode, sh.draw_a, sh.draw_count, (GLsizei)sh.draw_b);
+                } else if (sh.draw_op == 4 && g_gl.DrawElementsInstanced) {
+                    if (!has_ibo) err = -EINVAL;
+                    else g_gl.DrawElementsInstanced(sh.draw_mode, sh.draw_count, sh.draw_b, (const void *)(uintptr_t)(bound_scratch_ibo ? 0U : (uint32_t)sh.draw_a), (GLsizei)sh.draw_c);
+                } else if (sh.draw_op == 5 && g_gl.DrawRangeElements) {
+                    if (!has_ibo) err = -EINVAL;
+                    else g_gl.DrawRangeElements(sh.draw_mode, (GLuint)sh.draw_a, sh.draw_c, sh.draw_count, sh.draw_b, (const void *)0);
+                }
+
+                if (bound_scratch_ibo) {
+                    g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_ibo);
                 }
             }
-
-            if (sh.draw_op == 1 && g_gl.DrawArrays) {
-                g_gl.DrawArrays(sh.draw_mode, sh.draw_a, sh.draw_count);
-            } else if (sh.draw_op == 2 && g_gl.DrawElements) {
-                g_gl.DrawElements(sh.draw_mode, sh.draw_count, sh.draw_b, (const void *)(uintptr_t)(sh.ibo_bytes ? 0U : (uint32_t)sh.draw_a));
-            } else if (sh.draw_op == 3 && g_gl.DrawArraysInstanced) {
-                g_gl.DrawArraysInstanced(sh.draw_mode, sh.draw_a, sh.draw_count, (GLsizei)sh.draw_b);
-            } else if (sh.draw_op == 4 && g_gl.DrawElementsInstanced) {
-                g_gl.DrawElementsInstanced(sh.draw_mode, sh.draw_count, sh.draw_b, (const void *)(uintptr_t)(sh.ibo_bytes ? 0U : (uint32_t)sh.draw_a), (GLsizei)sh.draw_c);
-            } else if (sh.draw_op == 5 && g_gl.DrawRangeElements) {
-                g_gl.DrawRangeElements(sh.draw_mode, (GLuint)sh.draw_a, sh.draw_c, sh.draw_count, sh.draw_b, (const void *)0);
-            }
-
-            if (sh.ibo_bytes > 0) {
-                g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_ibo);
-            }
+        } else if (plen < sizeof(scratch_hdr_t)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_DRAW_ELEMENTS: {
         struct { uint32_t mode; int32_t count; uint32_t type; uint32_t pad; uint64_t off; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.DrawElements && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            g_gl.DrawElements(req.mode, req.count, req.type, (const void *)(uintptr_t)req.off);
+            if (!host_has_bound_buffer(th, GL_ELEMENT_ARRAY_BUFFER_BINDING)) {
+                err = -EINVAL;
+            } else {
+                g_gl.DrawElements(req.mode, req.count, req.type, (const void *)(uintptr_t)req.off);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_DRAW_RANGE_ELEMENTS: {
         struct { uint32_t mode; uint32_t start; uint32_t end; int32_t count; uint32_t type; uint32_t pad; uint64_t off; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.DrawRangeElements && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            g_gl.DrawRangeElements(req.mode, req.start, req.end, req.count, req.type, (const void *)(uintptr_t)req.off);
+            if (!host_has_bound_buffer(th, GL_ELEMENT_ARRAY_BUFFER_BINDING)) {
+                err = -EINVAL;
+            } else {
+                g_gl.DrawRangeElements(req.mode, req.start, req.end, req.count, req.type, (const void *)(uintptr_t)req.off);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_DRAW_ELEMENTS_INST: {
         struct { uint32_t mode; int32_t count; uint32_t type; int32_t inst; uint64_t off; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.DrawElementsInstanced && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            g_gl.DrawElementsInstanced(req.mode, req.count, req.type, (const void *)(uintptr_t)req.off, req.inst);
+            if (!host_has_bound_buffer(th, GL_ELEMENT_ARRAY_BUFFER_BINDING)) {
+                err = -EINVAL;
+            } else {
+                g_gl.DrawElementsInstanced(req.mode, req.count, req.type, (const void *)(uintptr_t)req.off, req.inst);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_UNIFORM_VEC: {
         struct { uint32_t kind; int32_t loc; int32_t count; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            const void *vp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            switch (req.kind) {
-            case UGPU_UNIF_1FV: if (g_gl.Uniform1fv) g_gl.Uniform1fv(req.loc, req.count, (const GLfloat *)vp); break;
-            case UGPU_UNIF_2FV: if (g_gl.Uniform2fv) g_gl.Uniform2fv(req.loc, req.count, (const GLfloat *)vp); break;
-            case UGPU_UNIF_3FV: if (g_gl.Uniform3fv) g_gl.Uniform3fv(req.loc, req.count, (const GLfloat *)vp); break;
-            case UGPU_UNIF_4FV: if (g_gl.Uniform4fv) g_gl.Uniform4fv(req.loc, req.count, (const GLfloat *)vp); break;
-            case UGPU_UNIF_1IV: if (g_gl.Uniform1iv) g_gl.Uniform1iv(req.loc, req.count, (const GLint *)vp); break;
-            case UGPU_UNIF_2IV: if (g_gl.Uniform2iv) g_gl.Uniform2iv(req.loc, req.count, (const GLint *)vp); break;
-            case UGPU_UNIF_3IV: if (g_gl.Uniform3iv) g_gl.Uniform3iv(req.loc, req.count, (const GLint *)vp); break;
-            case UGPU_UNIF_4IV: if (g_gl.Uniform4iv) g_gl.Uniform4iv(req.loc, req.count, (const GLint *)vp); break;
-            case UGPU_UNIF_1UIV: if (g_gl.Uniform1uiv) g_gl.Uniform1uiv(req.loc, req.count, (const GLuint *)vp); break;
-            case UGPU_UNIF_2UIV: if (g_gl.Uniform2uiv) g_gl.Uniform2uiv(req.loc, req.count, (const GLuint *)vp); break;
-            case UGPU_UNIF_3UIV: if (g_gl.Uniform3uiv) g_gl.Uniform3uiv(req.loc, req.count, (const GLuint *)vp); break;
-            case UGPU_UNIF_4UIV: if (g_gl.Uniform4uiv) g_gl.Uniform4uiv(req.loc, req.count, (const GLuint *)vp); break;
-            }
-        }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
-        return 0;
-    }
-
-    case UGPU_OP_GL_UNIFORM_MAT: {
-        struct { uint32_t kind; int32_t loc; int32_t count; uint32_t transpose; } req = {0};
-        if (plen >= sizeof(req) && th->cur_ctx_id) {
-            memcpy(&req, payload, sizeof(req));
-            const GLfloat *vp = (flags & UGPU_FLAG_BULK) ? (const GLfloat *)r->bulk_buf : (const GLfloat *)(payload + sizeof(req));
-            switch (req.kind) {
-            case UGPU_UMAT_2FV:   if (g_gl.UniformMatrix2fv)   g_gl.UniformMatrix2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_3FV:   if (g_gl.UniformMatrix3fv)   g_gl.UniformMatrix3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_4FV:   if (g_gl.UniformMatrix4fv)   g_gl.UniformMatrix4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_2X3FV: if (g_gl.UniformMatrix2x3fv) g_gl.UniformMatrix2x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_3X2FV: if (g_gl.UniformMatrix3x2fv) g_gl.UniformMatrix3x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_2X4FV: if (g_gl.UniformMatrix2x4fv) g_gl.UniformMatrix2x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_4X2FV: if (g_gl.UniformMatrix4x2fv) g_gl.UniformMatrix4x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_3X4FV: if (g_gl.UniformMatrix3x4fv) g_gl.UniformMatrix3x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            case UGPU_UMAT_4X3FV: if (g_gl.UniformMatrix4x3fv) g_gl.UniformMatrix4x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-            }
-        }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
-        return 0;
-    }
-
-    case UGPU_OP_GL_PROG_UNIFORM_VEC: {
-        struct { uint32_t kind; uint32_t prog; int32_t loc; int32_t count; } req = {0};
-        if (plen >= sizeof(req) && th->cur_ctx_id) {
-            memcpy(&req, payload, sizeof(req));
-            const void *vp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            int handled = 1;
-            switch (req.kind) {
-            case UGPU_UNIF_1FV: if (g_gl.ProgramUniform1fv) g_gl.ProgramUniform1fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
-            case UGPU_UNIF_2FV: if (g_gl.ProgramUniform2fv) g_gl.ProgramUniform2fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
-            case UGPU_UNIF_3FV: if (g_gl.ProgramUniform3fv) g_gl.ProgramUniform3fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
-            case UGPU_UNIF_4FV: if (g_gl.ProgramUniform4fv) g_gl.ProgramUniform4fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
-            case UGPU_UNIF_1IV: if (g_gl.ProgramUniform1iv) g_gl.ProgramUniform1iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
-            case UGPU_UNIF_2IV: if (g_gl.ProgramUniform2iv) g_gl.ProgramUniform2iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
-            case UGPU_UNIF_3IV: if (g_gl.ProgramUniform3iv) g_gl.ProgramUniform3iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
-            case UGPU_UNIF_4IV: if (g_gl.ProgramUniform4iv) g_gl.ProgramUniform4iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
-            case UGPU_UNIF_1UIV: if (g_gl.ProgramUniform1uiv) g_gl.ProgramUniform1uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
-            case UGPU_UNIF_2UIV: if (g_gl.ProgramUniform2uiv) g_gl.ProgramUniform2uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
-            case UGPU_UNIF_3UIV: if (g_gl.ProgramUniform3uiv) g_gl.ProgramUniform3uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
-            case UGPU_UNIF_4UIV: if (g_gl.ProgramUniform4uiv) g_gl.ProgramUniform4uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
-            }
-            if (!handled && g_gl.UseProgram && g_gl.GetIntegerv) {
-                GLint prev_p = 0;
-                g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev_p);
-                if ((GLuint)prev_p != req.prog) g_gl.UseProgram(req.prog);
+            uint64_t eb = host_gl_unif_vec_bytes(req.kind);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
+                err = -EINVAL;
+            } else if (req.count > 0) {
+                const void *vp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
                 switch (req.kind) {
                 case UGPU_UNIF_1FV: if (g_gl.Uniform1fv) g_gl.Uniform1fv(req.loc, req.count, (const GLfloat *)vp); break;
                 case UGPU_UNIF_2FV: if (g_gl.Uniform2fv) g_gl.Uniform2fv(req.loc, req.count, (const GLfloat *)vp); break;
@@ -1861,34 +2724,25 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 case UGPU_UNIF_3UIV: if (g_gl.Uniform3uiv) g_gl.Uniform3uiv(req.loc, req.count, (const GLuint *)vp); break;
                 case UGPU_UNIF_4UIV: if (g_gl.Uniform4uiv) g_gl.Uniform4uiv(req.loc, req.count, (const GLuint *)vp); break;
                 }
-                if ((GLuint)prev_p != req.prog) g_gl.UseProgram((GLuint)prev_p);
             }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
-    case UGPU_OP_GL_PROG_UNIFORM_MAT: {
-        struct { uint32_t kind; uint32_t prog; int32_t loc; int32_t count; uint32_t transpose; } req = {0};
+    case UGPU_OP_GL_UNIFORM_MAT: {
+        struct { uint32_t kind; int32_t loc; int32_t count; uint32_t transpose; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            const GLfloat *vp = (flags & UGPU_FLAG_BULK) ? (const GLfloat *)r->bulk_buf : (const GLfloat *)(payload + sizeof(req));
-            int handled = 1;
-            switch (req.kind) {
-            case UGPU_UMAT_2FV:   if (g_gl.ProgramUniformMatrix2fv)   g_gl.ProgramUniformMatrix2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_3FV:   if (g_gl.ProgramUniformMatrix3fv)   g_gl.ProgramUniformMatrix3fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_4FV:   if (g_gl.ProgramUniformMatrix4fv)   g_gl.ProgramUniformMatrix4fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_2X3FV: if (g_gl.ProgramUniformMatrix2x3fv) g_gl.ProgramUniformMatrix2x3fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_3X2FV: if (g_gl.ProgramUniformMatrix3x2fv) g_gl.ProgramUniformMatrix3x2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_2X4FV: if (g_gl.ProgramUniformMatrix2x4fv) g_gl.ProgramUniformMatrix2x4fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_4X2FV: if (g_gl.ProgramUniformMatrix4x2fv) g_gl.ProgramUniformMatrix4x2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_3X4FV: if (g_gl.ProgramUniformMatrix3x4fv) g_gl.ProgramUniformMatrix3x4fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            case UGPU_UMAT_4X3FV: if (g_gl.ProgramUniformMatrix4x3fv) g_gl.ProgramUniformMatrix4x3fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
-            }
-            if (!handled && g_gl.UseProgram && g_gl.GetIntegerv) {
-                GLint prev_p = 0;
-                g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev_p);
-                if ((GLuint)prev_p != req.prog) g_gl.UseProgram(req.prog);
+            uint64_t eb = host_gl_unif_mat_bytes(req.kind);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
+                err = -EINVAL;
+            } else if (req.count > 0) {
+                const GLfloat *vp = (flags & UGPU_FLAG_BULK) ? (const GLfloat *)r->bulk_buf : (const GLfloat *)(payload + sizeof(req));
                 switch (req.kind) {
                 case UGPU_UMAT_2FV:   if (g_gl.UniformMatrix2fv)   g_gl.UniformMatrix2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
                 case UGPU_UMAT_3FV:   if (g_gl.UniformMatrix3fv)   g_gl.UniformMatrix3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
@@ -1900,10 +2754,113 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 case UGPU_UMAT_3X4FV: if (g_gl.UniformMatrix3x4fv) g_gl.UniformMatrix3x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
                 case UGPU_UMAT_4X3FV: if (g_gl.UniformMatrix4x3fv) g_gl.UniformMatrix4x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
                 }
-                if ((GLuint)prev_p != req.prog) g_gl.UseProgram((GLuint)prev_p);
             }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
+        return 0;
+    }
+
+    case UGPU_OP_GL_PROG_UNIFORM_VEC: {
+        struct { uint32_t kind; uint32_t prog; int32_t loc; int32_t count; } req = {0};
+        int err = 0;
+        if (plen >= sizeof(req) && th->cur_ctx_id) {
+            memcpy(&req, payload, sizeof(req));
+            uint64_t eb = host_gl_unif_vec_bytes(req.kind);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
+                err = -EINVAL;
+            } else if (req.count > 0) {
+                const void *vp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                int handled = 1;
+                switch (req.kind) {
+                case UGPU_UNIF_1FV: if (g_gl.ProgramUniform1fv) g_gl.ProgramUniform1fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
+                case UGPU_UNIF_2FV: if (g_gl.ProgramUniform2fv) g_gl.ProgramUniform2fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
+                case UGPU_UNIF_3FV: if (g_gl.ProgramUniform3fv) g_gl.ProgramUniform3fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
+                case UGPU_UNIF_4FV: if (g_gl.ProgramUniform4fv) g_gl.ProgramUniform4fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
+                case UGPU_UNIF_1IV: if (g_gl.ProgramUniform1iv) g_gl.ProgramUniform1iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
+                case UGPU_UNIF_2IV: if (g_gl.ProgramUniform2iv) g_gl.ProgramUniform2iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
+                case UGPU_UNIF_3IV: if (g_gl.ProgramUniform3iv) g_gl.ProgramUniform3iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
+                case UGPU_UNIF_4IV: if (g_gl.ProgramUniform4iv) g_gl.ProgramUniform4iv(req.prog, req.loc, req.count, (const GLint *)vp); else handled = 0; break;
+                case UGPU_UNIF_1UIV: if (g_gl.ProgramUniform1uiv) g_gl.ProgramUniform1uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
+                case UGPU_UNIF_2UIV: if (g_gl.ProgramUniform2uiv) g_gl.ProgramUniform2uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
+                case UGPU_UNIF_3UIV: if (g_gl.ProgramUniform3uiv) g_gl.ProgramUniform3uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
+                case UGPU_UNIF_4UIV: if (g_gl.ProgramUniform4uiv) g_gl.ProgramUniform4uiv(req.prog, req.loc, req.count, (const GLuint *)vp); else handled = 0; break;
+                }
+                if (!handled && g_gl.UseProgram && g_gl.GetIntegerv) {
+                    GLint prev_p = 0;
+                    g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev_p);
+                    if ((GLuint)prev_p != req.prog) g_gl.UseProgram(req.prog);
+                    switch (req.kind) {
+                    case UGPU_UNIF_1FV: if (g_gl.Uniform1fv) g_gl.Uniform1fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_2FV: if (g_gl.Uniform2fv) g_gl.Uniform2fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_3FV: if (g_gl.Uniform3fv) g_gl.Uniform3fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_4FV: if (g_gl.Uniform4fv) g_gl.Uniform4fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_1IV: if (g_gl.Uniform1iv) g_gl.Uniform1iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_2IV: if (g_gl.Uniform2iv) g_gl.Uniform2iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_3IV: if (g_gl.Uniform3iv) g_gl.Uniform3iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_4IV: if (g_gl.Uniform4iv) g_gl.Uniform4iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_1UIV: if (g_gl.Uniform1uiv) g_gl.Uniform1uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    case UGPU_UNIF_2UIV: if (g_gl.Uniform2uiv) g_gl.Uniform2uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    case UGPU_UNIF_3UIV: if (g_gl.Uniform3uiv) g_gl.Uniform3uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    case UGPU_UNIF_4UIV: if (g_gl.Uniform4uiv) g_gl.Uniform4uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    }
+                    if ((GLuint)prev_p != req.prog) g_gl.UseProgram((GLuint)prev_p);
+                }
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
+        }
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
+        return 0;
+    }
+
+    case UGPU_OP_GL_PROG_UNIFORM_MAT: {
+        struct { uint32_t kind; uint32_t prog; int32_t loc; int32_t count; uint32_t transpose; } req = {0};
+        int err = 0;
+        if (plen >= sizeof(req) && th->cur_ctx_id) {
+            memcpy(&req, payload, sizeof(req));
+            uint64_t eb = host_gl_unif_mat_bytes(req.kind);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
+                err = -EINVAL;
+            } else if (req.count > 0) {
+                const GLfloat *vp = (flags & UGPU_FLAG_BULK) ? (const GLfloat *)r->bulk_buf : (const GLfloat *)(payload + sizeof(req));
+                int handled = 1;
+                switch (req.kind) {
+                case UGPU_UMAT_2FV:   if (g_gl.ProgramUniformMatrix2fv)   g_gl.ProgramUniformMatrix2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_3FV:   if (g_gl.ProgramUniformMatrix3fv)   g_gl.ProgramUniformMatrix3fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_4FV:   if (g_gl.ProgramUniformMatrix4fv)   g_gl.ProgramUniformMatrix4fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_2X3FV: if (g_gl.ProgramUniformMatrix2x3fv) g_gl.ProgramUniformMatrix2x3fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_3X2FV: if (g_gl.ProgramUniformMatrix3x2fv) g_gl.ProgramUniformMatrix3x2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_2X4FV: if (g_gl.ProgramUniformMatrix2x4fv) g_gl.ProgramUniformMatrix2x4fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_4X2FV: if (g_gl.ProgramUniformMatrix4x2fv) g_gl.ProgramUniformMatrix4x2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_3X4FV: if (g_gl.ProgramUniformMatrix3x4fv) g_gl.ProgramUniformMatrix3x4fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                case UGPU_UMAT_4X3FV: if (g_gl.ProgramUniformMatrix4x3fv) g_gl.ProgramUniformMatrix4x3fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
+                }
+                if (!handled && g_gl.UseProgram && g_gl.GetIntegerv) {
+                    GLint prev_p = 0;
+                    g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev_p);
+                    if ((GLuint)prev_p != req.prog) g_gl.UseProgram(req.prog);
+                    switch (req.kind) {
+                    case UGPU_UMAT_2FV:   if (g_gl.UniformMatrix2fv)   g_gl.UniformMatrix2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_3FV:   if (g_gl.UniformMatrix3fv)   g_gl.UniformMatrix3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_4FV:   if (g_gl.UniformMatrix4fv)   g_gl.UniformMatrix4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_2X3FV: if (g_gl.UniformMatrix2x3fv) g_gl.UniformMatrix2x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_3X2FV: if (g_gl.UniformMatrix3x2fv) g_gl.UniformMatrix3x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_2X4FV: if (g_gl.UniformMatrix2x4fv) g_gl.UniformMatrix2x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_4X2FV: if (g_gl.UniformMatrix4x2fv) g_gl.UniformMatrix4x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_3X4FV: if (g_gl.UniformMatrix3x4fv) g_gl.UniformMatrix3x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_4X3FV: if (g_gl.UniformMatrix4x3fv) g_gl.UniformMatrix4x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    }
+                    if ((GLuint)prev_p != req.prog) g_gl.UseProgram((GLuint)prev_p);
+                }
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
+        }
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -1920,100 +2877,134 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_DRAW_ELEM_BASEV: {
         struct { uint32_t kind, mode; int32_t count; uint32_t type; uint32_t start, end; int32_t inst, basev; uint64_t off; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            if (req.kind == 1 && g_gl.DrawElementsBaseVertex)
+            if (!host_has_bound_buffer(th, GL_ELEMENT_ARRAY_BUFFER_BINDING)) {
+                err = -EINVAL;
+            } else if (req.kind == 1 && g_gl.DrawElementsBaseVertex) {
                 g_gl.DrawElementsBaseVertex(req.mode, req.count, req.type, (const void *)(uintptr_t)req.off, req.basev);
-            else if (req.kind == 2 && g_gl.DrawRangeElementsBaseVertex)
+            } else if (req.kind == 2 && g_gl.DrawRangeElementsBaseVertex) {
                 g_gl.DrawRangeElementsBaseVertex(req.mode, req.start, req.end, req.count, req.type, (const void *)(uintptr_t)req.off, req.basev);
-            else if (req.kind == 3 && g_gl.DrawElementsInstancedBaseVertex)
+            } else if (req.kind == 3 && g_gl.DrawElementsInstancedBaseVertex) {
                 g_gl.DrawElementsInstancedBaseVertex(req.mode, req.count, req.type, (const void *)(uintptr_t)req.off, req.inst, req.basev);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_TEX_LEVEL_PARAM: {
         struct { uint32_t is_float, target; int32_t level; uint32_t pname; } req = {0};
-        if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
-        uint32_t out = 0;
+        if (plen < sizeof(req)) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        memcpy(&req, payload, sizeof(req));
+        uint32_t out[4] = {0, 0, 0, 0};
         if (th->cur_ctx_id) {
             if (req.is_float && g_gl.GetTexLevelParameterfv)
-                g_gl.GetTexLevelParameterfv(req.target, req.level, req.pname, (GLfloat *)&out);
+                g_gl.GetTexLevelParameterfv(req.target, req.level, req.pname, (GLfloat *)out);
             else if (!req.is_float && g_gl.GetTexLevelParameteriv)
-                g_gl.GetTexLevelParameteriv(req.target, req.level, req.pname, (GLint *)&out);
+                g_gl.GetTexLevelParameteriv(req.target, req.level, req.pname, (GLint *)out);
         }
-        ugpu_host_reply(r, 0, &out, 4, NULL, 0);
+        ugpu_host_reply(r, 0, &out[0], 4, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_UNIFORM_INDICES: {
         uint32_t hdr[2] = {0, 0}; /* prog, count */
+        int err = 0;
         if (plen >= 8) memcpy(hdr, payload, 8);
+        else err = -EINVAL;
         uint32_t cnt = hdr[1];
-        if (cnt > 256) cnt = 256;
+        if (cnt > 256U) {
+            err = -EINVAL;
+            cnt = 0U;
+        }
         GLuint idxs[256];
         for (uint32_t i = 0; i < cnt; i++) idxs[i] = 0xFFFFFFFFU;
-        if (cnt > 0 && g_gl.GetUniformIndices && th->cur_ctx_id) {
+        if (err == 0 && cnt > 0U && g_gl.GetUniformIndices && th->cur_ctx_id) {
             const GLchar *ptrs[256];
             uint32_t pos = 8;
             uint32_t parsed = 0;
             while (parsed < cnt && pos < plen) {
+                const uint8_t *nul = (const uint8_t *)memchr(payload + pos, '\0', (size_t)(plen - pos));
+                if (!nul) break;
                 ptrs[parsed++] = (const GLchar *)(payload + pos);
-                while (pos < plen && payload[pos] != 0) pos++;
-                pos++;
+                pos = (uint32_t)(nul - payload) + 1U;
             }
             if (parsed == cnt) {
                 g_gl.GetUniformIndices(hdr[0], (GLsizei)cnt, ptrs, idxs);
+            } else {
+                err = -EINVAL;
             }
         }
-        ugpu_host_reply(r, 0, idxs, cnt * 4U, NULL, 0);
+        ugpu_host_reply(r, err, idxs, cnt * 4U, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_DRAW_BUFFERS: {
+        int err = 0;
         if (plen >= 4 && g_gl.DrawBuffers && th->cur_ctx_id) {
             uint32_t n = 0;
             memcpy(&n, payload, 4);
-            if (n > 16) n = 16;
-            GLenum bufs[16];
-            memcpy(bufs, payload + 4, n * sizeof(GLenum));
-            if (th->guest_draw_fbo == 0) {
-                for (uint32_t i = 0; i < n; i++) bufs[i] = remap_default_fbo_attachment(bufs[i]);
+            if (n > 16U || (uint64_t)n > (uint64_t)(plen - 4U) / 4ULL) {
+                err = -EINVAL;
+            } else if (n > 0U) {
+                GLenum bufs[16];
+                memcpy(bufs, payload + 4, (size_t)n * sizeof(GLenum));
+                if (th->guest_draw_fbo == 0) {
+                    for (uint32_t i = 0; i < n; i++) bufs[i] = remap_default_fbo_attachment(bufs[i]);
+                }
+                g_gl.DrawBuffers((GLsizei)n, bufs);
             }
-            g_gl.DrawBuffers((GLsizei)n, bufs);
+        } else if (plen < 4) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_INVALIDATE_FBO:
     case UGPU_OP_GL_INVALIDATE_SUB_FBO: {
+        int err = 0;
         if (plen >= 8 && th->cur_ctx_id) {
             uint32_t target = 0, n = 0;
             memcpy(&target, payload, 4);
             memcpy(&n, payload + 4, 4);
-            if (n > 16) n = 16;
             GLenum atts[16];
-            if (op == UGPU_OP_GL_INVALIDATE_FBO && g_gl.InvalidateFramebuffer && plen >= 8 + n * 4) {
-                memcpy(atts, payload + 8, n * 4);
-                int is_def = (target == GL_READ_FRAMEBUFFER) ? (th->guest_read_fbo == 0) : (th->guest_draw_fbo == 0);
-                if (is_def) {
-                    for (uint32_t i = 0; i < n; i++) atts[i] = remap_default_fbo_attachment(atts[i]);
+            if (op == UGPU_OP_GL_INVALIDATE_FBO) {
+                if (n > 16U || (uint64_t)n > (uint64_t)(plen - 8U) / 4ULL) {
+                    err = -EINVAL;
+                } else if (g_gl.InvalidateFramebuffer && n > 0U) {
+                    memcpy(atts, payload + 8, (size_t)n * 4U);
+                    int is_def = (target == GL_READ_FRAMEBUFFER) ? (th->guest_read_fbo == 0) : (th->guest_draw_fbo == 0);
+                    if (is_def) {
+                        for (uint32_t i = 0; i < n; i++) atts[i] = remap_default_fbo_attachment(atts[i]);
+                    }
+                    g_gl.InvalidateFramebuffer(target, (GLsizei)n, atts);
                 }
-                g_gl.InvalidateFramebuffer(target, (GLsizei)n, atts);
-            } else if (op == UGPU_OP_GL_INVALIDATE_SUB_FBO && g_gl.InvalidateSubFramebuffer && plen >= 24 + n * 4) {
-                int32_t xywh[4];
-                memcpy(xywh, payload + 8, 16);
-                memcpy(atts, payload + 24, n * 4);
-                int is_def = (target == GL_READ_FRAMEBUFFER) ? (th->guest_read_fbo == 0) : (th->guest_draw_fbo == 0);
-                if (is_def) {
-                    for (uint32_t i = 0; i < n; i++) atts[i] = remap_default_fbo_attachment(atts[i]);
+            } else {
+                if (plen < 24U || n > 16U || (uint64_t)n > (uint64_t)(plen - 24U) / 4ULL) {
+                    err = -EINVAL;
+                } else if (g_gl.InvalidateSubFramebuffer && n > 0U) {
+                    int32_t xywh[4];
+                    memcpy(xywh, payload + 8, 16);
+                    memcpy(atts, payload + 24, (size_t)n * 4U);
+                    int is_def = (target == GL_READ_FRAMEBUFFER) ? (th->guest_read_fbo == 0) : (th->guest_draw_fbo == 0);
+                    if (is_def) {
+                        for (uint32_t i = 0; i < n; i++) atts[i] = remap_default_fbo_attachment(atts[i]);
+                    }
+                    g_gl.InvalidateSubFramebuffer(target, (GLsizei)n, atts, xywh[0], xywh[1], xywh[2], xywh[3]);
                 }
-                g_gl.InvalidateSubFramebuffer(target, (GLsizei)n, atts, xywh[0], xywh[1], xywh[2], xywh[3]);
             }
+        } else if (plen < 8) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -2044,29 +3035,72 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_GET_UNIFORM_BLOCK_IDX: {
         GLuint idx = GL_INVALID_INDEX;
+        int err = 0;
         if (plen >= 5 && g_gl.GetUniformBlockIndex && th->cur_ctx_id) {
-            uint32_t prog = 0; memcpy(&prog, payload, 4);
-            idx = g_gl.GetUniformBlockIndex(prog, (const char *)(payload + 4));
+            const char *name = host_cstr_bounded(payload + 4, (size_t)(plen - 4U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t prog = 0; memcpy(&prog, payload, 4);
+                idx = g_gl.GetUniformBlockIndex(prog, name);
+            }
+        } else if (plen < 5) {
+            err = -EINVAL;
         }
-        ugpu_host_reply(r, 0, &idx, sizeof(idx), NULL, 0);
+        ugpu_host_reply(r, err, &idx, sizeof(idx), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_ACTIVE_UB_IV: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0};
-        if (plen >= 12) memcpy(a, payload, 12);
-        GLint v[64];
-        memset(v, 0, sizeof(v));
-        uint32_t cnt = 1;
-        if (g_gl.GetActiveUniformBlockiv && th->cur_ctx_id) {
-            if (a[2] == GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) {
-                GLint n = 0;
-                g_gl.GetActiveUniformBlockiv(a[0], a[1], GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &n);
-                if (n > 0 && n <= 64) cnt = (uint32_t)n;
+        memcpy(a, payload, 12);
+        if (a[2] == GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) {
+            if (!g_gl.GetActiveUniformBlockiv || !th->cur_ctx_id) {
+                ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+                return 0;
             }
+            GLint n = 0;
+            g_gl.GetActiveUniformBlockiv(a[0], a[1], GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &n);
+            if (n <= 0) {
+                ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+                return 0;
+            }
+            uint32_t max_n = (uint32_t)(r->h2c_cap / sizeof(GLint));
+            if ((uint64_t)n > (uint64_t)max_n) {
+                ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+                return 0;
+            }
+            GLint sv[64];
+            GLint *hv = NULL;
+            GLint *dst = sv;
+            if ((uint32_t)n > 64U) {
+                hv = (GLint *)calloc((size_t)n, sizeof(GLint));
+                if (!hv) {
+                    ugpu_host_reply(r, -ENOMEM, NULL, 0, NULL, 0);
+                    return 0;
+                }
+                dst = hv;
+            } else {
+                memset(sv, 0, sizeof(sv));
+            }
+            g_gl.GetActiveUniformBlockiv(a[0], a[1], a[2], dst);
+            ugpu_host_reply(r, 0, dst, (uint32_t)n * (uint32_t)sizeof(GLint), NULL, 0);
+            free(hv);
+            return 0;
+        }
+        if (!gl_active_ub_scalar_pname(a[2])) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        GLint v[4] = {0, 0, 0, 0};
+        if (g_gl.GetActiveUniformBlockiv && th->cur_ctx_id) {
             g_gl.GetActiveUniformBlockiv(a[0], a[1], a[2], v);
         }
-        ugpu_host_reply(r, 0, v, cnt * (uint32_t)sizeof(GLint), NULL, 0);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
@@ -2080,6 +3114,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (g_gl.GetActiveUniformBlockName && th->cur_ctx_id && maxb > 0)
             g_gl.GetActiveUniformBlockName(a[0], a[1], (GLsizei)maxb, &len, dst);
         uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && ulen >= maxb) ulen = maxb - 1U;
+        if (maxb == 0) ulen = 0U;
         memcpy(r->h2c_buf, &ulen, 4);
         ugpu_host_reply(r, 0, r->h2c_buf, 4U + ulen + 1U, NULL, 0);
         return 0;
@@ -2087,11 +3123,19 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_GET_FRAG_DATA_LOC: {
         GLint loc = -1;
+        int err = 0;
         if (plen >= 5 && g_gl.GetFragDataLocation && th->cur_ctx_id) {
-            uint32_t prog = 0; memcpy(&prog, payload, 4);
-            loc = g_gl.GetFragDataLocation(prog, (const char *)(payload + 4));
+            const char *name = host_cstr_bounded(payload + 4, (size_t)(plen - 4U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t prog = 0; memcpy(&prog, payload, 4);
+                loc = g_gl.GetFragDataLocation(prog, name);
+            }
+        } else if (plen < 5) {
+            err = -EINVAL;
         }
-        ugpu_host_reply(r, 0, &loc, sizeof(loc), NULL, 0);
+        ugpu_host_reply(r, err, &loc, sizeof(loc), NULL, 0);
         return 0;
     }
 
@@ -2106,14 +3150,23 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_TEX_PARAM: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0}; /* is_float, target, pname */
-        if (plen >= 12) memcpy(a, payload, 12);
-        uint32_t out[4] = {0};
+        memcpy(a, payload, 12);
+        if (a[2] == 0x9583U /* GL_TILING_TYPES_EXT */) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        uint32_t out[16];
+        memset(out, 0, sizeof(out));
         if (th->cur_ctx_id) {
             if (a[0] && g_gl.GetTexParameterfv) g_gl.GetTexParameterfv(a[1], a[2], (GLfloat *)out);
             else if (!a[0] && g_gl.GetTexParameteriv) g_gl.GetTexParameteriv(a[1], a[2], (GLint *)out);
         }
-        ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
+        ugpu_host_reply(r, 0, out, 4U * (uint32_t)sizeof(uint32_t), NULL, 0);
         return 0;
     }
 
@@ -2138,57 +3191,78 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_SAMPLER_PARAM: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0};
-        if (plen >= 12) memcpy(a, payload, 12);
-        uint32_t out[4] = {0};
+        memcpy(a, payload, 12);
+        uint32_t out[16];
+        memset(out, 0, sizeof(out));
         if (th->cur_ctx_id) {
             if (a[0] && g_gl.GetSamplerParameterfv) g_gl.GetSamplerParameterfv(a[1], a[2], (GLfloat *)out);
             else if (!a[0] && g_gl.GetSamplerParameteriv) g_gl.GetSamplerParameteriv(a[1], a[2], (GLint *)out);
         }
-        ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
+        ugpu_host_reply(r, 0, out, 4U * (uint32_t)sizeof(uint32_t), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_BUFFER_PARAM: {
-        uint32_t a[3] = {0, 0, 0}; /* is64, target, pname */
-        if (plen >= 12) memcpy(a, payload, 12);
-        int64_t v = 0;
-        if (th->cur_ctx_id) {
-            if (a[0] && g_gl.GetBufferParameteri64v) g_gl.GetBufferParameteri64v(a[1], a[2], &v);
-            else if (g_gl.GetBufferParameteriv) { GLint iv = 0; g_gl.GetBufferParameteriv(a[1], a[2], &iv); v = iv; }
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
         }
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        uint32_t a[3] = {0, 0, 0}; /* is64, target, pname */
+        memcpy(a, payload, 12);
+        int64_t v[4] = {0, 0, 0, 0};
+        if (th->cur_ctx_id) {
+            if (a[0] && g_gl.GetBufferParameteri64v) g_gl.GetBufferParameteri64v(a[1], a[2], v);
+            else if (g_gl.GetBufferParameteriv) { GLint iv[4] = {0, 0, 0, 0}; g_gl.GetBufferParameteriv(a[1], a[2], iv); v[0] = iv[0]; }
+        }
+        ugpu_host_reply(r, 0, &v[0], sizeof(int64_t), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_FBO_ATTACH_PARAM: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0};
-        if (plen >= 12) memcpy(a, payload, 12);
-        GLint v = 0;
+        memcpy(a, payload, 12);
+        GLint v[4] = {0, 0, 0, 0};
         if (g_gl.GetFramebufferAttachmentParameteriv && th->cur_ctx_id) {
             GLenum att = a[1];
             int is_def = (a[0] == GL_READ_FRAMEBUFFER) ? (th->guest_read_fbo == 0) : (th->guest_draw_fbo == 0);
             if (is_def) att = remap_default_fbo_attachment(att);
-            g_gl.GetFramebufferAttachmentParameteriv(a[0], att, a[2], &v);
+            g_gl.GetFramebufferAttachmentParameteriv(a[0], att, a[2], v);
         }
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_RBO_PARAM: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint v = 0;
+        memcpy(a, payload, 8);
+        GLint v[4] = {0, 0, 0, 0};
         if (g_gl.GetRenderbufferParameteriv && th->cur_ctx_id)
-            g_gl.GetRenderbufferParameteriv(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+            g_gl.GetRenderbufferParameteriv(a[0], a[1], v);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_VERTEX_ATTRIB: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0}; /* kind(0=iv,1=fv,2=Iiv,3=Iuiv), index, pname */
-        if (plen >= 12) memcpy(a, payload, 12);
-        uint32_t out[4] = {0};
+        memcpy(a, payload, 12);
+        uint32_t out[4] = {0, 0, 0, 0};
         if (th->cur_ctx_id) {
             if (a[0] == 0 && g_gl.GetVertexAttribiv) g_gl.GetVertexAttribiv(a[1], a[2], (GLint *)out);
             else if (a[0] == 1 && g_gl.GetVertexAttribfv) g_gl.GetVertexAttribfv(a[1], a[2], (GLfloat *)out);
@@ -2200,8 +3274,12 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_UNIFORM_VAL: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0}; /* kind(0=fv,1=iv,2=uiv), prog, loc */
-        if (plen >= 12) memcpy(a, payload, 12);
+        memcpy(a, payload, 12);
         uint32_t out[16] = {0};
         uint32_t comps = 1;
         if (th->cur_ctx_id) {
@@ -2271,9 +3349,12 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (plen >= 4) memcpy(&hid, payload, 4);
         if (hid > 0 && hid < UGPU_MAX_SYNC) {
             pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = g_gl_syncs[hid];
-            g_gl_syncs[hid] = NULL;
-            g_gl_sync_pids[hid] = 0;
+            GLsync s = NULL;
+            if (g_gl_syncs[hid] && ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[hid])) {
+                s = g_gl_syncs[hid];
+                g_gl_syncs[hid] = NULL;
+                g_gl_sync_pids[hid] = 0;
+            }
             pthread_mutex_unlock(&g_reg_mtx);
             if (s && g_gl.DeleteSync && th->cur_ctx_id) g_gl.DeleteSync(s);
         }
@@ -2283,10 +3364,10 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     case UGPU_OP_GL_CLIENT_WAIT_SYNC: {
         struct { uint32_t hid; uint32_t flags; uint64_t timeout; } req = {0};
         if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
-        GLenum res = GL_ALREADY_SIGNALED;
+        GLenum res = GL_WAIT_FAILED;
         if (req.hid > 0 && req.hid < UGPU_MAX_SYNC && g_gl.ClientWaitSync && th->cur_ctx_id) {
             pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = g_gl_syncs[req.hid];
+            GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[req.hid]) ? g_gl_syncs[req.hid] : NULL;
             pthread_mutex_unlock(&g_reg_mtx);
             if (s) res = g_gl.ClientWaitSync(s, req.flags, req.timeout);
         }
@@ -2300,7 +3381,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             memcpy(&req, payload, sizeof(req));
             if (req.hid > 0 && req.hid < UGPU_MAX_SYNC && g_gl.WaitSync && th->cur_ctx_id) {
                 pthread_mutex_lock(&g_reg_mtx);
-                GLsync s = g_gl_syncs[req.hid];
+                GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[req.hid]) ? g_gl_syncs[req.hid] : NULL;
                 pthread_mutex_unlock(&g_reg_mtx);
                 if (s) g_gl.WaitSync(s, req.flags, req.timeout);
             }
@@ -2309,42 +3390,58 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_SYNCIV: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0}; /* hid, pname, bufSize */
-        if (plen >= 12) memcpy(a, payload, 12);
-        GLint v = GL_SIGNALED;
+        memcpy(a, payload, 12);
+        GLint v[4] = { GL_SIGNALED, 0, 0, 0 };
         GLsizei len = 1;
         if (a[0] > 0 && a[0] < UGPU_MAX_SYNC && g_gl.GetSynciv && th->cur_ctx_id) {
             pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = g_gl_syncs[a[0]];
+            GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[a[0]]) ? g_gl_syncs[a[0]] : NULL;
             pthread_mutex_unlock(&g_reg_mtx);
-            if (s) g_gl.GetSynciv(s, a[1], 1, &len, &v);
+            if (s) g_gl.GetSynciv(s, a[1], 1, &len, v);
         }
-        int32_t out[2] = { len, v };
+        int32_t out[2] = { len, v[0] };
         ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_QUERYIV: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint v = 0;
-        if (g_gl.GetQueryiv && th->cur_ctx_id) g_gl.GetQueryiv(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        GLint v[4] = {0, 0, 0, 0};
+        if (g_gl.GetQueryiv && th->cur_ctx_id) g_gl.GetQueryiv(a[0], a[1], v);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_QUERY_OBJECT: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLuint v = 0;
-        if (g_gl.GetQueryObjectuiv && th->cur_ctx_id) g_gl.GetQueryObjectuiv(a[0], a[1], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        memcpy(a, payload, 8);
+        GLuint v[4] = {0, 0, 0, 0};
+        if (g_gl.GetQueryObjectuiv && th->cur_ctx_id) g_gl.GetQueryObjectuiv(a[0], a[1], v);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLuint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_INTERNALFORMATIV: {
+        if (plen < 16U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[4] = {0, 0, 0, 0}; /* target, internalformat, pname, bufSize */
-        if (plen >= 16) memcpy(a, payload, 16);
+        memcpy(a, payload, 16);
         uint32_t cnt = a[3] > 32 ? 32 : a[3];
         GLint vals[32];
         memset(vals, 0, sizeof(vals));
@@ -2355,11 +3452,15 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_MULTISAMPLEFV: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLfloat v[2] = { 0.5f, 0.5f };
+        memcpy(a, payload, 8);
+        GLfloat v[4] = { 0.5f, 0.5f, 0.0f, 0.0f };
         if (g_gl.GetMultisamplefv && th->cur_ctx_id) g_gl.GetMultisamplefv(a[0], a[1], v);
-        ugpu_host_reply(r, 0, v, sizeof(v), NULL, 0);
+        ugpu_host_reply(r, 0, v, 2U * (uint32_t)sizeof(GLfloat), NULL, 0);
         return 0;
     }
 
@@ -2389,8 +3490,10 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int handled_dmabuf = 0;
             if (iid > 0 && iid < UGPU_MAX_IMG) {
                 pthread_mutex_lock(&g_reg_mtx);
+                ugpu_bus_push_cleanup(ugpu_bus_unlock_mtx_cb, &g_reg_mtx);
                 ugpu_host_dmabuf_img_t *db = &g_egl_dmabufs[iid];
-                if (db->active && db->map[0] && g_gl.TexImage2D) {
+                if (db->active && db->map[0] && g_gl.TexImage2D &&
+                    ugpu_pid_owns(th->peer_pid, g_egl_img_pids[iid])) {
                     handled_dmabuf = 1;
                     uint32_t w = db->width, h = db->height, fc = db->fourcc;
                     uint32_t off0 = db->offset[0], pit0 = db->pitch[0];
@@ -2449,7 +3552,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                         }
                     }
 
-                    if (p0 && (fc == 0x20203852U /* R8 */) && (size_t)pit0 * (h - 1U) + w <= avail0) {
+                    if (p0 && (fc == 0x20203852U /* R8 */) &&
+                        host_dmabuf_plane_valid(w, h, 1U, pit0, avail0)) {
                         if (th->gl_major >= 3) {
                             if (g_gl.PixelStorei) g_gl.PixelStorei(0x0CF2, (GLint)pit0);
                             g_gl.TexImage2D(upload_tgt, 0, 0x8229 /* GL_R8 */, (GLsizei)w, (GLsizei)h,
@@ -2466,7 +3570,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                             }
                         }
                     } else if (p0 && (fc == 0x38385247U /* GR88 */ || fc == 0x38384752U /* RG88 */) &&
-                               (size_t)pit0 * (h - 1U) + (size_t)w * 2U <= avail0) {
+                               host_dmabuf_plane_valid(w, h, 2U, pit0, avail0)) {
                         if (th->gl_major >= 3) {
                             if (g_gl.PixelStorei) g_gl.PixelStorei(0x0CF2, (GLint)(pit0 / 2U));
                             g_gl.TexImage2D(upload_tgt, 0, 0x822B /* GL_RG8 */, (GLsizei)w, (GLsizei)h,
@@ -2483,7 +3587,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                             }
                         }
                     } else if (p0 && (fc == 0x34324241U /* ABGR8888 */ || fc == 0x34324258U /* XBGR8888 */) &&
-                               (size_t)pit0 * (h - 1U) + (size_t)w * 4U <= avail0) {
+                               host_dmabuf_plane_valid(w, h, 4U, pit0, avail0)) {
                         if (th->gl_major >= 3) {
                             if (g_gl.PixelStorei) g_gl.PixelStorei(0x0CF2, (GLint)(pit0 / 4U));
                             g_gl.TexImage2D(upload_tgt, 0, 0x8058 /* GL_RGBA8 */, (GLsizei)w, (GLsizei)h,
@@ -2499,7 +3603,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                             }
                         }
                     } else if (p0 && (fc == 0x34325241U /* ARGB8888 */ || fc == 0x34325258U /* XRGB8888 */) &&
-                               (size_t)pit0 * (h - 1U) + (size_t)w * 4U <= avail0) {
+                               host_dmabuf_plane_valid(w, h, 4U, pit0, avail0)) {
                         if (!is_ext && fc == 0x34325241U && g_bgra_ext_state == 1 &&
                             (th->gl_major >= 3 || pit0 == w * 4U)) {
                             /* Try-Native-First zero-swizzle upload for DRM_FORMAT_ARGB8888 (Wayland dmabuf!) */
@@ -2528,20 +3632,22 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                                 free(tmp);
                             }
                         }
-                    } else if (p0 && fc == 0x3231564EU /* NV12 */) {
+                    } else if (p0 && fc == 0x3231564EU /* NV12 */ &&
+                               host_dmabuf_plane_valid(w, h, 1U, pit0, avail0)) {
                         const uint8_t *p1 = NULL;
                         size_t avail1 = 0;
-                        uint32_t pit1 = db->pitch[1] ? db->pitch[1] : pit0;
+                        uint32_t pit1 = (db->num_planes >= 2 && db->pitch[1]) ? db->pitch[1] : pit0;
+                        uint64_t y_total = (uint64_t)pit0 * (uint64_t)h;
                         if (db->num_planes >= 2 && db->map[1] && db->offset[1] < db->map_sz[1]) {
                             p1 = db->map[1] + db->offset[1];
                             avail1 = db->map_sz[1] - db->offset[1];
-                        } else if ((size_t)pit0 * h < avail0) {
-                            p1 = p0 + (size_t)pit0 * h;
-                            avail1 = avail0 - (size_t)pit0 * h;
+                        } else if (db->num_planes == 1 && y_total < (uint64_t)avail0) {
+                            p1 = p0 + (size_t)y_total;
+                            avail1 = avail0 - (size_t)y_total;
                         }
+                        uint32_t uv_w = (w + 1U) / 2U;
                         uint32_t uv_h = (h + 1U) / 2U;
-                        if (p1 && (size_t)pit0 * (h - 1U) + w <= avail0 &&
-                            (size_t)pit1 * (uv_h > 0 ? uv_h - 1U : 0U) + ((w + 1U) & ~1U) <= avail1) {
+                        if (p1 && host_dmabuf_plane_valid(uv_w, uv_h, 2U, pit1, avail1)) {
                             uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4U);
                             if (rgba) {
                                 /* Select YUV->RGB matrix honoring EGL_YUV_COLOR_SPACE_HINT_EXT & sample_range */
@@ -2630,13 +3736,15 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                         }
                     }
                 }
+                ugpu_bus_pop_cleanup();
                 pthread_mutex_unlock(&g_reg_mtx);
             }
             if (!handled_dmabuf && g_api.glEGLImageTargetTexture2DOES) {
-                EGLImageKHR img = ugpu_host_lookup_egl_image(iid);
+                EGLImageKHR img = ugpu_host_lookup_egl_image(iid, th->peer_pid);
                 if (img) g_api.glEGLImageTargetTexture2DOES(target, img);
             }
         }
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -2644,9 +3752,10 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0};
         if (plen >= 8 && g_api.glEGLImageTargetRenderbufferStorageOES && th->cur_ctx_id) {
             memcpy(a, payload, 8);
-            EGLImageKHR img = ugpu_host_lookup_egl_image(a[1]);
+            EGLImageKHR img = ugpu_host_lookup_egl_image(a[1], th->peer_pid);
             if (img) g_api.glEGLImageTargetRenderbufferStorageOES(a[0], img);
         }
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -2666,12 +3775,15 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0}; /* prog, bufSize */
         if (plen >= 8) memcpy(a, payload, 8);
         uint32_t maxb = a[1];
-        if (maxb > r->h2c_cap - 16U) maxb = r->h2c_cap - 16U;
+        uint32_t cap = (r->h2c_cap > 16U) ? (r->h2c_cap - 16U) : 0U;
+        if (maxb > cap) maxb = cap;
         GLsizei len = 0;
         GLenum fmt = 0;
         if (g_gl.GetProgramBinary && th->cur_ctx_id && maxb > 0)
             g_gl.GetProgramBinary(a[0], (GLsizei)maxb, &len, &fmt, r->h2c_buf + 8);
-        uint32_t hdr[2] = { (uint32_t)(len >= 0 ? len : 0), fmt };
+        uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+        if (ulen > maxb) ulen = maxb;
+        uint32_t hdr[2] = { ulen, fmt };
         memcpy(r->h2c_buf, hdr, 8);
         ugpu_host_reply(r, 0, r->h2c_buf, 8U + hdr[0], NULL, 0);
         return 0;
@@ -2679,12 +3791,20 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_PROGRAM_BINARY: {
         struct { uint32_t prog; uint32_t fmt; uint32_t len; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.ProgramBinary && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            const void *bp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-            g_gl.ProgramBinary(req.prog, req.fmt, bp, (GLsizei)req.len);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if ((int32_t)req.len < 0 || (uint64_t)req.len > avail_src) {
+                err = -EINVAL;
+            } else {
+                const void *bp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                g_gl.ProgramBinary(req.prog, req.fmt, bp, (GLsizei)req.len);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -2694,14 +3814,20 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             memcpy(&prog, payload, 4);
             memcpy(&cnt, payload + 4, 4);
             memcpy(&pname, payload + 8, 4);
-            if (cnt > 1024) cnt = 1024;
+            uint32_t max_cnt = (uint32_t)(r->h2c_cap / sizeof(GLint));
+            if (max_cnt > 1024U) max_cnt = 1024U;
+            if (cnt > max_cnt || (uint64_t)cnt > (uint64_t)(plen - 12U) / 4ULL) {
+                ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+                return 0;
+            }
             GLint *out = (GLint *)r->h2c_buf;
-            memset(out, 0, cnt * sizeof(GLint));
-            if (plen >= 12U + cnt * 4U)
+            if (cnt > 0U) {
+                memset(out, 0, (size_t)cnt * sizeof(GLint));
                 g_gl.GetActiveUniformsiv(prog, (GLsizei)cnt, (const GLuint *)(payload + 12), pname, out);
+            }
             ugpu_host_reply(r, 0, out, cnt * (uint32_t)sizeof(GLint), NULL, 0);
         } else {
-            ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+            ugpu_host_reply(r, plen < 12 ? -EINVAL : 0, NULL, 0, NULL, 0);
         }
         return 0;
     }
@@ -2715,6 +3841,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         memset(out, 0, sizeof(out));
         if (g_gl.GetAttachedShaders && th->cur_ctx_id && maxc > 0)
             g_gl.GetAttachedShaders(a[0], (GLsizei)maxc, &cnt, &out[1]);
+        if (cnt > (GLsizei)maxc) cnt = (GLsizei)maxc;
         out[0] = (uint32_t)(cnt >= 0 ? cnt : 0);
         ugpu_host_reply(r, 0, out, (1U + out[0]) * 4U, NULL, 0);
         return 0;
@@ -2726,7 +3853,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         GLboolean res = GL_FALSE;
         if (hid > 0 && hid < UGPU_MAX_SYNC && th->cur_ctx_id) {
             pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = g_gl_syncs[hid];
+            GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[hid]) ? g_gl_syncs[hid] : NULL;
             pthread_mutex_unlock(&g_reg_mtx);
             if (s) res = g_gl.IsSync ? g_gl.IsSync(s) : GL_TRUE;
         }
@@ -2735,9 +3862,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_FBO_PARAM: {
+        if (plen < 8U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[2] = {0, 0};
-        if (plen >= 8) memcpy(a, payload, 8);
-        GLint v = 0;
+        memcpy(a, payload, 8);
+        GLint v[4] = {0, 0, 0, 0};
         if (th->cur_ctx_id) {
             if ((a[1] == 0x8B9AU /* GL_IMPLEMENTATION_COLOR_READ_TYPE */ ||
                  a[1] == 0x8B9BU /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */) &&
@@ -2746,49 +3877,70 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 /* OpenGL 4.5 / Mesa accept IMPLEMENTATION_COLOR_READ_* in glGetFramebufferParameteriv
                  * (used by GTK 4.8 gdk_gl_texture_download), while strict GLES 3.1/3.2 drivers
                  * (e.g. ARM Mali) reject it with GL_INVALID_ENUM and require glGetIntegerv. */
-                g_gl.GetIntegerv(a[1], &v);
+                g_gl.GetIntegerv(a[1], v);
             } else if (g_gl.GetFramebufferParameteriv) {
-                g_gl.GetFramebufferParameteriv(a[0], a[1], &v);
-                if (v == 0 && (a[1] == 0x8B9AU || a[1] == 0x8B9BU) && g_gl.GetIntegerv) {
+                g_gl.GetFramebufferParameteriv(a[0], a[1], v);
+                if (v[0] == 0 && (a[1] == 0x8B9AU || a[1] == 0x8B9BU) && g_gl.GetIntegerv) {
                     if (g_gl.GetError) (void)g_gl.GetError();
-                    g_gl.GetIntegerv(a[1], &v);
+                    g_gl.GetIntegerv(a[1], v);
                 }
             }
         }
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_DRAW_INDIRECT: {
         struct { uint32_t is_elem, mode, type, pad; uint64_t off; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            if (req.is_elem && g_gl.DrawElementsIndirect)
-                g_gl.DrawElementsIndirect(req.mode, req.type, (const void *)(uintptr_t)req.off);
-            else if (!req.is_elem && g_gl.DrawArraysIndirect)
+            if (!host_has_bound_buffer(th, 0x8F43U /* GL_DRAW_INDIRECT_BUFFER_BINDING */)) {
+                err = -EINVAL;
+            } else if (req.is_elem) {
+                if (!host_has_bound_buffer(th, GL_ELEMENT_ARRAY_BUFFER_BINDING)) {
+                    err = -EINVAL;
+                } else if (g_gl.DrawElementsIndirect) {
+                    g_gl.DrawElementsIndirect(req.mode, req.type, (const void *)(uintptr_t)req.off);
+                }
+            } else if (g_gl.DrawArraysIndirect) {
                 g_gl.DrawArraysIndirect(req.mode, (const void *)(uintptr_t)req.off);
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_TRANSFORM_FB_VARYINGS: {
+        int err = 0;
         if (plen >= 12 && g_gl.TransformFeedbackVaryings && th->cur_ctx_id) {
             uint32_t prog = 0, cnt = 0, mode = 0;
             memcpy(&prog, payload, 4);
             memcpy(&cnt, payload + 4, 4);
             memcpy(&mode, payload + 8, 4);
-            if (cnt > 256) cnt = 256;
-            const GLchar *ptrs[256];
-            uint32_t pos = 12, parsed = 0;
-            while (parsed < cnt && pos < plen) {
-                ptrs[parsed++] = (const GLchar *)(payload + pos);
-                while (pos < plen && payload[pos] != 0) pos++;
-                pos++;
+            if (cnt > 256U) {
+                err = -EINVAL;
+            } else {
+                const GLchar *ptrs[256];
+                uint32_t pos = 12, parsed = 0;
+                while (parsed < cnt && pos < plen) {
+                    const uint8_t *nul = (const uint8_t *)memchr(payload + pos, '\0', (size_t)(plen - pos));
+                    if (!nul) break;
+                    ptrs[parsed++] = (const GLchar *)(payload + pos);
+                    pos = (uint32_t)(nul - payload) + 1U;
+                }
+                if (parsed == cnt) {
+                    g_gl.TransformFeedbackVaryings(prog, (GLsizei)cnt, ptrs, mode);
+                } else {
+                    err = -EINVAL;
+                }
             }
-            if (parsed == cnt) g_gl.TransformFeedbackVaryings(prog, (GLsizei)cnt, ptrs, mode);
+        } else if (plen < 12) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -2803,6 +3955,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (g_gl.GetTransformFeedbackVarying && th->cur_ctx_id && maxb > 0)
             g_gl.GetTransformFeedbackVarying(a[0], a[1], (GLsizei)maxb, &len, &sz, &ty, nbuf);
         hdr.len = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && hdr.len >= maxb) hdr.len = maxb - 1U;
+        if (maxb == 0) hdr.len = 0U;
         hdr.sz = (int32_t)sz;
         hdr.ty = ty;
         memcpy(r->h2c_buf, &hdr, sizeof(hdr));
@@ -2811,32 +3965,52 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     }
 
     case UGPU_OP_GL_GET_PROGRAM_IFACE: {
+        if (plen < 12U) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
         uint32_t a[3] = {0, 0, 0};
-        if (plen >= 12) memcpy(a, payload, 12);
-        GLint v = 0;
+        memcpy(a, payload, 12);
+        GLint v[4] = {0, 0, 0, 0};
         if (g_gl.GetProgramInterfaceiv && th->cur_ctx_id)
-            g_gl.GetProgramInterfaceiv(a[0], a[1], a[2], &v);
-        ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+            g_gl.GetProgramInterfaceiv(a[0], a[1], a[2], v);
+        ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_PROGRAM_RES_IDX: {
         GLuint idx = GL_INVALID_INDEX;
+        int err = 0;
         if (plen >= 9 && g_gl.GetProgramResourceIndex && th->cur_ctx_id) {
-            uint32_t a[2]; memcpy(a, payload, 8);
-            idx = g_gl.GetProgramResourceIndex(a[0], a[1], (const char *)(payload + 8));
+            const char *name = host_cstr_bounded(payload + 8, (size_t)(plen - 8U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t a[2]; memcpy(a, payload, 8);
+                idx = g_gl.GetProgramResourceIndex(a[0], a[1], name);
+            }
+        } else if (plen < 9) {
+            err = -EINVAL;
         }
-        ugpu_host_reply(r, 0, &idx, sizeof(idx), NULL, 0);
+        ugpu_host_reply(r, err, &idx, sizeof(idx), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_GET_PROGRAM_RES_LOC: {
         GLint loc = -1;
+        int err = 0;
         if (plen >= 9 && g_gl.GetProgramResourceLocation && th->cur_ctx_id) {
-            uint32_t a[2]; memcpy(a, payload, 8);
-            loc = g_gl.GetProgramResourceLocation(a[0], a[1], (const char *)(payload + 8));
+            const char *name = host_cstr_bounded(payload + 8, (size_t)(plen - 8U));
+            if (!name) {
+                err = -EINVAL;
+            } else {
+                uint32_t a[2]; memcpy(a, payload, 8);
+                loc = g_gl.GetProgramResourceLocation(a[0], a[1], name);
+            }
+        } else if (plen < 9) {
+            err = -EINVAL;
         }
-        ugpu_host_reply(r, 0, &loc, sizeof(loc), NULL, 0);
+        ugpu_host_reply(r, err, &loc, sizeof(loc), NULL, 0);
         return 0;
     }
 
@@ -2850,6 +4024,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (g_gl.GetProgramResourceName && th->cur_ctx_id && maxb > 0)
             g_gl.GetProgramResourceName(a[0], a[1], a[2], (GLsizei)maxb, &len, dst);
         uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+        if (maxb > 0 && ulen >= maxb) ulen = maxb - 1U;
+        if (maxb == 0) ulen = 0U;
         memcpy(r->h2c_buf, &ulen, 4);
         ugpu_host_reply(r, 0, r->h2c_buf, 4U + ulen + 1U, NULL, 0);
         return 0;
@@ -2857,16 +4033,25 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_GET_PROGRAM_RES_IV: {
         struct { uint32_t prog, iface, idx, propCount, bufSize; } hdr = {0};
-        if (plen >= sizeof(hdr)) memcpy(&hdr, payload, sizeof(hdr));
-        uint32_t pc = hdr.propCount > 64 ? 64 : hdr.propCount;
-        uint32_t bs = hdr.bufSize > 128 ? 128 : hdr.bufSize;
+        if (plen < sizeof(hdr)) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        memcpy(&hdr, payload, sizeof(hdr));
+        if (hdr.propCount > 64U || (uint64_t)hdr.propCount > (uint64_t)(plen - (uint32_t)sizeof(hdr)) / 4ULL) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        uint32_t pc = hdr.propCount;
+        uint32_t bs = hdr.bufSize > 128U ? 128U : hdr.bufSize;
         GLsizei len = 0;
         GLint out[129];
         memset(out, 0, sizeof(out));
-        if (g_gl.GetProgramResourceiv && th->cur_ctx_id && pc > 0 && bs > 0 && plen >= sizeof(hdr) + pc * 4U) {
+        if (g_gl.GetProgramResourceiv && th->cur_ctx_id && pc > 0 && bs > 0) {
             g_gl.GetProgramResourceiv(hdr.prog, hdr.iface, hdr.idx, (GLsizei)pc,
                                       (const GLenum *)(payload + sizeof(hdr)), (GLsizei)bs, &len, &out[1]);
         }
+        if (len > (GLsizei)bs) len = (GLsizei)bs;
         out[0] = (GLint)(len >= 0 ? len : 0);
         ugpu_host_reply(r, 0, out, (1U + (uint32_t)out[0]) * 4U, NULL, 0);
         return 0;
@@ -2874,8 +4059,17 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_TEX_SAMPLER_I_PARAM: {
         struct { uint32_t kind, obj, pname; uint32_t v[4]; } req = {0};
-        if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
-        uint32_t out[4] = {0};
+        if (plen < sizeof(req)) {
+            if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        memcpy(&req, payload, sizeof(req));
+        if ((req.kind == 2 || req.kind == 3) && req.pname == 0x9583U /* GL_TILING_TYPES_EXT */) {
+            if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        uint32_t out[16];
+        memset(out, 0, sizeof(out));
         if (th->cur_ctx_id) {
             switch (req.kind) {
             case 0: if (g_gl.TexParameterIiv) g_gl.TexParameterIiv(req.obj, req.pname, (const GLint *)req.v); break;
@@ -2888,17 +4082,21 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             case 7: if (g_gl.GetSamplerParameterIuiv) g_gl.GetSamplerParameterIuiv(req.obj, req.pname, out); break;
             }
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, out, 4U * (uint32_t)sizeof(uint32_t), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_GL_PROG_PIPELINE_OP: {
         uint32_t a[3] = {0, 0, 0};
-        if (plen >= 12) memcpy(a, payload, 12);
+        if (plen < 12) {
+            ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
+            return 0;
+        }
+        memcpy(a, payload, 12);
         if (a[0] == 0) {
-            GLint v = 0;
-            if (g_gl.GetProgramPipelineiv && th->cur_ctx_id) g_gl.GetProgramPipelineiv(a[1], a[2], &v);
-            ugpu_host_reply(r, 0, &v, sizeof(v), NULL, 0);
+            GLint v[4] = {0, 0, 0, 0};
+            if (g_gl.GetProgramPipelineiv && th->cur_ctx_id) g_gl.GetProgramPipelineiv(a[1], a[2], v);
+            ugpu_host_reply(r, 0, &v[0], sizeof(GLint), NULL, 0);
         } else if (a[0] == 1) {
             uint32_t maxb = a[2] > 4096 ? 4096 : a[2];
             GLsizei len = 0;
@@ -2907,15 +4105,38 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             if (g_gl.GetProgramPipelineInfoLog && th->cur_ctx_id && maxb > 0)
                 g_gl.GetProgramPipelineInfoLog(a[1], (GLsizei)maxb, &len, dst);
             uint32_t ulen = (uint32_t)(len >= 0 ? len : 0);
+            if (maxb > 0 && ulen >= maxb) ulen = maxb - 1U;
+            if (maxb == 0) ulen = 0U;
             memcpy(r->h2c_buf, &ulen, 4);
             ugpu_host_reply(r, 0, r->h2c_buf, 4U + ulen + 1U, NULL, 0);
         } else if (a[0] == 2) {
             GLuint pid = 0;
-            if (g_gl.CreateShaderProgramv && th->cur_ctx_id) {
-                const char *src = (flags & UGPU_FLAG_BULK) ? (const char *)r->bulk_buf : (const char *)(payload + 12);
-                pid = g_gl.CreateShaderProgramv(a[1], 1, &src);
+            int err = 0;
+            if (flags & UGPU_FLAG_BULK) {
+                if ((uint64_t)a[2] > (uint64_t)r->bulk_cap) {
+                    err = -EINVAL;
+                } else if (g_gl.CreateShaderProgramv && th->cur_ctx_id) {
+                    /* Snapshot bulk shader source into a private NUL-terminated buffer to prevent shared-memory TOCTOU */
+                    char *copy = (char *)malloc((size_t)a[2] + 1U);
+                    if (!copy) {
+                        err = -ENOMEM;
+                    } else {
+                        if (a[2] > 0U) memcpy(copy, r->bulk_buf, (size_t)a[2]);
+                        copy[a[2]] = '\0';
+                        const char *src = copy;
+                        pid = g_gl.CreateShaderProgramv(a[1], 1, &src);
+                        free(copy);
+                    }
+                }
+            } else {
+                const char *src = host_cstr_bounded(payload + 12, (size_t)(plen - 12U));
+                if (!src) {
+                    err = -EINVAL;
+                } else if (g_gl.CreateShaderProgramv && th->cur_ctx_id) {
+                    pid = g_gl.CreateShaderProgramv(a[1], 1, &src);
+                }
             }
-            ugpu_host_reply(r, 0, &pid, sizeof(pid), NULL, 0);
+            ugpu_host_reply(r, err, &pid, sizeof(pid), NULL, 0);
         } else {
             ugpu_host_reply(r, -EINVAL, NULL, 0, NULL, 0);
         }
@@ -2924,14 +4145,28 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_SHADER_BINARY: {
         struct { uint32_t count, fmt, len; } req = {0};
+        int err = 0;
         if (plen >= sizeof(req) && g_gl.ShaderBinary && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            const uint8_t *raw = (flags & UGPU_FLAG_BULK) ? r->bulk_buf : (payload + sizeof(req));
-            const GLuint *sh = (const GLuint *)raw;
-            const void *bin = raw + (size_t)req.count * 4UL;
-            g_gl.ShaderBinary((GLsizei)req.count, sh, req.fmt, bin, (GLsizei)req.len);
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            if ((int32_t)req.count < 0 || (int32_t)req.len < 0 ||
+                req.count > 65536U || (uint64_t)req.count > avail_src / 4ULL) {
+                err = -EINVAL;
+            } else {
+                uint64_t sh_bytes = (uint64_t)req.count * 4ULL;
+                if ((uint64_t)req.len > avail_src - sh_bytes) {
+                    err = -EINVAL;
+                } else {
+                    const uint8_t *raw = (flags & UGPU_FLAG_BULK) ? r->bulk_buf : (payload + sizeof(req));
+                    const GLuint *sh = (const GLuint *)raw;
+                    const void *bin = raw + (size_t)sh_bytes;
+                    g_gl.ShaderBinary((GLsizei)req.count, sh, req.fmt, bin, (GLsizei)req.len);
+                }
+            }
+        } else if (plen < sizeof(req)) {
+            err = -EINVAL;
         }
-        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -2963,7 +4198,48 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 case 5:  if (g_gl.EnableVertexAttribArray) g_gl.EnableVertexAttribArray(req.a0); break;
                 case 6:  if (g_gl.DisableVertexAttribArray) g_gl.DisableVertexAttribArray(req.a0); break;
                 case 7:  if (g_gl.VertexAttribDivisor) g_gl.VertexAttribDivisor(req.a0, req.a1); break;
-                case 8:  if (g_gl.PixelStorei) g_gl.PixelStorei(req.a0, (GLint)req.a1); break;
+                case 8:
+                    if (g_gl.PixelStorei) g_gl.PixelStorei(req.a0, (GLint)req.a1);
+                    {
+                        ugpu_host_ctx_t *pctx = get_cur_ctx(th);
+                        int32_t pv = (int32_t)req.a1;
+                        if (pctx) {
+                            switch (req.a0) {
+                            case GL_PACK_ALIGNMENT:
+                                if (pv == 1 || pv == 2 || pv == 4 || pv == 8) pctx->pack_align = pv;
+                                break;
+                            case 0x0D02 /* GL_PACK_ROW_LENGTH */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->pack_row_len = pv;
+                                break;
+                            case 0x0D03 /* GL_PACK_SKIP_ROWS */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->pack_skip_rows = pv;
+                                break;
+                            case 0x0D04 /* GL_PACK_SKIP_PIXELS */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->pack_skip_pixels = pv;
+                                break;
+                            case GL_UNPACK_ALIGNMENT:
+                                if (pv == 1 || pv == 2 || pv == 4 || pv == 8) pctx->unpack_align = pv;
+                                break;
+                            case 0x0CF2 /* GL_UNPACK_ROW_LENGTH */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->unpack_row_len = pv;
+                                break;
+                            case 0x0CF3 /* GL_UNPACK_SKIP_ROWS */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->unpack_skip_rows = pv;
+                                break;
+                            case 0x0CF4 /* GL_UNPACK_SKIP_PIXELS */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->unpack_skip_pixels = pv;
+                                break;
+                            case 0x806E /* GL_UNPACK_IMAGE_HEIGHT */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->unpack_img_height = pv;
+                                break;
+                            case 0x806D /* GL_UNPACK_SKIP_IMAGES */:
+                                if (th->gl_major >= 3 && pv >= 0) pctx->unpack_skip_images = pv;
+                                break;
+                            default: break;
+                            }
+                        }
+                    }
+                    break;
                 case 9:  if (g_gl.DrawArrays) g_gl.DrawArrays(req.a0, (GLint)req.a1, (GLsizei)req.a2); break;
                 case 10: if (g_gl.DrawArraysInstanced) g_gl.DrawArraysInstanced(req.a0, (GLint)req.a1, (GLsizei)req.a2, (GLsizei)req.p0); break;
                 case 11: if (g_gl.BindTexture) g_gl.BindTexture(req.a0, req.a1); break;

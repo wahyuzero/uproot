@@ -218,11 +218,12 @@ static int connect_daemon_socket(void) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (strlen(sp) >= sizeof(addr.sun_path)) {
+    size_t sp_len = strlen(sp);
+    if (sp_len >= sizeof(addr.sun_path)) {
         close(fd);
         return -1;
     }
-    strcpy(addr.sun_path, sp);
+    memcpy(addr.sun_path, sp, sp_len + 1U);
     int rc;
     do {
         rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
@@ -1273,25 +1274,37 @@ static EGLBoolean swap_buffers_common(EGLDisplay dpy, EGLSurface surface,
     ugpu_ring_t *r = ensure_ring();
     if (!r) { set_egl_error(EGL_CONTEXT_LOST); return EGL_FALSE; }
 
-    /* Convert EGL bottom-left damage rects -> top-left WSI rects */
+    /* Convert EGL bottom-left damage rects -> top-left WSI rects (int64_t avoids signed y+h overflow UB) */
     wsi_rect_t wrects[UGPU_WSI_MAX_DAMAGE_RECTS];
     int wnrects = 0;
     if (rects && n_rects > 0 && n_rects <= UGPU_WSI_MAX_DAMAGE_RECTS) {
+        int64_t sw = (int64_t)s->width;
+        int64_t sh = (int64_t)s->height;
+        if (sw > INT32_MAX) sw = INT32_MAX;
+        if (sh > INT32_MAX) sh = INT32_MAX;
         for (EGLint i = 0; i < n_rects; i++) {
-            int32_t x = rects[i * 4 + 0];
-            int32_t y = rects[i * 4 + 1];
-            int32_t w = rects[i * 4 + 2];
-            int32_t h = rects[i * 4 + 3];
+            int64_t x0 = (int64_t)rects[i * 4 + 0];
+            int64_t y0 = (int64_t)rects[i * 4 + 1];
+            int64_t w = (int64_t)rects[i * 4 + 2];
+            int64_t h = (int64_t)rects[i * 4 + 3];
             if (w <= 0 || h <= 0) continue;
-            wrects[wnrects].x = x;
-            wrects[wnrects].y = (int32_t)s->height - (y + h);
-            wrects[wnrects].w = w;
-            wrects[wnrects].h = h;
+            int64_t x1 = x0 + w;
+            int64_t top = sh - (y0 + h);
+            int64_t bot = sh - y0;
+            if (x0 < 0) x0 = 0;
+            if (top < 0) top = 0;
+            if (x1 > sw) x1 = sw;
+            if (bot > sh) bot = sh;
+            if (x1 <= x0 || bot <= top) continue;
+            wrects[wnrects].x = (int32_t)x0;
+            wrects[wnrects].y = (int32_t)top;
+            wrects[wnrects].w = (int32_t)(x1 - x0);
+            wrects[wnrects].h = (int32_t)(bot - top);
             wnrects++;
         }
     }
 
-    /* Ensure target swap slot is free and apply vsync/frame pacing before Host Mali blits into it! */
+    /* Ensure target swap slot is free and apply vsync/frame pacing before the host GPU blits into it! */
     int wl_slot_hint = -1;
     if (s->wsi_surf) {
         if (s->dpy->wsi_kind == WSI_KIND_X11) {

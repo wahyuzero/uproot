@@ -131,6 +131,7 @@ typedef struct {
 #define ULEXEC_ENV_VMNT         "_TDOCKER_VMNT="
 #define ULEXEC_ENV_LIMITS       "_TDOCKER_LIMITS="
 #define ULEXEC_ENV_GPU          "_TDOCKER_GPU="
+#define ULEXEC_ENV_CAPS         "_TDOCKER_CAPS="
 
 /* 16-bit tag embedded in uProot's outer SECCOMP_RET_TRAP data (delivered in
  * siginfo_t->si_errno) so sigsys_handler distinguishes uProot traps from
@@ -232,6 +233,11 @@ typedef struct {
     uint64_t        virt_cap_eff;
     uint64_t        virt_cap_prm;
     uint64_t        virt_cap_inh;
+    uint64_t        virt_cap_amb;
+    uint32_t        init_virt_uid;      /* initial virtual uid configured via -i (0 for -0) */
+    uint8_t         dev_full_oob_bpf;      /* 1 once lazy out-of-band /dev/full write trap is stacked */
+    uint8_t         ovl_dir_oob_lseek_bpf; /* 1 once lazy out-of-band OverlayFS dir lseek trap is stacked */
+    uint8_t         _virt_ext_pad[2];
     int32_t         init_pid;           /* real host PID virtualized as container PID 1 */
     int32_t         supervisor_pid;     /* real host PID of subreaper supervisor (if any) */
     uintptr_t       host_hwcap;
@@ -397,11 +403,13 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_sched_setaffinity       122
 #define U_NR_sched_getaffinity       123
 #define U_NR_kill                    129
+#define U_NR_tkill                   130
 #define U_NR_tgkill                  131
 #define U_NR_sigaltstack             132
 #define U_NR_rt_sigaction            134
 #define U_NR_rt_sigprocmask          135
 #define U_NR_rt_sigtimedwait         137
+#define U_NR_rt_sigqueueinfo         138
 #define U_NR_setregid                143
 #define U_NR_setgid                  144
 #define U_NR_setreuid                145
@@ -459,6 +467,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_execve                  221
 #define U_NR_mmap                    222
 #define U_NR_mprotect                226
+#define U_NR_rt_tgsigqueueinfo       240
 #define U_NR_accept4                 242
 #define U_NR_recvmmsg                243
 #define U_NR_wait4                   260
@@ -605,6 +614,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_capget                  125
 #define U_NR_capset                  126
 #define U_NR_rt_sigtimedwait         128
+#define U_NR_rt_sigqueueinfo         129
 #define U_NR_sigaltstack             131
 #define U_NR_utime                   132
 #define U_NR_mknod                   133
@@ -633,6 +643,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_removexattr             197
 #define U_NR_lremovexattr            198
 #define U_NR_fremovexattr            199
+#define U_NR_tkill                   200
 #define U_NR_futex                   202
 #define U_NR_getdents64              217
 #define U_NR_semtimedop              220
@@ -665,6 +676,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_pipe2                   293
 #define U_NR_inotify_init1           294
 #define U_NR_pwritev                 296
+#define U_NR_rt_tgsigqueueinfo       297
 #define U_NR_recvmmsg                299
 #define U_NR_prlimit64               302
 #define U_NR_sendmmsg                307
@@ -779,6 +791,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_rt_sigaction            174
 #define U_NR_rt_sigprocmask          175
 #define U_NR_rt_sigtimedwait         177
+#define U_NR_rt_sigqueueinfo         178
 #define U_NR_pread64                 180
 #define U_NR_pwrite64                181
 #define U_NR_chown                   182
@@ -829,6 +842,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_removexattr             235
 #define U_NR_lremovexattr            236
 #define U_NR_fremovexattr            237
+#define U_NR_tkill                   238
 #define U_NR_futex                   240
 #define U_NR_exit_group              248
 #define U_NR_clock_gettime           263
@@ -877,6 +891,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_faccessat               334
 #define U_NR_unshare                 337
 #define U_NR_pwritev                 362
+#define U_NR_rt_tgsigqueueinfo       363
 #define U_NR_pwritev2                393
 #define U_NR_set_robust_list         338
 #define U_NR_utimensat               348
@@ -969,6 +984,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_EOPNOTSUPP      95
 #define U_EADDRNOTAVAIL   99
 #define U_ENETUNREACH     101
+#define U_EKEYEXPIRED     127
 
 #define U_IN_DONT_FOLLOW  0x02000000U
 
@@ -1714,6 +1730,7 @@ void vfs_l2s_adjust_stat(void *stat_buf);
 void vfs_l2s_adjust_statx(void *stx_buf);
 void vfs_l2s_pre_unlink(const char *host_path, uint64_t *out_dev, uint64_t *out_ino);
 void vfs_l2s_commit_unlink(uint64_t dev, uint64_t ino);
+size_t vfs_strip_proot_l2s_host_prefix(char *buf, size_t len);
 
 /* Shared-inode .uphl_<16hex> emulated hardlinks & O_TMPFILE|O_EXCL tracking. */
 int  vfs_is_uphl_basename(const char *name);
@@ -1744,7 +1761,7 @@ void vfs_inotify_on_fd_close(int fd);
 void vfs_inotify_on_fd_dup(int oldfd, int newfd);
 void vfs_inotify_on_fd_close_range(unsigned int first, unsigned int last);
 
-/* Userspace OverlayFS / Copy-on-Write (V3-P5-02/03/04). */
+/* Userspace OverlayFS / Copy-on-Write. */
 int  vfs_overlay_active(void);
 int  vfs_is_overlay_vpath(const char *vpath);
 int  vfs_is_overlay_lower_host_path(const char *host_path);
@@ -1808,6 +1825,7 @@ int     vfs_overlay_collect_internal_fds(
 int  vfs_overlay_try_close_fd(int fd, long *out_ret);
 void vfs_overlay_on_fd_close(int fd);
 void vfs_overlay_on_fd_dup(int oldfd, int newfd);
+long vfs_overlay_dup_dir_fd(int oldfd, long min_fd, int cloexec);
 void vfs_overlay_on_fd_close_range(unsigned int first, unsigned int last);
 
 /* Module 3b: vfs_cache.c (Zero-Exec-Tax Mount Meta, CWD, Prefix & Opq Caches + openat2) */
@@ -1886,6 +1904,8 @@ int  vfs_cache_collect_internal_fds(
  * Module 4: vproc.c (Virtual /proc & /sys Synthesizer — Phase 1)
  * ========================================================================= */
 void vproc_set_guest_cmdline(int argc, char *const *argv);
+void vproc_set_guest_environ(char *const *envp);
+int  vproc_collect_internal_vmas(ulexec_vma_range_t *out, int cap);
 void vproc_set_guest_auxv(const void *buf, size_t len);
 void vproc_persist_self_meta(void);
 void vproc_persist_meta_for_pid(int32_t pid);
@@ -1894,7 +1914,11 @@ int  vproc_try_readlink_other_exe(const char *vpath, long buf_ptr, long bufsz, l
 int  vproc_try_readlink_ns(const char *vpath, long buf_ptr, long bufsz, long *out_ret);
 long vproc_try_stat_ns(const char *vpath, int nofollow, void *statbuf);
 long vproc_try_statx_ns(const char *vpath, int nofollow, unsigned int mask, void *statxbuf);
+int  vproc_is_guest_pid(int32_t pid);
+int  vproc_check_host_proc_access(const char *vpath);
 int  vproc_is_dev_full_fd(int fd);
+int  vproc_is_write_intercept_fd(int fd);
+long vproc_dup_dev_full_fd(int oldfd, long min_fd, int cloexec);
 long vproc_try_setns(int fd, int nstype);
 
 /* Returns >= 0 (memfd) if virtualized, -U_ENOENT if not handled by vproc
@@ -1909,6 +1933,8 @@ int     vproc_try_flistxattr(int fd, long list_ptr, size_t size, long *out_ret);
 int     vproc_try_fgetxattr(int fd, const char *name, long *out_ret);
 int     vproc_try_statfs(const char *vpath, int trailing_slash, void *buf, size_t buf_sz, int is_arm32, long *out_ret);
 int     vproc_try_fstatfs(int fd, void *buf, size_t buf_sz, int is_arm32, long *out_ret);
+void    vproc_patch_dev_shm_statfs(const char *vpath, void *buf, size_t buf_sz, int is_arm32);
+void    vproc_patch_dev_shm_fstatfs(int fd, void *buf, size_t buf_sz, int is_arm32);
 int     vproc_try_inotify_watch(int ino_fd, const char *vpath, int trailing_slash, uint32_t mask, long *out_ret);
 long    vproc_try_write(int fd, long buf, long len);
 int     vproc_has_active_cg_dirs(void);
@@ -2007,6 +2033,9 @@ static inline int ulexec_is_cg_fd(int fd) {
     }
     return g_state.fd_band_high && fd >= ULEXEC_CG_LO_BASE && fd <= ULEXEC_CG_LO_END;
 }
+static inline int ulexec_is_ovl_dir_band_fd(int fd) {
+    return fd >= ULEXEC_OVL_DIR_FD_BASE && fd <= ULEXEC_OVL_FD_BAND_END;
+}
 /* Phase 7 Endgame: Virtual /dev/dri/renderD128 (vdrm.c) */
 int  vdrm_is_fd(int fd);
 int  vdrm_is_internal_fd(int fd);
@@ -2037,12 +2066,20 @@ int  sigsys_lookup_peer_vcred(int32_t peer_pid, uint32_t *out_uid, uint32_t *out
 int  sigsys_nonroot_check_dir_dac(const char *vpath, const char *host_path,
                                   uint32_t chk_uid, uint32_t chk_gid, int need_rwx);
 int  sigsys_nonroot_check_parent_dac_path(char *vpath, char *host_path, int need_rwx);
+int  sigsys_nonroot_check_unix_connect_dac(const char *vpath, const char *host_path);
+uint32_t sigsys_host_last_cap(void);
+uint64_t sigsys_default_cap_mask(void);
 void vown_init(void);
 int  vown_lookup(uint64_t dev, uint64_t ino, uint32_t *out_uid, uint32_t *out_gid);
 void vown_set(uint64_t dev, uint64_t ino, uint32_t uid, uint32_t gid);
 void vown_clear(uint64_t dev, uint64_t ino);
 int  seccomp_install_bpf(void);
 int  seccomp_detect_and_install(void);
+void seccomp_install_dev_full_oob_trap(void);
+void seccomp_install_ovl_dir_oob_lseek_trap(void);
+/* Fault-safe copy from untrusted guest memory via non-blocking pipe2. */
+int  u_safe_copy_from_user_pipe(const int pfd[2], void *dst, uintptr_t src_addr, size_t len);
+int  u_safe_copy_from_user(void *dst, uintptr_t src_addr, size_t len);
 /* Module 7b: seccomp_chain.c (Wave 2 #8 Stacked Seccomp-BPF + eval_cbpf) */
 extern volatile uint32_t g_inner_bpf_count;
 long seccomp_chain_handle_seccomp(long op, long flags, long args, int is_multithreaded);
@@ -2051,6 +2088,7 @@ int  seccomp_chain_eval(long nr, uint64_t ip,
                         uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4, uint64_t a5,
                         uint32_t *out_action);
+void seccomp_chain_on_fork(uint32_t parent_pid, uint32_t parent_tid);
 int  seccomp_chain_collect_internal_vmas(ulexec_vma_range_t *out, int cap);
 int  seccomp_chain_export_memfd(void);
 void seccomp_chain_import_memfd(int fd);
@@ -2070,6 +2108,8 @@ uint32_t vmnt_get_ns_id(void);
 int      vmnt_has_mounts(void);
 int      vmnt_has_overlays(void);
 int      vmnt_has_vproc_mounts(void);
+int      vmnt_has_ro_mounts(void);
+int      vmnt_covers_vpath(const char *vpath, size_t vlen);
 void     vmnt_sync_pivot_root(void);
 int      vmnt_collect_internal_vmas(ulexec_vma_range_t *out, int cap);
 int      vmnt_is_tmpfs_host_path(const char *host_path, size_t hlen);

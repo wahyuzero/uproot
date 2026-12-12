@@ -5,25 +5,24 @@
 
 Fast, rootless Linux containers on Android/Termux and unprivileged Linux — **without `ptrace`, Python, or `libc`**.
 
-`uProot` compiles to a single **`~770 KB`** static ELF (`aarch64`, `x86_64`, `armv7l`) and runs real distributions (`Debian`, `Ubuntu`, `Kali`, `Alpine`, `Arch`), toolchains (`GCC`, `Go`, `Rust`, `Node`), desktops (`XFCE4`, `LXQt`, `Wayland`), and browsers (`Firefox`, `Chromium` without `--no-sandbox`) directly in userspace.
+`uProot` compiles to a single **`~790 KB`** static binary (`aarch64`, `x86_64`, `armv7l`) and runs real Linux distributions (`Debian`, `Ubuntu`, `Kali`, `Alpine`, `Arch`), dev toolchains (`GCC`, `Go`, `Rust`, `Node`), desktops (`XFCE4`, `LXQt`, `Wayland`), and browsers (`Firefox`, `Chromium`) directly in userspace.
 
 > Actively developed on everyday Android devices (Termux) — see [Tested Environments](docs/TESTED.md) & [Roadmap](docs/ROADMAP.md).
 
 ## Why uProot?
 
-- **Zero `ptrace` bottleneck:** In-process syscall virtualization with AArch64 fast-path; hot kernel I/O (`read`, `write`, `futex`, `epoll`, `mmap`) stays native.
-- **Tiny & freestanding core:** Single `~770 KB` static binary (`0` runtime deps, **MPL-2.0**).
-- **Multi-layer OverlayFS & snapshots:** Stackable `--lower` layers, `--upper` CoW writes, `--ephemeral` disposable sandboxes, `--diff` / `--export-diff` OCI layer export, `/sdcard` `noexec` execution, and shared-inode hardlinks.
-- **Browser & container sandboxing:** Virtual `user`/`pid`/`mnt`/`net` namespaces, stacked guest seccomp-BPF chaining (runs stock Chromium & Firefox without disabling their sandboxes), dynamic mounts/`pivot_root`, and resource controls (`--anti-lmkd`, `--fake-ram`, `--fake-cpus`, `--cpu-pin`, `--max-procs`).
-- **Live non-root CPU telemetry:** Real-time per-core `/proc/stat` on SELinux-locked Android (`htop`, GNU `top`, `busybox top`).
-- **Optional Hardware GPU Acceleration (`--gpu`, Experimental):** Out-of-process host sidecar (`gpu/`) providing EGL/GLES 3.2, Vulkan 1.1+, Mesa Zink Desktop OpenGL (4.2 default / 4.3 opt-in), X11 & Wayland WSI, virtual `/dev/dri/renderD128` (`--gpu=drm`/`venus`), and VA-API / `AMediaCodec` hardware video for `glibc`, `musl` (Alpine), and Termux `Bionic`.
-- **Drop-in `uproot-distro` UX:** One-command rootfs setup, non-root `--user`, or reuse existing `proot-distro` containers via `--from-proot-distro`.
+- **Fast without `ptrace`:** Regular file, network, and memory I/O stays at native kernel speed without an external tracer process.
+- **Tiny & self-contained:** Single `~790 KB` static binary with zero runtime dependencies (**MPL-2.0**).
+- **Layered storage & snapshots:** Built-in userspace OverlayFS (`--lower`, `--upper`, `--ephemeral`, `--diff`), `/sdcard` execution, and hardlink support.
+- **Desktop & browser ready:** Runs stock `Chromium` and `Firefox` without disabling their sandboxes, live CPU monitoring (`htop`/`top`), and resource controls (`--anti-lmkd`, `--fake-ram`, `--cpu-pin`, `--max-procs`).
+- **Optional GPU acceleration (`--gpu`, Experimental):** Modular sidecar (`gpu/`) for OpenGL ES, Vulkan, desktop OpenGL, and hardware video (`glibc`, `musl`, and Termux Bionic).
+- **Easy distro launcher (`uproot-distro`):** One-command distro install (`--minimal` or `--complete`), non-root `--user`, or reuse existing `proot-distro` containers via `--from-proot-distro`.
 
 > [!NOTE]
-> **Development Status & Modular GPU (Experimental):** Many core runtime edge cases are still unfinished because recent work prioritized getting GPU acceleration working first. By design, the GPU stack (`gpu/`) is **strictly modular and optional**—completely decoupled from the freestanding core binary (`src/`) and distributed separately—so core-only users stay lightweight and unaffected. `--gpu` (both default and `--gpu=memfd` modes) has currently been tested **only on 2 ARM Mali GPUs (`Mali-G52 MC2` and `Mali-G76 MP12`)**. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested** — community test reports are welcome. GPU benchmarks are intentionally omitted until cross-vendor testing is complete.
+> **Early Status & Modular GPU:** Core edge cases are still being worked through alongside ongoing GPU work. The GPU sidecar (`gpu/`) is **strictly optional and separate** from the core binary (`src/`), so core-only users stay lightweight. `--gpu` has been tested on **ARM Mali (`Mali-G52 MC2`, `Mali-G76 MP12`)** and **Qualcomm Adreno (`Adreno 610` / Snapdragon 680)**; other GPUs/SoCs remain untested (GPU benchmarks are omitted until wider testing is done).
 
 > [!CAUTION]
-> **Early experimental software & not a security sandbox:** `uProot` is still early/experimental and has only been hardware-tested on a few devices. Like PRoot, `-0` is a userspace fake root (never real Android root, always bounded by Android's unprivileged app sandbox), **not** a hard VM or isolation boundary — processes run in-process and share Termux/host user permissions, so do not run untrusted code or expose public-facing services alongside sensitive `$HOME` or `/sdcard` data.
+> **Experimental software — not a security sandbox:** Like PRoot, `-0` is a userspace fake root bounded by Android's normal app sandbox, **not** a VM or hard isolation boundary. Processes share host/Termux user permissions, so do not run untrusted code alongside sensitive `$HOME` or `/sdcard` data.
 
 ## Quick Start
 
@@ -52,22 +51,22 @@ Or build from source (`clang`, `lld`, `make` — Termux: `pkg install clang lld 
 
 Cross-compile release binaries: `make ARCH=aarch64|x86_64|armv7l` or `make prebuilt`.
 
-### Optional Modular GPU Sidecar (`--gpu`, Experimental — ARM Mali Tested Only)
+### Optional Modular GPU Sidecar (`--gpu`, Experimental)
 
-The GPU sidecar (`uproot-gpud` + `glibc`/`musl`/`Bionic` guest ICDs) is strictly modular and not installed by default. On Android/Termux `aarch64`, install prebuilt core + GPU binaries together with `--with-gpu`:
+Not installed by default. On Android/Termux `aarch64`, install prebuilt core + GPU binaries together with `--with-gpu`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/install.sh | sh -s -- --with-gpu
 uproot -r ./rootfs -0 --gpu -- /bin/sh
-# Universal non-AHB fallback mode:
+# Portable fallback mode:
 uproot -r ./rootfs -0 --gpu=memfd -- /bin/sh
 ```
 
-Or build the GPU sidecar from source:
+Or build from source on Termux (`pkg install mesa-dev vulkan-headers`):
 
 ```sh
-make -C gpu all bionic
-make -C gpu install
+make -C gpu host bionic
+make -C gpu install-bionic
 ```
 
 ## Core CPU Benchmark
@@ -141,19 +140,19 @@ curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproo
 
 | Target | Page Size | Status |
 |---|---|---|
-| **Android 6–14 (`Linux 3.5–6.1`, `aarch64`)** | `4 KB` | Core live-tested (Exynos, Snapdragon, MediaTek); `--gpu` tested on **2 ARM Mali GPUs only** (`Mali-G52 MC2`, `Mali-G76 MP12`), Snapdragon/Adreno untested |
+| **Android 6–14 (`Linux 3.5–6.1`, `aarch64`)** | `4 KB` | Core tested on Exynos, Snapdragon, & MediaTek; `--gpu` tested on **ARM Mali (`G52`, `G76`)** & **Qualcomm Adreno (`610`)** |
 | **Android 15–16 (`Linux 6.6–6.12+`)** | `4 KB` / `16 KB` | Implemented (`16 KB` device check pending) |
 | **Linux Desktop / Server (`x86_64`, `aarch64`, `armv7l`)** | `4 KB`–`64 KB` | CI-tested (`x86_64`) & live (`aarch64`) |
 
 ## Status & Docs
 
-- **Today:** `Debian 12/13`, `Ubuntu 24/26`, `Kali`, `Alpine`, `Devuan`, `Void`, `openSUSE`, `Arch` — `apt`/`pacman`/`apk`, `GCC`/`Go`/`Rust`/`Node`, `XFCE4`/`LXQt`/`Wayland`, `Firefox`/`Chromium` (without `--no-sandbox`), multi-layer OverlayFS, Matryoshka mounts, experimental `--gpu` (2 Mali GPUs tested), & `uproot-distro`.
-- **Next:** Snapdragon / Adreno GPU verification, `uproot-gpu` standalone wrapper & doctor, CLI Phase 2 (`termux-chroot`), & device checks (`Android <= 11` / `armv7l`, `Android 15+` `16 KB`, `ARMv9`).
+- **Today (`v0.3.4`):** `Debian 12/13`, `Ubuntu 24/26`, `Kali`, `Alpine`, `Devuan`, `Void`, `openSUSE`, `Arch` — package managers, dev toolchains, desktops, browsers, layered OverlayFS, `uproot-distro` (incl. `--from-proot-distro`), & optional `--gpu` (tested on Mali G52/G76 & Adreno 610).
+- **Next:** Broader GPU hardware testing (incl. Turnip), standalone `uproot-gpu` helper, CLI Phase 2 (`termux-chroot`), & device checks (`Android <= 10` / `armv7l`, `Android 15+` `16 KB`, `ARMv9`).
 - **Docs:** [Architecture](docs/ARCHITECTURE.md) · [Tested Environments](docs/TESTED.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 ## Support
 
-Independent project built on everyday Android devices. Optional support helps fund hardware testing (`Snapdragon/Adreno` GPU, `Android <= 11` / `armv7l`, `Android 15+` `16 KB`, `ARMv9`) and ongoing work:
+Independent project built on everyday Android devices. Optional support helps fund hardware testing (`Android <= 10` / `armv7l`, `Android 15+` `16 KB`, newer GPUs, `ARMv9`) and ongoing work:
 
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-ea4aaa?style=flat&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/wahyuzero)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-ff5e5b?style=flat&logo=ko-fi&logoColor=white)](https://ko-fi.com/frugaldev)

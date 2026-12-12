@@ -473,7 +473,10 @@ int seccomp_install_bpf(void) {
 
     static const uint32_t polyfill_traps[] = {
         U_NR_kill,
+        U_NR_tkill,
         U_NR_tgkill,
+        U_NR_rt_sigqueueinfo,
+        U_NR_rt_tgsigqueueinfo,
 #if defined(__x86_64__) || defined(__arm__)
         U_NR_vfork,
 #endif
@@ -634,7 +637,7 @@ int seccomp_install_bpf(void) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, aff_get_trap, 1U);
     }
 #if defined(__x86_64__) || defined(__arm__)
-    if (g_state.lmkd_max_procs > 0U) {
+    if (g_state.lmkd_max_procs > 0U || (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT)) {
         static const uint32_t fork_trap[] = { U_NR_fork };
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, fork_trap, 1U);
     }
@@ -854,7 +857,7 @@ int seccomp_install_bpf(void) {
     }
 
     if (want_v6only) {
-        /* V3-M-06 + #5 non-root ping: Trap setsockopt for SOL_RAW(255) /
+        /* Non-root ICMPv6/raw ping & IPv6 dual-stack: trap setsockopt for SOL_RAW(255) /
          * IPPROTO_ICMPV6(58) (even after dup2/xmove_fd!) OR IPV6_V6ONLY while
          * leaving all TCP/UDP/UNIX setsockopt() at native kernel speed. */
         if (n + 9U > SECCOMP_MAX_INSNS) {
@@ -970,7 +973,7 @@ int seccomp_install_bpf(void) {
                                          (uint32_t)ULEXEC_NL_FD_END);
     }
 
-    /* V2-L-04 + V2-M-03: trap recvmsg/recvmmsg when DNS/AF_UNIX/has_port_off/peercred is active
+    /* Trap recvmsg/recvmmsg when DNS/AF_UNIX/has_port_off/peercred is active
      * (opt out via ULEXEC_FLAG_NO_RECVMSG_TRAP or {TDOCKER,UPROOT}_NO_RECVMSG_TRAP=1). */
     int no_recvmsg_trap = ((g_state.cfg.flags & ULEXEC_FLAG_NO_RECVMSG_TRAP) != 0U) ||
                           seccomp_env_enabled("TDOCKER_NO_RECVMSG_TRAP") ||
@@ -1111,10 +1114,12 @@ int seccomp_install_bpf(void) {
 
     /* 4c. Trap non-thread clone() using CLONE_VM/CLONE_VFORK (converted to COW fork),
      *     CLONE_FS (disables CWD cache so shared fs_struct stays coherent), or any
-     *     CLONE_NEW* namespace bit (Wave 2 #8 virtual user/pid/net/mnt/ipc/uts ns).
-     *     When Wave 3A #27 --max-procs is active, trap ALL non-thread clone() calls
-     *     while still allowing CLONE_THREAD pthreads at 100% native kernel speed! */
-    if (g_state.lmkd_max_procs > 0U) {
+     *     CLONE_NEW* namespace bit (virtual user/pid/net/mnt/ipc/uts ns).
+     *     When --max-procs or virtual UID virtualization (FAKE_ROOT) is active, trap
+     *     ALL non-thread clone() calls so process counts and child credentials stay
+     *     coherent across double-forks and cred drops, while still allowing
+     *     CLONE_THREAD pthreads at 100% native kernel speed! */
+    if (g_state.lmkd_max_procs > 0U || (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT)) {
         if (n + 5U > SECCOMP_MAX_INSNS) {
             return -U_EINVAL;
         }
@@ -1318,4 +1323,150 @@ int seccomp_detect_and_install(void) {
         }
     }
     return err;
+}
+
+static volatile uint32_t g_dev_full_oob_lock = 0U;
+
+/* Lazily stack a tiny .trampoline-whitelisted write* trap ONLY inside processes
+ * that duplicate a virtual /dev/full FD outside the outer BPF CG write-trap band
+ * (e.g. shell redirection dup2/dup3 to fd 1 or F_DUPFD >= 3900). Zero hot-path
+ * write(1) overhead for all normal processes that never redirect /dev/full. */
+__attribute__((noinline)) void seccomp_install_dev_full_oob_trap(void) {
+    if (g_state.active_tier != ULEXEC_TIER_BPF || g_state.dev_full_oob_bpf != 0U) {
+        return;
+    }
+
+    uint64_t saved_mask = 0ULL;
+    u_pid_spin_lock_sig(&g_dev_full_oob_lock, &saved_mask);
+    if (g_state.dev_full_oob_bpf != 0U) {
+        u_pid_spin_unlock_sig(&g_dev_full_oob_lock, saved_mask);
+        return;
+    }
+
+    uint64_t tramp_base = (uint64_t)ULEXEC_TRAMPOLINE_VA;
+    uint32_t tramp_len  = (g_state.page_size >= 4096U && g_state.page_size <= 65536U)
+                          ? (uint32_t)g_state.page_size : 4096U;
+    uint32_t tramp_lo   = (uint32_t)(tramp_base & 0xffffffffULL);
+    uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
+    uint32_t tramp_end  = tramp_lo + tramp_len;
+
+    u_sock_filter_t insns[18];
+    size_t n = 0U;
+
+    /* 1. Whitelist .trampoline so raw_syscall() never recurses. */
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_IP_HI);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, tramp_hi, 0, 4);
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_IP_LO);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_lo, 0, 2);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_end, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+
+    /* 2. Verify native arch before matching syscall numbers. */
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARCH);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_AUDIT_ARCH, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+
+    /* 3. Trap write/writev/pwrite64/pwritev/pwritev2 with uProot's trap tag. */
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_write,    5, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_writev,   4, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwrite64, 3, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwritev,  2, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwritev2, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
+
+    u_sock_fprog_t prog;
+    u_memset(&prog, 0, sizeof(prog));
+    prog.len    = (uint16_t)n;
+    prog.filter = insns;
+
+    /* Try TSYNC first so sibling threads sharing the FD table also enforce ENOSPC;
+     * fall back to thread-local seccomp/prctl if TSYNC is unavailable or divergent. */
+    long r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 1L /* TSYNC */,
+                         (long)(uintptr_t)&prog, 0, 0, 0);
+    if (r != 0) {
+        r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 0L,
+                        (long)(uintptr_t)&prog, 0, 0, 0);
+        if (r == -U_ENOSYS) {
+            r = raw_syscall(U_NR_prctl, U_PR_SET_SECCOMP, U_SECCOMP_MODE_FILTER,
+                            (long)(uintptr_t)&prog, 0, 0, 0);
+        }
+    }
+    if (r == 0) {
+        g_state.dev_full_oob_bpf = 1U;
+    }
+    u_pid_spin_unlock_sig(&g_dev_full_oob_lock, saved_mask);
+}
+
+static volatile uint32_t g_ovl_dir_oob_lseek_lock = 0U;
+
+/* Lazily stack a tiny .trampoline-whitelisted lseek/_llseek trap ONLY inside
+ * processes that place a tracked OverlayFS directory FD outside the outer BPF
+ * lseek band (e.g. dup2/dup3 to a low FD). Zero overhead for normal processes. */
+__attribute__((noinline)) void seccomp_install_ovl_dir_oob_lseek_trap(void) {
+    if (g_state.active_tier != ULEXEC_TIER_BPF || g_state.ovl_dir_oob_lseek_bpf != 0U) {
+        return;
+    }
+
+    uint64_t saved_mask = 0ULL;
+    u_pid_spin_lock_sig(&g_ovl_dir_oob_lseek_lock, &saved_mask);
+    if (g_state.ovl_dir_oob_lseek_bpf != 0U) {
+        u_pid_spin_unlock_sig(&g_ovl_dir_oob_lseek_lock, saved_mask);
+        return;
+    }
+
+    uint64_t tramp_base = (uint64_t)ULEXEC_TRAMPOLINE_VA;
+    uint32_t tramp_len  = (g_state.page_size >= 4096U && g_state.page_size <= 65536U)
+                          ? (uint32_t)g_state.page_size : 4096U;
+    uint32_t tramp_lo   = (uint32_t)(tramp_base & 0xffffffffULL);
+    uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
+    uint32_t tramp_end  = tramp_lo + tramp_len;
+
+    u_sock_filter_t insns[16];
+    size_t n = 0U;
+
+    /* 1. Whitelist .trampoline so raw_syscall() never recurses. */
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_IP_HI);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, tramp_hi, 0, 4);
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_IP_LO);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_lo, 0, 2);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_end, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+
+    /* 2. Verify native arch before matching syscall numbers. */
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARCH);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_AUDIT_ARCH, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+
+    /* 3. Trap lseek (and _llseek on armv7l) with uProot's trap tag. */
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
+#if defined(__arm__)
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_lseek,   2, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR__llseek, 1, 0);
+#else
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_lseek,   1, 0);
+#endif
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
+
+    u_sock_fprog_t prog;
+    u_memset(&prog, 0, sizeof(prog));
+    prog.len    = (uint16_t)n;
+    prog.filter = insns;
+
+    long r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 1L /* TSYNC */,
+                         (long)(uintptr_t)&prog, 0, 0, 0);
+    if (r != 0) {
+        r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 0L,
+                        (long)(uintptr_t)&prog, 0, 0, 0);
+        if (r == -U_ENOSYS) {
+            r = raw_syscall(U_NR_prctl, U_PR_SET_SECCOMP, U_SECCOMP_MODE_FILTER,
+                            (long)(uintptr_t)&prog, 0, 0, 0);
+        }
+    }
+    if (r == 0) {
+        g_state.ovl_dir_oob_lseek_bpf = 1U;
+    }
+    u_pid_spin_unlock_sig(&g_ovl_dir_oob_lseek_lock, saved_mask);
 }

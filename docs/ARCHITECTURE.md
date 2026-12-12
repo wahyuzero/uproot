@@ -44,10 +44,10 @@ flowchart TB
 ```
 
 ### Design Principles
-- **Freestanding core (`src/`):** Compiles to a single static ELF (`aarch64`, `x86_64`, `armv7l`) with zero `libc`, Python, or `ptrace` tracer dependencies, strict `W^X` (`0` `RWE` `PT_LOAD` segments), `64 KB` segment alignment (`4 KB` & `16 KB` kernel page compatibility), and `0` NEON/FP instructions on `aarch64`.
-- **Modular separation (`src/` vs `gpu/`):** The GPU stack is intentionally decoupled and distributed separately so core-only users remain unaffected while core runtime edge-case fixes and GPU work evolve independently.
-- **Clean-room MPL-2.0:** Both `src/` and `gpu/` are implemented clean-room under MPL-2.0; optional host/guest system APIs (X11/XCB, Wayland, Android NDK, Vulkan/EGL/VA-API) are loaded dynamically at runtime via `dlopen()`.
-- **Fail-safe degradation:** Optional features (hardware GPU acceleration, zero-copy buffer sharing, native video codecs) probe runtime capabilities and fall back gracefully without mutating the guest rootfs.
+- **Freestanding core (`src/`):** Single static binary (`aarch64`, `x86_64`, `armv7l`) with zero `libc`, Python, or `ptrace` dependencies and clean `4 KB` / `16 KB` page alignment.
+- **Modular GPU (`gpu/`):** Built and distributed separately from `src/` so core-only users stay lightweight and unaffected.
+- **Clean-room MPL-2.0:** Both `src/` and `gpu/` are MPL-2.0; optional host/guest system libraries are loaded dynamically at runtime via `dlopen()`.
+- **Graceful fallback:** Optional GPU and video features probe device capabilities at startup and fall back cleanly without modifying the guest rootfs.
 
 ---
 
@@ -55,15 +55,15 @@ flowchart TB
 
 | Module | Role |
 |---|---|
-| `src/main.c` | Standalone CLI, PRoot-compatible option parsing, `--pid1` supervisor, and optional GPU sidecar lifecycle |
-| `src/seccomp_bpf.c`, `src/seccomp_chain.c` | Primary seccomp-BPF syscall filter with guest stacked seccomp chaining and emergency fallback |
-| `src/sigsys.c`, `src/svc_patch.c`, `src/svc_bridge.S` | Syscall trap dispatcher, AArch64 `svc #0` W^X fast-path, credentials/capabilities, signals, and virtual namespaces |
-| `src/elf_loader.c` | Freestanding ELF / `PT_INTERP` loader (`4 KB`-on-`16 KB` page alignment, `noexec` execution, 64-bit PIE placement) |
-| `src/vfs.c`, `src/vfs_cache.c`, `src/vmount.c` | Path translation, multi-layer userspace OverlayFS (`--lower`/`--upper`/`--ephemeral`), dynamic mounts/`pivot_root`, hardlink emulation |
-| `src/ovl_diff.c` | Ephemeral/persistent OverlayFS change inspection (`--diff`) and tar layer export (`--export-diff`) |
-| `src/vproc.c`, `src/vshm.c`, `src/vnet.c` | Virtual `/proc` (incl. live `cpuidle` `/proc/stat`), `/sys`, `/dev`, cgroups, SysV IPC, sockets/DNS/port-remap/ICMP |
-| `src/vdrm.c` | Optional virtual `/dev/dri/renderD128` interface for stock Mesa DRM/GBM/VirGL/Venus modes (`--gpu=drm`/`venus`) |
-| `src/ulexec.h`, `src/util.c`, `start*.S`, `link*.ld` | Shared ABI definitions, freestanding helpers, entry stubs, and W^X linker scripts |
+| `src/main.c` | CLI, option parsing, process supervisor, and optional GPU sidecar lifecycle |
+| `src/seccomp_bpf.c`, `src/seccomp_chain.c` | Syscall filtering and guest seccomp stacking |
+| `src/sigsys.c`, `src/svc_patch.c`, `src/svc_bridge.S` | Syscall dispatcher, credentials, signals, and virtual namespaces |
+| `src/elf_loader.c` | Freestanding ELF loader (incl. `noexec` mounts and `16 KB` page support) |
+| `src/vfs.c`, `src/vfs_cache.c`, `src/vmount.c` | Path translation, multi-layer OverlayFS, dynamic mounts, and hardlinks |
+| `src/ovl_diff.c` | OverlayFS change inspection (`--diff`) and tar export (`--export-diff`) |
+| `src/vproc.c`, `src/vshm.c`, `src/vnet.c` | Virtual `/proc`, `/sys`, `/dev`, IPC, and networking |
+| `src/vdrm.c` | Optional virtual `/dev/dri/renderD128` device for `--gpu=drm` |
+| `src/ulexec.h`, `src/util.c`, `start*.S`, `link*.ld` | Shared definitions, freestanding helpers, entry stubs, and linker scripts |
 
 ---
 
@@ -94,7 +94,7 @@ flowchart LR
 | `gpu/common/` | Shared protocol definitions and lock-free ring transport |
 | `gpu/codegen/` | Build-time dispatch table and compute-shader generators |
 
-> **Current GPU hardware coverage:** Verified on **2 ARM Mali GPUs** (`Mali-G52 MC2` and `Mali-G76 MP12`) in both default zero-copy and `--gpu=memfd` fallback modes. **Qualcomm Snapdragon / Adreno GPUs have not yet been tested.**
+> **Current GPU hardware coverage:** Verified on **ARM Mali (`Mali-G52 MC2`, `Mali-G76 MP12`)** and **Qualcomm Adreno (`Adreno 610` / Snapdragon 680)**. Other GPUs/SoCs remain untested.
 
 ---
 

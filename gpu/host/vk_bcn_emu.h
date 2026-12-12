@@ -82,7 +82,7 @@ void uvk_bcn_clamp_image_copy(
  * Returns 1 if handled (dst_img_id is BCn), 0 if dst_img_id is NOT BCn. */
 int uvk_bcn_record_copy_buf_to_img(
     uvk_bcn_ctx_t *ctx, VkCommandBuffer cb, uint32_t cb_id, uint32_t cmd_pool_id,
-    VkBuffer src_buf, uint32_t dst_img_id, VkImageLayout dst_layout,
+    VkBuffer src_buf, uint64_t src_buf_size, uint32_t dst_img_id, VkImageLayout dst_layout,
     uint32_t region_count, const VkBufferImageCopy *regions);
 
 /* Leak-free descriptor recycling on CB/Pool reset/free/re-record */
