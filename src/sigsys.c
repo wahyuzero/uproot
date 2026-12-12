@@ -3240,8 +3240,40 @@ static __attribute__((noinline)) long handle_proc_or_host_readlink(
         u_memcpy((void *)(uintptr_t)buf_ptr, sc->path_c, cp);
         return (long)cp;
     }
-    long ret = sigsys_host_readlinkat(host_path, buf_ptr, bufsz);
-    return maybe_mask_memfd_readlink(vpath, buf_ptr, bufsz, ret);
+    /* Plain readlink: map HOST-absolute link targets back into the virtual
+     * namespace. proot-distro's link2symlink emulation materialises hard links
+     * as real files under <rootfs>/.l2s/ and rewrites the original file into an
+     * absolute host symlink:
+     *   /usr/bin/dash -> /data/data/.../rootfs/.l2s/.l2s.dash0001
+     * Returning that verbatim makes every such link unopenable in the guest:
+     * the next open() resolves the host path against the guest root, lands on
+     * <rootfs>/data/data/... which does not exist, and fails with EACCES. With
+     * ~20k links in a typical Ubuntu rootfs this breaks /bin/sh, python3, gcc
+     * and anything else that was hard-linked at image build time.
+     * /proc/<pid>/cwd and /proc/<pid>/fd already get this treatment above;
+     * plain links need it too. The pristine target is kept for the fallthrough
+     * so non-host links (the normal case) behave exactly as before. */
+    size_t rcap = sizeof(sc->path_c) - 1U;
+    long n = sigsys_host_readlinkat(host_path, (long)(uintptr_t)sc->path_c,
+                                    (long)rcap);
+    if (n <= 0) {
+        return n;
+    }
+    const char *src = sc->path_c;
+    size_t      slen = (size_t)n;
+    if (sc->path_c[0] == '/') {
+        sc->path_c[n] = '\0';
+        if (vfs_host_to_virtual(sc->path_c, sc->misc, sizeof(sc->misc) - 12U) == 0) {
+            if (g_state.virt_chroot_active) {
+                vfs_vpath_strip_chroot(sc->misc, sizeof(sc->misc) - 12U, 0);
+            }
+            src  = sc->misc;
+            slen = u_strlen(sc->misc);
+        }
+    }
+    size_t cp = slen < (size_t)bufsz ? slen : (size_t)bufsz;
+    u_memcpy((void *)(uintptr_t)buf_ptr, src, cp);
+    return maybe_mask_memfd_readlink(vpath, buf_ptr, bufsz, (long)cp);
 }
 
 /* V2-R3-M-01: Execute faccessat/faccessat2 with exact AT_SYMLINK_NOFOLLOW semantics

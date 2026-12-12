@@ -3787,6 +3787,42 @@ int vfs_resolve_at_mode(
                                                                    rem_buf, &rem_pos)) {
                                         continue;
                                     }
+                                    /* Prefix-cache miss fallback. vfs_cache_lookup_prefix()
+                                     * above is a small (32-entry) hot cache and misses deep
+                                     * or rarely-walked host prefixes -- notably
+                                     * proot-distro's link2symlink store, where every
+                                     * hard-linked binary becomes
+                                     *   <rootfs>/.l2s/.l2s.<name>
+                                     * If we let such a target fall through to
+                                     * vfs_reset_to_vroot() it is re-rooted inside the guest
+                                     * and the link can never be opened (/bin/sh, python3,
+                                     * gcc all die with EACCES). vfs_host_to_virtual() does
+                                     * the authoritative longest-prefix match over mounts,
+                                     * rootfs, OverlayFS upperdir and every lowerdir, so use
+                                     * it as the fallback before giving up. */
+                                    if (!check_dac && (size_t)n < sizeof(sc->path_b)) {
+                                        size_t fb_plen = 0U;
+                                        size_t fb_tail = 0U;
+                                        if (vfs_split_clean_parent(sc->misc, (size_t)n,
+                                                                   &fb_plen, &fb_tail) &&
+                                            fb_plen > 0U && fb_plen < sizeof(sc->path_b)) {
+                                            u_memcpy(sc->path_b, sc->misc, fb_plen);
+                                            sc->path_b[fb_plen] = '\0';
+                                            if (vfs_host_to_virtual(sc->path_b, cur_vpath,
+                                                                    sizeof(sc->path_a)) == 0) {
+                                                size_t fb_vlen = u_strlen(cur_vpath);
+                                                if (fb_vlen + 1U <= sizeof(sc->path_a) &&
+                                                    fb_tail <= rem_pos) {
+                                                    cur_len      = fb_vlen;
+                                                    ovl_ctx.synced = 0;
+                                                    rem_pos     -= fb_tail;
+                                                    u_memcpy(rem_buf + rem_pos,
+                                                             sc->misc + fb_plen, fb_tail);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 /* Absolute symlink stays confined inside container/chroot root! */
                                 vfs_reset_to_vroot(cur_vpath, sizeof(sc->path_a), &cur_len);
