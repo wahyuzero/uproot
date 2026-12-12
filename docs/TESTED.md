@@ -17,6 +17,7 @@ Factual record of Android/Linux hosts and guest distributions verified with `uPr
 | **Samsung Galaxy Note10+** (`SM-N975F`, Exynos 9825, 12 GB RAM, Android 12 / SDK 31, non-root Termux) | `aarch64` (`4 KB` pages) · **ARM Mali-G76 MP12** | `Linux localhost 4.14.113-24230781 #1 SMP PREEMPT Mon May 9 19:41:47 KST 2022 aarch64 Android` | Core VFS, multi-layer OverlayFS (`--lower`/`--upper`/`--ephemeral`/`--diff`), virtual namespaces (Chromium & Firefox without `--no-sandbox`), Matryoshka mounts & Anti-LMKD/PPK, 10 distro variants, and **experimental `--gpu` & `--gpu=memfd`** (EGL/GLES 3.2, Vulkan 1.1+, Mesa Zink GL 4.2/4.3, GTK4, Weston Wayland, VA-API/`AMediaCodec`, Debian `glibc` + Alpine `musl` + Termux `Bionic`) |
 | **Xiaomi Redmi 14C** (`2409BRN2CY`, MediaTek `mt6768`, ~5.6 GiB RAM, Android 14 / SDK 34, non-root Termux) | `aarch64` (`4 KB` pages) · **ARM Mali-G52 MC2** | `Linux localhost 5.10.209-android12-9-00016-g7c6bbcca33e1-ab12029497 #1 SMP PREEMPT Fri Jun 28 13:58:53 UTC 2024 aarch64 Android` | Core POSIX/VFS/signals/net, multi-layer OverlayFS, `/sdcard` `noexec` ELF/`dlopen`, `GCC`/`Rust`/`Go`/`Node`, X11/Wayland desktops & browsers, `install.sh` + `uproot-distro`, and **experimental `--gpu` & `--gpu=memfd`** (EGL/GLES 3.2, Vulkan 1.1+, Mesa Zink, GTK4, Weston Wayland, VA-API/`AMediaCodec`) |
 | **Xiaomi Redmi 10C** (Qualcomm Snapdragon 680, non-root Termux) | `aarch64` (`4 KB` pages) · Qualcomm Adreno 610 *(GPU not yet tested)* | `Linux localhost 4.19.157-perf-gc9801239f692 #1 SMP PREEMPT Mon Jun 27 19:46:34 WIB 2022 aarch64 Android` | **Core runtime only:** prebuilt `install.sh`, Alpine minirootfs boot, OverlayFS `--upper`, AArch64 fast-path & `--no-fast-svc`, and `uproot-bench` (`--with-proot` + `--syscall`). **`--gpu` has not yet been tested on Snapdragon / Adreno.** |
+| **Xiaomi MI 6** (`MI 6`, Snapdragon 835 / `msm8998`, Android 15 / SDK 35, non-root Termux) | `aarch64` (`4 KB` pages) · Qualcomm Adreno 540 *(GPU not tested)* | `Linux localhost 4.4.302-perf+ #1 SMP PREEMPT Fri Nov 14 12:45:16 UTC 2025 aarch64 Android` | **Core runtime on the oldest kernel tested so far:** prebuilt `install.sh` + `uproot-distro` install, Alpine 3.21 minirootfs boot (`sh`, BusyBox 1.37, `id -u`=0, `uname` aarch64), `apk --version`, OverlayFS `--ephemeral`, AArch64 fast-path & `--no-fast-svc`, and `uproot-bench` (`--with-proot` + `--syscall`). See benchmark numbers below. **`--gpu` untested on Adreno 540.** |
 | **GitHub Actions CI (`ubuntu-latest`)** | `x86_64` (`4 KB` pages) | Linux `6.x` | Clean 3-arch builds (`x86_64`, `armv7l`, `aarch64`), `aarch64` NEON/`x28`/frame invariants, and native `x86_64` runtime checks |
 
 ---
@@ -42,6 +43,33 @@ Factual record of Android/Linux hosts and guest distributions verified with `uPr
 | **Void Linux** | `glibc 2.39 -> 2.41` | Boot and live in-guest `glibc` package upgrade on `4.14.113` |
 | **openSUSE Tumbleweed** | `glibc 2.44` | Boot and basic command execution on `glibc 2.44` (`4.14.113`) |
 | **Arch Linux ARM** | `glibc 2.43` | Boot, `pacman 7` sync with `alpm` UID switch on `4.14.113` (with `DisableSandboxFilesystem` on Linux `< 5.13`) |
+
+---
+
+## Benchmark: Xiaomi MI 6 (kernel 4.4.302, Alpine 3.21)
+
+Measured with `uproot-bench --with-proot --syscall` on the Xiaomi MI 6 above (screen awake, non-root Termux).
+
+Workload-level:
+
+| Workload | Host | uProot | `--upper` | PRoot |
+|---|---|---|---|---|
+| Boot x10 | - | 204ms | 177ms | 567ms |
+| Spawn x80 | 2004ms | 464ms | 594ms | 626ms |
+| VFS 1K | 497ms | 527ms | 853ms | 2444ms |
+| Tree x3 | 112ms | 141ms | 213ms | 426ms |
+| I/O 16MB | 178ms | 469ms | 542ms | 528ms |
+
+Syscall-level:
+
+| Syscall | Host | uProot | `no-fast` | `--upper` | PRoot |
+|---|---|---|---|---|---|
+| uid 100K | 32.9ms | **8.0ms** | 930ms | 8.6ms | 10139ms |
+| cwd 16K | 15.5ms | **3.0ms** | 154ms | 3.1ms | 2077ms |
+| stat 16K | 56.2ms | 166ms | 354ms | 175ms | 3618ms |
+| open 16K | 112ms | 234ms | 460ms | 256ms | 3984ms |
+
+Path-based calls (`stat`/`open`) are ~17-22x faster than PRoot; non-path calls (`uid`/`cwd`) are ~690-1270x faster. Results are in line with the Redmi 14C / Note10+ measurements.
 
 ---
 
