@@ -4878,6 +4878,18 @@ static __attribute__((noinline)) long handle_mmap_trap(
 /* =========================================================================
  * Outlined chmod / fchmod / fchmodat / fchmodat2 & sched_set* Handlers
  * ========================================================================= */
+/* fd variant of the devpts check below: OpenSSH 9.x (Ubuntu 24.04) chmod()s the
+ * PTY slave through its file descriptor, 10.x through the path, so both entry
+ * points need it. devpts is major 136 on Linux and regular files report
+ * st_rdev == 0, so there is nothing else to disambiguate. */
+static int sigsys_fd_is_devpts(int fd) {
+    struct u_stat st;
+    if (raw_syscall(U_NR_fstat, (long)fd, (long)(uintptr_t)&st, 0, 0, 0, 0) != 0) {
+        return 0;
+    }
+    return (u_dev_major(st.st_rdev) == 136U) ? 1 : 0;
+}
+
 static __attribute__((noinline)) long handle_fchmod(int fd, long mode) {
     ulexec_scratch_t *sc = ulexec_acquire_scratch();
     long ret;
@@ -4887,6 +4899,8 @@ static __attribute__((noinline)) long handle_fchmod(int fd, long mode) {
         ret = -U_EROFS;
     } else if ((ret = sigsys_nonroot_check_chmod(1, fd, NULL, 0, &mode)) < 0) {
         /* Non-root virtual ownership violation (-EPERM). */
+    } else if (sigsys_fd_is_devpts(fd)) {
+        ret = 0;
     } else if (sc && vfs_overlay_active()) {
         int cu = vfs_overlay_copy_up_fd(fd, 0, 0, sc->path_a, sizeof(sc->path_a));
         if (cu < 0) {
@@ -4911,6 +4925,25 @@ static __attribute__((noinline)) long handle_fchmod(int fd, long mode) {
     return ret;
 }
 
+/* devpts nodes cannot be chmod()ed by an unprivileged Android app, not even by
+ * the process that created them: SELinux denies the operation and the kernel
+ * returns EACCES (verified on-device: a plain Termux process gets the same
+ * denial outside uProot). Inside a uProot container the guest is a fake root, so
+ * it "owns" the node and expects chmod to work.
+ *
+ * This matters because OpenSSH's pty_allocate() treats a chmod failure as fatal:
+ * it closes both PTY halves, returns NULL, and the session is torn down right
+ * after the pty-req. Interactive logins then die with no output at all, while
+ * non-PTY command execution keeps working -- an easy way to misdiagnose this as
+ * a connection or authentication problem.
+ *
+ * Report success for devpts targets: the mode the guest asked for is a property
+ * it already believes it controls, and the real node is usable regardless (the
+ * session process runs as the same host UID that owns it). */
+static int sigsys_is_devpts_vpath(const char *vpath) {
+    return (vpath != NULL) && (u_strncmp(vpath, "/dev/pts/", 9) == 0);
+}
+
 static __attribute__((noinline)) long handle_fchmodat(int dirfd, long path_arg, long mode) {
     ulexec_scratch_t *sc = ulexec_acquire_scratch();
     if (!sc) {
@@ -4926,6 +4959,8 @@ static __attribute__((noinline)) long handle_fchmodat(int dirfd, long path_arg, 
             ret = -U_EROFS;
         } else if ((ret = sigsys_nonroot_check_chmod(0, -1, sc->path_a, 0, &mode)) < 0) {
             /* Non-root virtual ownership violation (-EPERM). */
+        } else if (sigsys_is_devpts_vpath(sc->path_b)) {
+            ret = 0;
         } else {
             int cu = vfs_overlay_copy_up_if_lower(sc->path_b, 0,
                                                   sc->path_a, sizeof(sc->path_a));
