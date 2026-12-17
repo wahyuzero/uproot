@@ -136,6 +136,23 @@ curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproo
 | **stat 16K** | `35.6ms` | `101ms` | `171ms` | `97.1ms` | `5068ms` |
 | **open 16K** | `87.1ms` | `141ms` | `259ms` | `155ms` | `6507ms` |
 
+### Samsung Galaxy Tab S8 (`Snapdragon 8 Gen 1`, Android 16, Linux `5.10.236`, Alpine)
+
+| Workload | Host | uProot | `--upper` | PRoot |
+|---|---:|---:|---:|---:|
+| **Boot x10** | - | `132ms` | `89.0ms` | `211ms` |
+| **Spawn x80** | `666ms` | `170ms` | `273ms` | `309ms` |
+| **VFS 1K** | `222ms` | `190ms` | `312ms` | `960ms` |
+| **Tree x3** | `31.8ms` | `50.9ms` | `102ms` | `255ms` |
+| **I/O 16MB** | `140ms` | `199ms` | `230ms` | `221ms` |
+
+| Syscall (`--syscall`) | Host | uProot | `no-fast` | `--upper` | PRoot |
+|---|---:|---:|---:|---:|---:|
+| **uid 100K** | `26.2ms` | `4.6ms` | `149ms` | `2.7ms` | `4052ms` |
+| **cwd 16K** | `6.2ms` | `2.4ms` | `22.4ms` | `1.2ms` | `1271ms` |
+| **stat 16K** | `21.1ms` | `66.7ms` | `68.0ms` | `75.5ms` | `1709ms` |
+| **open 16K** | `49.6ms` | `95.3ms` | `128ms` | `100ms` | `1506ms` |
+
 ## Platform Support
 
 | Target | Page Size | Status |
