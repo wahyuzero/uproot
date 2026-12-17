@@ -11101,6 +11101,32 @@ static __attribute__((noinline)) long sigsys_nonfakeroot_setuid(long a0) {
     return ret;
 }
 
+/* Non-FAKE_ROOT setgid/setregid/setresgid: the same Android zygote seccomp quirk as setuid
+ * above applies to the gid family (-> -ENOSYS), but there was no fallback, so glibc
+ * setgid()/setegid()/setregid()/setresgid() failed even for the identity call. Xwayland's
+ * Popen() child does setgid(getgid()) and _exit(127)s on failure, which silently breaks every
+ * xkbcomp run ("XKB: Failed to compile keymap"). Emulate only the trivially permitted case:
+ * every gid the caller names (~0 = leave unchanged, multi-id forms only) already equals the
+ * current real and effective gid. Anything else stays -EPERM. n = number of gid args in use. */
+static __attribute__((noinline)) long sigsys_nonfakeroot_setgid_enosys(long ret, long a0, long a1, long a2, int n) {
+    if (ret != -U_ENOSYS) {
+        return ret;
+    }
+    uint32_t rgid = (uint32_t)raw_syscall(U_NR_getgid, 0, 0, 0, 0, 0, 0);
+    uint32_t egid = (uint32_t)raw_syscall(U_NR_getegid, 0, 0, 0, 0, 0, 0);
+    uint32_t ids[3] = { (uint32_t)a0, (uint32_t)a1, (uint32_t)a2 };
+    int i;
+    for (i = 0; i < n; i++) {
+        if (n > 1 && ids[i] == ~0U) {
+            continue;
+        }
+        if (ids[i] != rgid || ids[i] != egid) {
+            return -U_EPERM;
+        }
+    }
+    return 0;
+}
+
 /* =========================================================================
  * Main SIGSYS Trap Dispatcher (Async-Signal-Safe, Tiny Stack Frame)
  * ========================================================================= */
@@ -11640,7 +11666,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
                 ret = -U_EPERM;
             }
         } else {
-            ret = raw_syscall(nr, a0, 0, 0, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setgid_enosys(raw_syscall(nr, a0, 0, 0, 0, 0, 0), a0, 0, 0, 1);
         }
         break;
 
@@ -11699,7 +11725,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
             persist_self_vcred();
             ret = 0;
         } else {
-            ret = raw_syscall(nr, a0, a1, 0, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setgid_enosys(raw_syscall(nr, a0, a1, 0, 0, 0, 0), a0, a1, 0, 2);
         }
         break;
 
@@ -11754,7 +11780,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
             persist_self_vcred();
             ret = 0;
         } else {
-            ret = raw_syscall(nr, a0, a1, a2, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setgid_enosys(raw_syscall(nr, a0, a1, a2, 0, 0, 0), a0, a1, a2, 3);
         }
         break;
 
