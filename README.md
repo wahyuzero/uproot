@@ -136,6 +136,23 @@ curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproo
 | **stat 16K** | `35.6ms` | `101ms` | `171ms` | `97.1ms` | `5068ms` |
 | **open 16K** | `87.1ms` | `141ms` | `259ms` | `155ms` | `6507ms` |
 
+### OnePlus 15 (`Snapdragon 8 Elite Gen 5`, Android 17, Linux `6.12.69`, Alpine)
+
+| Workload | Host | uProot | `--upper` | PRoot |
+|---|---:|---:|---:|---:|
+| **Boot x10** | - | `89.5ms` | `101ms` | `363ms` |
+| **Spawn x80** | `705ms` | `203ms` | `275ms` | `352ms` |
+| **VFS 1K** | `172ms` | `156ms` | `194ms` | `1450ms` |
+| **Tree x3** | `50.8ms` | `62.1ms` | `117ms` | `331ms` |
+| **I/O 16MB** | `114ms` | `233ms` | `278ms` | `261ms` |
+
+| Syscall (`--syscall`) | Host | uProot | `no-fast` | `--upper` | PRoot |
+|---|---:|---:|---:|---:|---:|
+| **uid 100K** | `36.9ms` | `1.8ms` | `125ms` | `4.6ms` | `14500ms` |
+| **cwd 16K** | `13.5ms` | `0.8ms` | `16.7ms` | `1.7ms` | `2983ms` |
+| **stat 16K** | `20.2ms` | `46.8ms` | `42.1ms` | `80.1ms` | `3880ms` |
+| **open 16K** | `36.1ms` | `31.9ms` | `49.2ms` | `72.5ms` | `3868ms` |
+
 ## Platform Support
 
 | Target | Page Size | Status |
