@@ -11757,6 +11757,46 @@ static __attribute__((noinline)) void sigsys_apply_uts_spoof(uintptr_t uts_addr)
     }
 }
 
+/* Non-FAKE_ROOT Linux compat: Android zygote seccomp blocks set*id syscalls with
+ * -ENOSYS. Identity no-ops must succeed per POSIX; foreign IDs return -EPERM.
+ * spec = (is_gid << 4) | n_args (1..3). */
+static __attribute__((noinline)) long sigsys_nonfakeroot_setid(
+    long nr, long a0, long a1, long a2, unsigned int spec
+) {
+    unsigned int n = spec & 0x0fU;
+    if (n == 0U || n > 3U) return -U_EINVAL;
+    int is_gid = (spec & 0x10U) != 0U;
+    uint32_t ids[3] = { (uint32_t)a0, (uint32_t)a1, (uint32_t)a2 };
+    if (g_state.virt_ns_mask & U_CLONE_NEWUSER) {
+        if (n == 1U && ids[0] == ~0U) return -U_EINVAL;
+        uint32_t vr = is_gid ? g_state.virt_gid  : g_state.virt_uid;
+        uint32_t ve = is_gid ? g_state.virt_egid : g_state.virt_euid;
+        uint32_t vs = is_gid ? g_state.virt_sgid : g_state.virt_suid;
+        for (unsigned int i = 0U; i < n; i++) {
+            if (n > 1U && ids[i] == ~0U) continue;
+            if (!sigsys_userns_id_mapped(is_gid, ids[i])) return -U_EINVAL;
+            if (ids[i] != vr || ids[i] != ve || ids[i] != vs) return -U_EPERM;
+        }
+        return 0;
+    }
+    long ret = raw_syscall(nr, a0, (n > 1U) ? a1 : 0, (n > 2U) ? a2 : 0, 0, 0, 0);
+    if (ret != -U_ENOSYS) return ret;
+    if (n == 1U && ids[0] == ~0U) return -U_EINVAL;
+    uint32_t r = 0U, e = 0U, s = 0U;
+    if (raw_syscall(is_gid ? U_NR_getresgid : U_NR_getresuid,
+                    (long)(uintptr_t)&r, (long)(uintptr_t)&e,
+                    (long)(uintptr_t)&s, 0, 0, 0) != 0) {
+        r = (uint32_t)raw_syscall(is_gid ? U_NR_getgid : U_NR_getuid, 0, 0, 0, 0, 0, 0);
+        e = (uint32_t)raw_syscall(is_gid ? U_NR_getegid : U_NR_geteuid, 0, 0, 0, 0, 0, 0);
+        s = e;
+    }
+    for (unsigned int i = 0U; i < n; i++) {
+        if (n > 1U && ids[i] == ~0U) continue;
+        if (ids[i] != r || ids[i] != e || ids[i] != s) return -U_EPERM;
+    }
+    return 0;
+}
+
 static __attribute__((noinline)) int sigsys_sud_blocks_internal_fd_io(long nr, long a0, long a1, long a2) {
     if (nr == U_NR_pread64 || nr == U_NR_readv || nr == U_NR_preadv || nr == U_NR_preadv2 ||
         nr == U_NR_fallocate)
@@ -12306,7 +12346,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
                 ret = -U_EPERM;
             }
         } else {
-            ret = raw_syscall(nr, a0, 0, 0, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setid(nr, a0, 0, 0, 0x01U);
         }
         break;
 
@@ -12327,7 +12367,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
                 ret = -U_EPERM;
             }
         } else {
-            ret = raw_syscall(nr, a0, 0, 0, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setid(nr, a0, 0, 0, 0x11U);
         }
         break;
 
@@ -12356,7 +12396,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
             persist_self_vcred();
             ret = 0;
         } else {
-            ret = raw_syscall(nr, a0, a1, 0, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setid(nr, a0, a1, 0, 0x02U);
         }
         break;
 
@@ -12384,7 +12424,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
             persist_self_vcred();
             ret = 0;
         } else {
-            ret = raw_syscall(nr, a0, a1, 0, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setid(nr, a0, a1, 0, 0x12U);
         }
         break;
 
@@ -12411,7 +12451,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
             persist_self_vcred();
             ret = 0;
         } else {
-            ret = raw_syscall(nr, a0, a1, a2, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setid(nr, a0, a1, a2, 0x03U);
         }
         break;
 
@@ -12437,7 +12477,7 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
             persist_self_vcred();
             ret = 0;
         } else {
-            ret = raw_syscall(nr, a0, a1, a2, 0, 0, 0);
+            ret = sigsys_nonfakeroot_setid(nr, a0, a1, a2, 0x13U);
         }
         break;
 
