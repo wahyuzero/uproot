@@ -5084,6 +5084,41 @@ static __attribute__((noinline)) long handle_mmap_trap(
 /* =========================================================================
  * Outlined chmod / fchmod / fchmodat / fchmodat2 & sched_set* Handlers
  * ========================================================================= */
+/* Try-Native -> Fallback: Android SELinux denies chmod/fchmod/fchmodat2 on our
+ * own /dev/pts/N slave PTYs (-EACCES/-EPERM), breaking sshd interactive sessions.
+ * Only synthesize 0 after native syscall fails AND target is our own UNIX98 PTY. */
+static __attribute__((noinline)) long sigsys_devpts_chmod_fallback(
+    int is_fd, int fd, const char *host_path, int cflags, long ret
+) {
+    if (ret != -U_EACCES && ret != -U_EPERM) return ret;
+    struct u_stat st;
+    long sr;
+    if (is_fd) {
+        if ((cflags & U_AT_EMPTY_PATH) && fd == U_AT_FDCWD) {
+            sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)"",
+                             (long)(uintptr_t)&st, (long)U_AT_EMPTY_PATH, 0, 0);
+        } else {
+            sr = raw_syscall(U_NR_fstat, (long)fd, (long)(uintptr_t)&st, 0, 0, 0, 0);
+            if (sr == -U_EBADF && (cflags & U_AT_EMPTY_PATH)) {
+                sr = raw_syscall(U_NR_newfstatat, (long)fd, (long)(uintptr_t)"",
+                                 (long)(uintptr_t)&st, (long)U_AT_EMPTY_PATH, 0, 0);
+            }
+        }
+    } else {
+        if (!host_path) return ret;
+        int h_dfd;
+        const char *h_rel;
+        vfs_cache_host_rel(host_path, &h_dfd, &h_rel);
+        sr = raw_syscall(U_NR_newfstatat, (long)h_dfd, (long)(uintptr_t)h_rel,
+                         (long)(uintptr_t)&st, (long)(cflags & U_AT_SYMLINK_NOFOLLOW), 0, 0);
+    }
+    if (sr != 0 || (st.st_mode & U_S_IFMT) != U_S_IFCHR) return ret;
+    uint32_t maj = u_dev_major(st.st_rdev);
+    if (maj < 136U || maj > 143U) return ret;
+    if (st.st_uid != (uint32_t)raw_syscall(U_NR_geteuid, 0, 0, 0, 0, 0, 0)) return ret;
+    return 0;
+}
+
 static __attribute__((noinline)) long handle_fchmod(int fd, long mode) {
     if (sigsys_is_internal_fd(fd)) return -U_EBADF;
     ulexec_scratch_t *sc = ulexec_acquire_scratch();
@@ -5104,9 +5139,11 @@ static __attribute__((noinline)) long handle_fchmod(int fd, long mode) {
                               (long)(uintptr_t)sc->path_a, mode, 0, 0, 0);
         } else {
             ret = raw_syscall(U_NR_fchmod, (long)fd, mode, 0, 0, 0, 0);
+            ret = sigsys_devpts_chmod_fallback(1, fd, NULL, 0, ret);
         }
     } else {
         ret = raw_syscall(U_NR_fchmod, (long)fd, mode, 0, 0, 0, 0);
+        ret = sigsys_devpts_chmod_fallback(1, fd, NULL, 0, ret);
     }
     if (ret == 0) {
         sigsys_vown_on_chmod_done(copied_up ? 0 : 1, fd,
@@ -5141,6 +5178,7 @@ static __attribute__((noinline)) long handle_fchmodat(int dirfd, long path_arg, 
             } else {
                 ret = raw_syscall(U_NR_fchmodat, U_AT_FDCWD,
                                   (long)(uintptr_t)sc->path_a, mode, 0, 0, 0);
+                ret = sigsys_devpts_chmod_fallback(0, -1, sc->path_a, 0, ret);
             }
             if (ret == 0) {
                 sigsys_vown_on_chmod_done(0, -1, sc->path_a, 0, mode);
@@ -5325,6 +5363,9 @@ static __attribute__((noinline)) long handle_fchmodat2(
     }
 
 out:
+    if ((ret == -U_EACCES || ret == -U_EPERM) && (done_is_fd || done_path != NULL)) {
+        ret = sigsys_devpts_chmod_fallback(done_is_fd, done_fd, done_path, done_flags, ret);
+    }
     if (ret == 0 && (done_is_fd || done_path != NULL)) {
         sigsys_vown_on_chmod_done(done_is_fd, done_fd, done_path, done_flags, mode);
     }
