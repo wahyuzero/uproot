@@ -90,7 +90,11 @@
 #define C_OFF_ARG0_LO  16U
 
 #define SECCOMP_INNER_MAX_FILTERS       16U
-#define SECCOMP_WRAP_INSNS              12U
+#if defined(__arm__)
+#define SECCOMP_WRAP_INSNS              18U
+#else
+#define SECCOMP_WRAP_INSNS              17U
+#endif
 #define SECCOMP_INNER_MAX_INSNS         (4096U - SECCOMP_WRAP_INSNS)
 #define SECCOMP_IBPF_MAGIC              0x49425046U /* "IBPF" */
 /* Passed as arg0 to universally whitelisted U_NR_getpid from .trampoline so
@@ -479,7 +483,15 @@ static __attribute__((noinline)) long install_wrapped_program(
         return -U_ENOMEM;
     }
 
-    /* 12-instruction wrapper: .trampoline IP whitelist + slot probe + accumulator reset (A = 0). */
+    /* 17/18-instruction wrapper: .trampoline IP whitelist + slot probe +
+     * U_AUDIT_ARCH-gated rt_sigreturn(/sigreturn) whitelist + accumulator reset (A = 0):
+     * - .trampoline IPs return ERRNO|EKEYEXPIRED for getpid(probe_magic) (for exact
+     *   kernel-truth per-thread membership checks that pass Android parent seccomp)
+     *   and ALLOW for all other host syscalls.
+     * - Guest IPs outside .trampoline jump to wrap_buf[11]: native-arch rt_sigreturn
+     *   (and sigreturn on armv7l) from [vdso]/restorer is allowed so SIGSYS handler
+     *   return never dies on guest KILL* filters that omit rt_sigreturn; all other
+     *   syscalls reset A = 0 and enter guest[0] with full kernel enforcement. */
     wrap_buf[0]  = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_HI);
     wrap_buf[1]  = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   tramp_hi,    0U, 9U);
     wrap_buf[2]  = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_LO);
@@ -491,7 +503,22 @@ static __attribute__((noinline)) long install_wrapped_program(
     wrap_buf[8]  = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   probe_magic, 0U, 1U);
     wrap_buf[9]  = cbpf_stmt(C_BPF_RET | C_BPF_K,               C_SECCOMP_RET_ERRNO | (uint32_t)U_EKEYEXPIRED);
     wrap_buf[10] = cbpf_stmt(C_BPF_RET | C_BPF_K,               C_SECCOMP_RET_ALLOW);
-    wrap_buf[11] = cbpf_stmt(C_BPF_LD  | C_BPF_IMM,             0U);
+#if defined(__arm__)
+    wrap_buf[11] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_ARCH);
+    wrap_buf[12] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   U_AUDIT_ARCH, 0U, 4U);
+    wrap_buf[13] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_NR);
+    wrap_buf[14] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   (uint32_t)U_NR_rt_sigreturn, 1U, 0U);
+    wrap_buf[15] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   (uint32_t)U_NR_sigreturn,    0U, 1U);
+    wrap_buf[16] = cbpf_stmt(C_BPF_RET | C_BPF_K,               C_SECCOMP_RET_ALLOW);
+    wrap_buf[17] = cbpf_stmt(C_BPF_LD  | C_BPF_IMM,             0U);
+#else
+    wrap_buf[11] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_ARCH);
+    wrap_buf[12] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   U_AUDIT_ARCH, 0U, 3U);
+    wrap_buf[13] = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_NR);
+    wrap_buf[14] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   (uint32_t)U_NR_rt_sigreturn, 0U, 1U);
+    wrap_buf[15] = cbpf_stmt(C_BPF_RET | C_BPF_K,               C_SECCOMP_RET_ALLOW);
+    wrap_buf[16] = cbpf_stmt(C_BPF_LD  | C_BPF_IMM,             0U);
+#endif
 
     u_cbpf_fprog_t wfp;
     u_memset(&wfp, 0, sizeof(wfp));
