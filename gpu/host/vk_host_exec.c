@@ -22,6 +22,8 @@
 #include <vulkan/vulkan_core.h>
 
 #include "uproot_gpud.h"
+#include "host_sync_img.h"
+#include "vk_host_guard.h"
 #include "vk_bcn_emu.h"
 #include "../common/vk_proto.h"
 
@@ -157,6 +159,9 @@ typedef struct {
     int                                copy_sync_init;
     int                                copy_started;
     int                                copy_stop;
+    uint32_t                           refcnt;
+    int                                destroying;
+    int                                present_busy;
     pthread_t                          copy_thr;
     pthread_mutex_t                    copy_mtx;
     pthread_cond_t                     copy_cv;
@@ -464,7 +469,7 @@ typedef struct {
     uint32_t        id;
     int32_t         owner_pid;
     uint32_t        refcnt;
-    int             destroying;
+    _Atomic int     destroying;
     pthread_mutex_t mtx;
     VkDevice        dev;
     uvk_dev_fns_t   fn;
@@ -534,8 +539,8 @@ typedef struct {
     VkSampler       null_sampler;
 
     uvk_tab_t       mems;        /* stores uvk_mem_rec_t* */
-    uvk_tab_t       fences;
-    uvk_tab_t       sems;
+    uvk_ref_tab_t   fences;
+    uvk_ref_tab_t   sems;
     uvk_tab_t       events;
     uvk_tab_t       buffers;
     uvk_tab_t       buf_views;
@@ -552,9 +557,9 @@ typedef struct {
     uvk_tab_t       desc_pools;
     uvk_tab_t       desc_sets;
     uvk_tab_t       query_pools;
-    uvk_tab_t       cmd_pools;
-    uvk_tab_t       cmd_bufs;
-    uvk_tab_t       cb_pool_ids; /* parallel to cmd_bufs: owning cmd_pool_id */
+    uvk_ref_tab_t   cmd_pools;
+    uvk_ref_tab_t   cmd_bufs;    /* slot.aux = owning cmd_pool_id */
+    uvk_retire_q_t  retire;      /* GPU-in-flight deferred destroy queue */
     uvk_tab_t       swapchains;  /* stores uvk_swapchain_rec_t* */
 } uvk_host_dev_t;
 
@@ -1076,7 +1081,7 @@ static uvk_host_dev_t *find_dev_ref_locked(uint32_t dev_id, int32_t peer_pid) {
     if (dev_id == 0) return NULL;
     for (int i = 0; i < UVK_MAX_DEVICES; i++) {
         uvk_host_dev_t *d = g_vk.devs[i];
-        if (d && d->id == dev_id && !d->destroying &&
+        if (d && d->id == dev_id && !atomic_load_explicit(&d->destroying, memory_order_acquire) &&
             ugpu_pid_owns(peer_pid, d->owner_pid)) {
             d->refcnt++;
             return d;
@@ -1116,12 +1121,45 @@ static inline void vk_put_dev_ref_scoped(uvk_host_dev_t *d) {
     put_dev_ref(d);
 }
 
-static VkQueue find_queue_locked(uvk_host_dev_t *d, uint32_t qid) {
-    for (uint32_t i = 0; i < d->num_queues; i++) {
-        if (d->queue_ids[i] == qid) return d->queues[i];
-    }
-    return VK_NULL_HANDLE;
+static inline uvk_ref_dtors_t vk_ref_dtors(uvk_host_dev_t *d) {
+    return (uvk_ref_dtors_t){
+        d->dev, d->fn.vkGetFenceStatus, d->fn.vkDestroyFence, d->fn.vkDestroySemaphore,
+        d->fn.vkFreeCommandBuffers, d->fn.vkDestroyCommandPool, &d->retire, &d->cmd_pools
+    };
 }
+static inline void vk_release_fence_locked(uvk_host_dev_t *d, uint32_t fid) {
+    uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_reftab_release_fences(&d->fences, &fid, 1U, &dt);
+}
+static inline void vk_release_sem_locked(uvk_host_dev_t *d, uint32_t sid) {
+    uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_reftab_release_sems(&d->sems, &sid, 1U, &dt);
+}
+static inline void vk_release_submit_refs_locked(uvk_host_dev_t *d, const uvk_submit_refs_t *sr, int8_t q_idx, int ok) {
+    uvk_ref_dtors_t dt = vk_ref_dtors(d);
+    uvk_reftab_release_submit(&d->fences, &d->sems, &d->cmd_bufs, &d->cmd_pools, sr, &dt, q_idx, ok);
+}
+
+static int8_t find_queue_idx_locked(uvk_host_dev_t *d, uint32_t qid) {
+    for (uint32_t i = 0; i < d->num_queues; i++) if (d->queue_ids[i] == qid) return (int8_t)i;
+    return UVK_REF_Q_NONE;
+}
+
+static void vk_swapchain_put_cb(void *ctx) {
+    uvk_swapchain_rec_t *sc = (uvk_swapchain_rec_t *)ctx;
+    pthread_mutex_lock(&sc->copy_mtx);
+    if (sc->refcnt > 0U) sc->refcnt--;
+    if (sc->refcnt == 0U) pthread_cond_broadcast(&sc->copy_cv);
+    pthread_mutex_unlock(&sc->copy_mtx);
+}
+static inline void vk_swapchain_put_scoped(uvk_swapchain_rec_t *sc) { ugpu_bus_pop_cleanup(); vk_swapchain_put_cb(sc); }
+
+static void vk_swapchain_unbusy_cb(void *ctx) {
+    uvk_swapchain_rec_t *sc = (uvk_swapchain_rec_t *)ctx;
+    pthread_mutex_lock(&sc->copy_mtx);
+    sc->present_busy = 0;
+    pthread_cond_broadcast(&sc->copy_cv);
+    pthread_mutex_unlock(&sc->copy_mtx);
+}
+static inline void vk_swapchain_unbusy_scoped(uvk_swapchain_rec_t *sc) { ugpu_bus_pop_cleanup(); vk_swapchain_unbusy_cb(sc); }
 
 static void vk_swap_copy_slot(uvk_swapchain_rec_t *sc, uint32_t idx) {
     uvk_swap_slot_t *sl = &sc->slots[idx];
@@ -1262,7 +1300,8 @@ static int vk_extract_ahb_fd(void *ahb, uint64_t *out_sz) {
     int best_fd = -1;
     off_t best_sz = -1;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+            c->cmsg_len >= CMSG_LEN(0)) {
             int nf = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
             int *fds = (int *)CMSG_DATA(c);
             for (int i = 0; i < nf; i++) {
@@ -1290,10 +1329,12 @@ static void destroy_dev_full(uvk_host_dev_t *d) {
         if (d->fn.vkDeviceWaitIdle) d->fn.vkDeviceWaitIdle(d->dev);
         for (uint32_t i = 1; i < d->swapchains.cap; i++) {
             uvk_swapchain_rec_t *sc = (uvk_swapchain_rec_t *)(uintptr_t)d->swapchains.items[i];
+            d->swapchains.items[i] = 0;
             if (sc) destroy_swapchain_rec_locked(d, sc);
         }
+        { uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_retire_flush_all(&dt); }
         for (uint32_t i = 1; i < d->cmd_pools.cap; i++) {
-            VkCommandPool cp = (VkCommandPool)d->cmd_pools.items[i];
+            VkCommandPool cp = (VkCommandPool)d->cmd_pools.slots[i].handle;
             if (cp && d->fn.vkDestroyCommandPool) d->fn.vkDestroyCommandPool(d->dev, cp, NULL);
         }
         for (uint32_t i = 1; i < d->desc_pools.cap; i++) {
@@ -1375,11 +1416,11 @@ static void destroy_dev_full(uvk_host_dev_t *d) {
             if (ev && d->fn.vkDestroyEvent) d->fn.vkDestroyEvent(d->dev, ev, NULL);
         }
         for (uint32_t i = 1; i < d->sems.cap; i++) {
-            VkSemaphore sm = (VkSemaphore)d->sems.items[i];
+            VkSemaphore sm = (VkSemaphore)d->sems.slots[i].handle;
             if (sm && d->fn.vkDestroySemaphore) d->fn.vkDestroySemaphore(d->dev, sm, NULL);
         }
         for (uint32_t i = 1; i < d->fences.cap; i++) {
-            VkFence f = (VkFence)d->fences.items[i];
+            VkFence f = (VkFence)d->fences.slots[i].handle;
             if (f && d->fn.vkDestroyFence) d->fn.vkDestroyFence(d->dev, f, NULL);
         }
         for (uint32_t i = 1; i < d->mems.cap; i++) {
@@ -1442,13 +1483,13 @@ static void destroy_dev_full(uvk_host_dev_t *d) {
     free(d->pipe_bps); free(d->rp_metas); free(d->fb_metas); free(d->cb_levels);
     free(d->img_metas); free(d->iv_metas);
     free(d->dynr_rps); free(d->dynr_fbs);
-    tab_free(&d->mems); tab_free(&d->fences); tab_free(&d->sems); tab_free(&d->events);
+    tab_free(&d->mems); uvk_reftab_free(&d->fences); uvk_reftab_free(&d->sems); tab_free(&d->events);
     tab_free(&d->buffers); tab_free(&d->buf_views); tab_free(&d->images); tab_free(&d->img_views);
     tab_free(&d->samplers); tab_free(&d->shaders); tab_free(&d->ds_layouts); tab_free(&d->pipe_layouts);
     tab_free(&d->pipe_caches); tab_free(&d->render_passes); tab_free(&d->framebuffers);
     tab_free(&d->pipelines); tab_free(&d->desc_pools); tab_free(&d->desc_sets);
-    tab_free(&d->query_pools); tab_free(&d->cmd_pools); tab_free(&d->cmd_bufs);
-    tab_free(&d->cb_pool_ids);
+    tab_free(&d->query_pools); uvk_reftab_free(&d->cmd_pools); uvk_reftab_free(&d->cmd_bufs);
+    uvk_retire_free(&d->retire);
     tab_free(&d->swapchains);
     pthread_mutex_unlock(&d->mtx);
     pthread_mutex_destroy(&d->mtx);
@@ -2235,23 +2276,21 @@ static void cb_meta_clear_locked(uvk_host_dev_t *d, uint32_t cbid) {
 }
 
 static void cb_meta_clear_pool_locked(uvk_host_dev_t *d, uint32_t cpid) {
-    uint32_t lim = d->cb_meta_cap < d->cb_pool_ids.cap ? d->cb_meta_cap : d->cb_pool_ids.cap;
+    uint32_t lim = d->cb_meta_cap < d->cmd_bufs.cap ? d->cb_meta_cap : d->cmd_bufs.cap;
     for (uint32_t i = 1; i < lim; i++) {
-        if ((uint32_t)d->cb_pool_ids.items[i] == cpid) cb_meta_clear_locked(d, i);
+        if ((uint32_t)d->cmd_bufs.slots[i].aux == cpid) cb_meta_clear_locked(d, i);
     }
 }
 
 static void cb_free_pool_locked(uvk_host_dev_t *d, uint32_t cpid) {
     if (cpid == 0U) return;
-    uint32_t lim = d->cb_pool_ids.cap;
-    for (uint32_t i = 1; i < lim; i++) {
-        if ((uint32_t)d->cb_pool_ids.items[i] == cpid) {
+    for (uint32_t i = 1; i < d->cmd_bufs.cap; i++) {
+        if ((uint32_t)d->cmd_bufs.slots[i].aux == cpid) {
             cb_meta_clear_locked(d, i);
-            if (i < d->cmd_bufs.cap) d->cmd_bufs.items[i] = 0;
-            d->cb_pool_ids.items[i] = 0;
             if (i < d->cb_level_cap) d->cb_levels[i] = 0;
         }
     }
+    uvk_reftab_detach_by_aux(&d->cmd_bufs, (uint64_t)cpid);
 }
 
 static void cb_add_mem_write_locked(uvk_host_dev_t *d, uint32_t cbid, uint32_t mid, uint64_t lo, uint64_t hi) {
@@ -2297,11 +2336,12 @@ static void cb_mark_flags_locked(uvk_host_dev_t *d, uint32_t cbid, uint8_t shade
 
 static void cb_merge_secondary_locked(uvk_host_dev_t *d, uint32_t cbid, uint32_t sub_id) {
     if (sub_id == 0 || sub_id >= d->cb_meta_cap || sub_id == cbid) return;
-    const uvk_cb_meta_t *sm = &d->cb_metas[sub_id];
-    if (sm->has_shader_write || sm->has_img_write)
-        cb_mark_flags_locked(d, cbid, sm->has_shader_write, sm->has_img_write);
-    for (uint32_t i = 0; i < sm->write_cnt; i++) {
-        cb_add_mem_write_locked(d, cbid, sm->writes[i].mem_id, sm->writes[i].lo, sm->writes[i].hi);
+    if (!ensure_cb_meta_locked(d, cbid)) return;
+    uint8_t sw = d->cb_metas[sub_id].has_shader_write, iw = d->cb_metas[sub_id].has_img_write;
+    if (sw || iw) cb_mark_flags_locked(d, cbid, sw, iw);
+    for (uint32_t i = 0; i < d->cb_metas[sub_id].write_cnt; i++) {
+        uvk_cb_write_t w = d->cb_metas[sub_id].writes[i];
+        cb_add_mem_write_locked(d, cbid, w.mem_id, w.lo, w.hi);
     }
 }
 
@@ -2572,7 +2612,7 @@ void ugpu_host_vk_gc_pid(int32_t pid) {
     if (g_vk.available) {
         for (int i = 0; i < UVK_MAX_DEVICES; i++) {
             if (g_vk.devs[i] && g_vk.devs[i]->owner_pid == pid) {
-                g_vk.devs[i]->destroying = 1;
+                atomic_store_explicit(&g_vk.devs[i]->destroying, 1, memory_order_release);
                 to_free[n++] = g_vk.devs[i];
                 g_vk.devs[i] = NULL;
             }
@@ -3132,7 +3172,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                                          uint32_t cb_id, uint32_t cmd_pool_id,
                                          int is_secondary, int init_in_rp,
                                          const uvk_rp_meta_t *init_rpm, uint32_t init_subpass,
-                                         uvk_rd_t *rd) {
+                                         uvk_rd_t *rd, uvk_align_pool_t *ap) {
     /* Track guest compute bindings so BCn compute decode restores caller compute state transparently */
     VkPipeline last_comp_pipe = VK_NULL_HANDLE;
     VkPipelineLayout last_comp_pl = VK_NULL_HANDLE;
@@ -3192,7 +3232,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_SET_VIEWPORT: {
             uint32_t first = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || cnt == 0U || cnt > 64U) { cr.err = 1; break; }
-            const VkViewport *vps = (const VkViewport *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkViewport));
+            const VkViewport *vps = UVK_RD_ARR(&cr, ap, VkViewport, cnt);
             if (!cr.err && vps && d->fn.vkCmdSetViewport) {
                 uint32_t max_vp = g_vk.props.limits.maxViewports ? g_vk.props.limits.maxViewports : 1U;
                 if (first < max_vp) {
@@ -3205,7 +3245,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_SET_SCISSOR: {
             uint32_t first = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || cnt == 0U || cnt > 64U) { cr.err = 1; break; }
-            const VkRect2D *scs = (const VkRect2D *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkRect2D));
+            const VkRect2D *scs = UVK_RD_ARR(&cr, ap, VkRect2D, cnt);
             if (!cr.err && scs && d->fn.vkCmdSetScissor) {
                 uint32_t max_vp = g_vk.props.limits.maxViewports ? g_vk.props.limits.maxViewports : 1U;
                 if (first < max_vp) {
@@ -3279,7 +3319,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                     need_dyns += plm->set_dyn_cnts[first + i];
                 }
             }
-            const uint32_t *dyns = dyn_cnt ? (const uint32_t *)uvk_rd_ptr(&cr, (size_t)dyn_cnt * 4U) : NULL;
+            const uint32_t *dyns = dyn_cnt ? UVK_RD_ARR(&cr, ap, uint32_t, dyn_cnt) : NULL;
             if (cr.err || dyn_cnt != need_dyns) { cr.err = 1; break; }
             if (d->fn.vkCmdBindDescriptorSets) {
                 d->fn.vkCmdBindDescriptorSets(cb, (VkPipelineBindPoint)bp,
@@ -3424,7 +3464,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_COPY_BUFFER: {
             uint32_t s = uvk_rd_u32(&cr), dst = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkBufferCopy *regs = (const VkBufferCopy *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkBufferCopy));
+            const VkBufferCopy *regs = UVK_RD_ARR(&cr, ap, VkBufferCopy, cnt);
             VkBuffer sb = (VkBuffer)tab_get(&d->buffers, s);
             VkBuffer db = (VkBuffer)tab_get(&d->buffers, dst);
             uint64_t ssz = (s > 0 && s < d->buf_bind_cap) ? d->buf_binds[s].size : 0ULL;
@@ -3448,7 +3488,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_COPY_IMAGE: {
             uint32_t s = uvk_rd_u32(&cr), sl = uvk_rd_u32(&cr), dst = uvk_rd_u32(&cr), dl = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkImageCopy *regs = (const VkImageCopy *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkImageCopy));
+            const VkImageCopy *regs = UVK_RD_ARR(&cr, ap, VkImageCopy, cnt);
             VkImage sim = (VkImage)tab_get(&d->images, s);
             VkImage dim = (VkImage)tab_get(&d->images, dst);
             const uvk_img_meta_t *sim_m = get_img_meta_locked(d, s);
@@ -3484,7 +3524,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                           (flt == 1000015000U && (host_supports_ext("VK_EXT_filter_cubic") ||
                                                   host_supports_ext("VK_IMG_filter_cubic"))));
             if (cr.err || in_rp || in_dynr || !flt_ok || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkImageBlit *regs = (const VkImageBlit *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkImageBlit));
+            const VkImageBlit *regs = UVK_RD_ARR(&cr, ap, VkImageBlit, cnt);
             VkImage sim = (VkImage)tab_get(&d->images, s);
             VkImage dim = (VkImage)tab_get(&d->images, dst);
             const uvk_img_meta_t *sim_m = get_img_meta_locked(d, s);
@@ -3508,7 +3548,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_COPY_BUFFER_TO_IMAGE: {
             uint32_t sb = uvk_rd_u32(&cr), di = uvk_rd_u32(&cr), dl = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkBufferImageCopy *regs = (const VkBufferImageCopy *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkBufferImageCopy));
+            const VkBufferImageCopy *regs = UVK_RD_ARR(&cr, ap, VkBufferImageCopy, cnt);
             VkBuffer sbuf = (VkBuffer)tab_get(&d->buffers, sb);
             VkImage dimg = (VkImage)tab_get(&d->images, di);
             const uvk_img_meta_t *dim_m = get_img_meta_locked(d, di);
@@ -3543,7 +3583,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_COPY_IMAGE_TO_BUFFER: {
             uint32_t si = uvk_rd_u32(&cr), sl = uvk_rd_u32(&cr), db = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkBufferImageCopy *regs = (const VkBufferImageCopy *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkBufferImageCopy));
+            const VkBufferImageCopy *regs = UVK_RD_ARR(&cr, ap, VkBufferImageCopy, cnt);
             VkImage simg = (VkImage)tab_get(&d->images, si);
             VkBuffer dbuf = (VkBuffer)tab_get(&d->buffers, db);
             const uvk_img_meta_t *im = get_img_meta_locked(d, si);
@@ -3583,7 +3623,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                 cr.err = 1;
                 break;
             }
-            const void *data = uvk_rd_ptr(&cr, (size_t)sz);
+            const void *data = UVK_RD_BYTES_ALIGNED(&cr, ap, sz, 4U);
             if (!cr.err && data && d->fn.vkCmdUpdateBuffer) {
                 d->fn.vkCmdUpdateBuffer(cb, buf, off, sz, data);
                 cb_add_buf_write_locked(d, cb_id, bid, off, sz);
@@ -3611,7 +3651,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
             VkClearColorValue cv;
             uvk_rd_bytes(&cr, &cv, sizeof(cv));
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkImageSubresourceRange *rng = (const VkImageSubresourceRange *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkImageSubresourceRange));
+            const VkImageSubresourceRange *rng = UVK_RD_ARR(&cr, ap, VkImageSubresourceRange, cnt);
             VkImage im = (VkImage)tab_get(&d->images, iid);
             const uvk_img_meta_t *im_m = get_img_meta_locked(d, iid);
             if (cr.err || !rng || !im || !im_m) { cr.err = 1; break; }
@@ -3629,7 +3669,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
             VkClearDepthStencilValue dv;
             uvk_rd_bytes(&cr, &dv, sizeof(dv));
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkImageSubresourceRange *rng = (const VkImageSubresourceRange *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkImageSubresourceRange));
+            const VkImageSubresourceRange *rng = UVK_RD_ARR(&cr, ap, VkImageSubresourceRange, cnt);
             VkImage im = (VkImage)tab_get(&d->images, iid);
             const uvk_img_meta_t *im_m = get_img_meta_locked(d, iid);
             if (cr.err || !rng || !im || !im_m) { cr.err = 1; break; }
@@ -3649,8 +3689,8 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                 cr.err = 1;
                 break;
             }
-            const VkClearAttachment *as = (const VkClearAttachment *)uvk_rd_ptr(&cr, (size_t)ac * sizeof(VkClearAttachment));
-            const VkClearRect *rs = (const VkClearRect *)uvk_rd_ptr(&cr, (size_t)rc * sizeof(VkClearRect));
+            const VkClearAttachment *as = UVK_RD_ARR(&cr, ap, VkClearAttachment, ac);
+            const VkClearRect *rs = UVK_RD_ARR(&cr, ap, VkClearRect, rc);
             if (cr.err || !as || !rs) { cr.err = 1; break; }
             const uint32_t ds_bits = (uint32_t)(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
             const uint32_t valid_bits = (uint32_t)VK_IMAGE_ASPECT_COLOR_BIT | ds_bits;
@@ -3685,7 +3725,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
         case UVK_CMD_RESOLVE_IMAGE: {
             uint32_t s = uvk_rd_u32(&cr), sl = uvk_rd_u32(&cr), dst = uvk_rd_u32(&cr), dl = uvk_rd_u32(&cr), cnt = uvk_rd_u32(&cr);
             if (cr.err || in_rp || in_dynr || cnt == 0U || cnt > 4096U) { cr.err = 1; break; }
-            const VkImageResolve *regs = (const VkImageResolve *)uvk_rd_ptr(&cr, (size_t)cnt * sizeof(VkImageResolve));
+            const VkImageResolve *regs = UVK_RD_ARR(&cr, ap, VkImageResolve, cnt);
             VkImage sim = (VkImage)tab_get(&d->images, s);
             VkImage dim = (VkImage)tab_get(&d->images, dst);
             const uvk_img_meta_t *sim_m = get_img_meta_locked(d, s);
@@ -3845,7 +3885,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                 cr.err = 1;
                 break;
             }
-            const void *data = uvk_rd_ptr(&cr, sz);
+            const void *data = UVK_RD_BYTES_ALIGNED(&cr, ap, sz, 4U);
             if (!cr.err && data && d->fn.vkCmdPushConstants)
                 d->fn.vkCmdPushConstants(cb, plh, sf, off, sz, data);
             break;
@@ -3873,7 +3913,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                 cr.err = 1;
                 break;
             }
-            const VkClearValue *cvs = cc ? (const VkClearValue *)uvk_rd_ptr(&cr, (size_t)cc * sizeof(VkClearValue)) : NULL;
+            const VkClearValue *cvs = cc ? UVK_RD_ARR(&cr, ap, VkClearValue, cc) : NULL;
             bi.clearValueCount = cc;
             bi.pClearValues = cvs;
             VkRenderPassAttachmentBeginInfo abi = {0};
@@ -3960,7 +4000,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
             uint32_t cids[256];
             for (uint32_t i = 0; i < cnt; i++) {
                 cids[i] = uvk_rd_u32(&cr);
-                cbs[i] = (VkCommandBuffer)tab_get(&d->cmd_bufs, cids[i]);
+                cbs[i] = (VkCommandBuffer)(uintptr_t)uvk_reftab_get(&d->cmd_bufs, cids[i]);
                 if (!cbs[i] || cids[i] == cb_id || get_cb_level_locked(d, cids[i]) != 2U ||
                     cids[i] >= d->cb_meta_cap || !d->cb_metas[cids[i]].recorded_ok) {
                     cr.err = 1;
@@ -4013,7 +4053,7 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
                 cr.err = 1;
                 break;
             }
-            const VkClearValue *cvs = cc ? (const VkClearValue *)uvk_rd_ptr(&cr, (size_t)cc * sizeof(VkClearValue)) : NULL;
+            const VkClearValue *cvs = cc ? UVK_RD_ARR(&cr, ap, VkClearValue, cc) : NULL;
             bi.clearValueCount = cc;
             bi.pClearValues = cvs;
             VkRenderPassAttachmentBeginInfo abi = {0};
@@ -4480,27 +4520,37 @@ static VkResult replay_cmd_stream_locked(uvk_host_dev_t *d, VkCommandBuffer cb,
 }
 
 /* -------- Main Vulkan Dispatch (opcodes 0x4000..0x40FF) -------- */
+void ugpu_host_vk_thread_cleanup(ugpu_host_thread_t *th) {
+    if (th) uvk_align_pool_destroy_slot(&th->vk_align);
+}
+
+static int ugpu_host_vk_dispatch_inner(ugpu_host_thread_t *th, uvk_align_pool_t *ap,
+                                       uint32_t op, uint32_t pkt_flags,
+                                       const uint8_t *payload, uint32_t plen);
+
 int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flags,
                           const uint8_t *payload, uint32_t plen) {
     ugpu_ring_t *r = &th->ring;
-
-    /* Unwrap 2 MiB bulk staging payload if UGPU_FLAG_BULK is set */
     if (pkt_flags & UGPU_FLAG_BULK) {
-        if (plen < 4) {
-            int32_t vr = VK_ERROR_UNKNOWN;
-            ugpu_host_reply(r, -EINVAL, &vr, sizeof(vr), NULL, 0);
-            return -1;
-        }
         uint32_t blen = 0;
+        if (plen < 4) { int32_t vr = VK_ERROR_UNKNOWN; ugpu_host_reply(r, -EINVAL, &vr, 4, NULL, 0); return -1; }
         memcpy(&blen, payload, 4);
-        if (blen > r->bulk_cap) {
-            int32_t vr = VK_ERROR_OUT_OF_HOST_MEMORY;
-            ugpu_host_reply(r, -EINVAL, &vr, sizeof(vr), NULL, 0);
-            return -1;
-        }
-        payload = r->bulk_buf;
-        plen = blen;
+        if (!r->bulk_buf || blen > r->bulk_cap) { int32_t vr = VK_ERROR_OUT_OF_HOST_MEMORY; ugpu_host_reply(r, -EINVAL, &vr, 4, NULL, 0); return -1; }
+        const void *snap = ugpu_host_bulk_snap(th, (size_t)blen);
+        if (!snap) { int32_t vr = VK_ERROR_OUT_OF_HOST_MEMORY; ugpu_host_reply(r, -ENOMEM, &vr, 4, NULL, 0); return -1; }
+        payload = (const uint8_t *)snap; plen = blen;
     }
+    uvk_align_pool_t *ap = uvk_align_pool_get(&th->vk_align);
+    if (!ap) { int32_t vr = VK_ERROR_OUT_OF_HOST_MEMORY; if (pkt_flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, -ENOMEM, &vr, 4, NULL, 0); return -1; }
+    int rc = ugpu_host_vk_dispatch_inner(th, ap, op, pkt_flags, payload, plen);
+    uvk_align_pool_reset(ap);
+    return rc;
+}
+
+static int ugpu_host_vk_dispatch_inner(ugpu_host_thread_t *th, uvk_align_pool_t *ap,
+                                       uint32_t op, uint32_t pkt_flags,
+                                       const uint8_t *payload, uint32_t plen) {
+    ugpu_ring_t *r = &th->ring;
 
     /* Lazy-init host libvulkan.so on first Vulkan RPC */
     pthread_mutex_lock(&g_vk_mtx);
@@ -5033,9 +5083,11 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             if (!g_vk.devs[i]) { slot = i; break; }
         }
         if (slot >= 0) {
-            d->id = g_vk.next_dev_id++;
+            uint32_t did = g_vk.next_dev_id++;
+            if (did == 0U) did = g_vk.next_dev_id++;
+            d->id = did;
             d->refcnt = 1U;
-            d->destroying = 0;
+            atomic_init(&d->destroying, 0);
             g_vk.devs[slot] = d;
             rep.dev_id = d->id;
             rep.vk_res = VK_SUCCESS;
@@ -5066,7 +5118,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                     break;
                 }
                 d = g_vk.devs[i];
-                d->destroying = 1;
+                atomic_store_explicit(&d->destroying, 1, memory_order_release);
                 g_vk.devs[i] = NULL;
                 break;
             }
@@ -5116,13 +5168,15 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         (void)uvk_rd_u32(&rd); /* dev_id */
         uint32_t sync_cnt = (rd.pos + 4 <= rd.len) ? uvk_rd_u32(&rd) : 0;
         if (rd.err || sync_cnt > 4096U) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_mem_range_t *srng = sync_cnt ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)sync_cnt * sizeof(uvk_mem_range_t)) : NULL;
+        const uvk_mem_range_t *srng = sync_cnt ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, sync_cnt) : NULL;
         if (rd.err) VK_DONE_RES(VK_ERROR_UNKNOWN);
         VkDevice vkdev = d->dev;
         PFN_vkDeviceWaitIdle fn = d->fn.vkDeviceWaitIdle;
+        uint64_t rseq = d->retire.cur_seq;
         vk_unlock_dev(d);
         VkResult vr = fn ? fn(vkdev) : VK_SUCCESS;
         vk_lock_dev(d);
+        if (vr == VK_SUCCESS) { uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_retire_on_dev_idle(&dt, rseq); }
         if (vr == VK_SUCCESS && srng && sync_cnt > 0) (void)sync_h2g_locked(d, srng, sync_cnt, 0, UINT64_MAX);
         VK_DONE_RES(vr);
     }
@@ -5132,13 +5186,16 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uint32_t qid = uvk_rd_u32(&rd);
         uint32_t sync_cnt = (rd.pos + 4 <= rd.len) ? uvk_rd_u32(&rd) : 0;
         if (rd.err || sync_cnt > 4096U) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_mem_range_t *srng = sync_cnt ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)sync_cnt * sizeof(uvk_mem_range_t)) : NULL;
+        const uvk_mem_range_t *srng = sync_cnt ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, sync_cnt) : NULL;
         if (rd.err) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        VkQueue q = find_queue_locked(d, qid);
+        int8_t q_idx = find_queue_idx_locked(d, qid);
+        VkQueue q = (q_idx >= 0) ? d->queues[q_idx] : VK_NULL_HANDLE;
         PFN_vkQueueWaitIdle fn = d->fn.vkQueueWaitIdle;
+        uint64_t rseq = d->retire.cur_seq;
         vk_unlock_dev(d);
         VkResult vr = (q && fn) ? fn(q) : VK_ERROR_DEVICE_LOST;
         vk_lock_dev(d);
+        if (vr == VK_SUCCESS) { uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_retire_on_q_idle(&dt, q_idx, rseq); }
         if (vr == VK_SUCCESS && srng && sync_cnt > 0)
             (void)sync_h2g_locked(d, srng, sync_cnt, 0, d->num_queues <= 1 ? UINT64_MAX : 0ULL);
         VK_DONE_RES(vr);
@@ -5153,14 +5210,21 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (rd.err || sub_cnt > 128U || flush_cnt > 4096U) VK_DONE_RES(VK_ERROR_UNKNOWN);
 
         if (flush_cnt > 0) {
-            const uvk_mem_range_t *frng = (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)flush_cnt * sizeof(uvk_mem_range_t));
+            const uvk_mem_range_t *frng = UVK_RD_ARR(&rd, ap, uvk_mem_range_t, flush_cnt);
             if (!frng) VK_DONE_RES(VK_ERROR_UNKNOWN);
             (void)sync_g2h_locked(d, frng, flush_cnt);
         }
 
-        VkQueue q = find_queue_locked(d, qid);
-        VkFence fence = (VkFence)tab_get(&d->fences, fence_id);
-        if (!q || (fence_id != 0U && !fence)) VK_DONE_RES(VK_ERROR_UNKNOWN);
+        int8_t q_idx = find_queue_idx_locked(d, qid);
+        VkQueue q = (q_idx >= 0) ? d->queues[q_idx] : VK_NULL_HANDLE;
+        uvk_submit_refs_t srefs;
+        uvk_submit_refs_init(&srefs);
+        VkFence fence = fence_id ? (VkFence)uvk_reftab_acquire(&d->fences, fence_id, NULL) : VK_NULL_HANDLE;
+        if (!q || (fence_id != 0U && !fence)) {
+            if (fence) vk_release_fence_locked(d, fence_id);
+            VK_DONE_RES(VK_ERROR_UNKNOWN);
+        }
+        srefs.fence_id = fence_id;
 
         VkSubmitInfo *subs = sub_cnt ? (VkSubmitInfo *)calloc(sub_cnt, sizeof(VkSubmitInfo)) : NULL;
         VkSemaphore **wsems = sub_cnt ? (VkSemaphore **)calloc(sub_cnt, sizeof(void *)) : NULL;
@@ -5173,6 +5237,8 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (sub_cnt > 0U && (!subs || !wsems || !wstages || !cbs || !ssems || !tls || !tl_wvals || !tl_svals)) {
             free(wsems); free(wstages); free(cbs); free(ssems);
             free(tl_wvals); free(tl_svals); free(tls); free(subs);
+            vk_release_submit_refs_locked(d, &srefs, UVK_REF_Q_NONE, 0);
+            uvk_submit_refs_free(&srefs);
             VK_DONE_RES(VK_ERROR_OUT_OF_HOST_MEMORY);
         }
 
@@ -5189,8 +5255,12 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 wstages[i] = (VkPipelineStageFlags *)malloc((size_t)wc * sizeof(VkPipelineStageFlags));
                 if (!wsems[i] || !wstages[i]) { rd.err = 1; break; }
                 for (uint32_t j = 0; j < wc; j++) {
-                    wsems[i][j] = (VkSemaphore)tab_get(&d->sems, uvk_rd_u32(&rd));
-                    if (!wsems[i][j]) rd.err = 1;
+                    uint32_t sid = uvk_rd_u32(&rd);
+                    wsems[i][j] = (VkSemaphore)uvk_reftab_acquire(&d->sems, sid, NULL);
+                    if (!wsems[i][j] || uvk_submit_refs_push_sem(&srefs, sid) != 0) {
+                        if (wsems[i][j]) vk_release_sem_locked(d, sid);
+                        rd.err = 1;
+                    }
                 }
                 for (uint32_t j = 0; j < wc; j++) wstages[i][j] = uvk_rd_u32(&rd);
                 subs[i].pWaitSemaphores = wsems[i];
@@ -5201,9 +5271,15 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 if (!cbs[i]) { rd.err = 1; break; }
                 for (uint32_t j = 0; j < cc; j++) {
                     uint32_t cid = uvk_rd_u32(&rd);
-                    cbs[i][j] = (VkCommandBuffer)tab_get(&d->cmd_bufs, cid);
-                    if (!cbs[i][j] || get_cb_level_locked(d, cid) != 1U ||
-                        cid >= d->cb_meta_cap || !d->cb_metas[cid].recorded_ok) {
+                    uint64_t aux_cp = 0ULL;
+                    cbs[i][j] = (VkCommandBuffer)(uintptr_t)uvk_reftab_acquire(&d->cmd_bufs, cid, &aux_cp);
+                    uint32_t cpid = (uint32_t)aux_cp;
+                    VkCommandPool cp_h = (VkCommandPool)uvk_reftab_acquire(&d->cmd_pools, cpid, NULL);
+                    if (!cbs[i][j] || !cp_h || get_cb_level_locked(d, cid) != 1U ||
+                        cid >= d->cb_meta_cap || !d->cb_metas[cid].recorded_ok ||
+                        uvk_submit_refs_push_cb_pool(&srefs, cid, cpid) != 0) {
+                        if (cbs[i][j]) (void)uvk_reftab_release(&d->cmd_bufs, cid, NULL);
+                        if (cp_h) (void)uvk_reftab_release(&d->cmd_pools, cpid, NULL);
                         rd.err = 1;
                     } else if (!rd.err) {
                         apply_cb_writes_locked(d, cid);
@@ -5219,8 +5295,11 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 for (uint32_t j = 0; j < sc; j++) {
                     uint32_t sid = uvk_rd_u32(&rd);
                     ssem_ids[j] = sid;
-                    ssems[i][j] = (VkSemaphore)tab_get(&d->sems, sid);
-                    if (!ssems[i][j]) rd.err = 1;
+                    ssems[i][j] = (VkSemaphore)uvk_reftab_acquire(&d->sems, sid, NULL);
+                    if (!ssems[i][j] || uvk_submit_refs_push_sem(&srefs, sid) != 0) {
+                        if (ssems[i][j]) vk_release_sem_locked(d, sid);
+                        rd.err = 1;
+                    }
                 }
                 subs[i].pSignalSemaphores = ssems[i];
             }
@@ -5254,11 +5333,15 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (!rd.err && fence_id != 0) set_fence_seq_locked(d, fence_id, d->submit_seq);
 
         PFN_vkQueueSubmit fn_submit = d->fn.vkQueueSubmit;
+        int did_sub = (!rd.err && q && fn_submit);
+        if (did_sub) uvk_retire_submit_begin(&d->retire, q_idx);
         vk_unlock_dev(d);
-        VkResult vr = (!rd.err && q && fn_submit)
-            ? fn_submit(q, sub_cnt, subs, fence)
-            : VK_ERROR_UNKNOWN;
+        VkResult vr = did_sub ? fn_submit(q, sub_cnt, subs, fence) : VK_ERROR_UNKNOWN;
+        vk_lock_dev(d);
+        vk_release_submit_refs_locked(d, &srefs, did_sub ? q_idx : UVK_REF_Q_NONE, did_sub && vr == VK_SUCCESS);
+        vk_unlock_dev(d);
         vk_put_dev_ref_scoped(d);
+        uvk_submit_refs_free(&srefs);
 
         for (uint32_t i = 0; i < sub_cnt; i++) {
             free(wsems[i]);
@@ -5469,7 +5552,17 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             fflush(stderr);
         }
 
-        int dup_fd = (send_fd >= 0) ? dup(send_fd) : -1;
+        int dup_fd = -1;
+        if (send_fd >= 0) {
+            dup_fd = dup(send_fd);
+            if (dup_fd < 0) {
+                (void)tab_take(&d->mems, mid);
+                destroy_mem_rec_locked(d, mr);
+                memset(&rep, 0, sizeof(rep));
+                rep.vk_res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                VK_DONE_REP(&rep, sizeof(rep));
+            }
+        }
         vk_unlock_dev(d);
         vk_put_dev_ref_scoped(d);
         ugpu_host_reply(r, 0, &rep, sizeof(rep), dup_fd >= 0 ? &dup_fd : NULL, dup_fd >= 0 ? 1 : 0);
@@ -5489,7 +5582,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_FLUSH_MEMORY: {
         uvk_mem_ranges_req_t req;
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) != 0 || req.num_ranges > 4096) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_mem_range_t *rng = req.num_ranges ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)req.num_ranges * sizeof(uvk_mem_range_t)) : NULL;
+        const uvk_mem_range_t *rng = req.num_ranges ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, req.num_ranges) : NULL;
         VkResult vr = (rng || req.num_ranges == 0) ? sync_g2h_locked(d, rng, req.num_ranges) : VK_ERROR_UNKNOWN;
         VK_DONE_RES(vr);
     }
@@ -5497,7 +5590,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_INVALIDATE_MEMORY: {
         uvk_mem_ranges_req_t req;
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) != 0 || req.num_ranges > 4096) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_mem_range_t *rng = req.num_ranges ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)req.num_ranges * sizeof(uvk_mem_range_t)) : NULL;
+        const uvk_mem_range_t *rng = req.num_ranges ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, req.num_ranges) : NULL;
         VkResult vr = (rng || req.num_ranges == 0) ? sync_h2g_locked(d, rng, req.num_ranges, 1, 0ULL) : VK_ERROR_UNKNOWN;
         VK_DONE_RES(vr);
     }
@@ -5511,7 +5604,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             VkFence f = VK_NULL_HANDLE;
             rep.vk_res = d->fn.vkCreateFence(d->dev, &ci, NULL, &f);
             if (rep.vk_res == VK_SUCCESS) {
-                rep.obj_id = tab_add(&d->fences, (uint64_t)f);
+                rep.obj_id = uvk_reftab_add(&d->fences, (uint64_t)f, 0ULL);
                 if (!rep.obj_id) {
                     if (d->fn.vkDestroyFence) d->fn.vkDestroyFence(d->dev, f, NULL);
                     rep.vk_res = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5525,8 +5618,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uvk_dev_obj_req_t req;
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) == 0) {
             if (req.obj_id > 0U && req.obj_id < d->fence_seq_cap) d->fence_seqs[req.obj_id] = 0ULL;
-            VkFence f = (VkFence)tab_take(&d->fences, req.obj_id);
-            if (f) d->fn.vkDestroyFence(d->dev, f, NULL);
+            uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_reftab_destroy_fence(&d->fences, req.obj_id, &dt);
         }
         VK_DONE_EMPTY();
     }
@@ -5534,19 +5626,13 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_RESET_FENCES: {
         (void)uvk_rd_u32(&rd);
         uint32_t cnt = uvk_rd_u32(&rd);
-        if (rd.err || cnt == 0U || cnt > 256U || !d->fn.vkResetFences) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        VkFence fs[256];
+        if (rd.err || cnt == 0U || cnt > 256U) VK_DONE_RES(VK_ERROR_UNKNOWN);
         uint32_t fids[256];
-        for (uint32_t i = 0; i < cnt; i++) {
-            fids[i] = uvk_rd_u32(&rd);
-            fs[i] = (VkFence)tab_get(&d->fences, fids[i]);
-            if (!fs[i]) rd.err = 1;
-        }
+        for (uint32_t i = 0; i < cnt; i++) fids[i] = uvk_rd_u32(&rd);
         if (rd.err) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        for (uint32_t i = 0; i < cnt; i++) {
-            if (fids[i] < d->fence_seq_cap) d->fence_seqs[fids[i]] = 0ULL;
-        }
-        VkResult vr = d->fn.vkResetFences(d->dev, cnt, fs);
+        uvk_ref_dtors_t dt = vk_ref_dtors(d);
+        VkResult vr = uvk_reftab_reset_fences(&d->fences, fids, cnt, d->fn.vkResetFences, &dt);
+        if (vr == VK_SUCCESS) for (uint32_t i = 0; i < cnt; i++) if (fids[i] < d->fence_seq_cap) d->fence_seqs[fids[i]] = 0ULL;
         VK_DONE_RES(vr);
     }
 
@@ -5555,10 +5641,11 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uint32_t fid = uvk_rd_u32(&rd);
         uint32_t sync_cnt = (rd.pos + 4 <= rd.len) ? uvk_rd_u32(&rd) : 0;
         if (rd.err || sync_cnt > 4096U) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_mem_range_t *srng = sync_cnt ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)sync_cnt * sizeof(uvk_mem_range_t)) : NULL;
+        const uvk_mem_range_t *srng = sync_cnt ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, sync_cnt) : NULL;
         if (rd.err) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        VkFence f = (VkFence)tab_get(&d->fences, fid);
+        VkFence f = (VkFence)uvk_reftab_get(&d->fences, fid);
         VkResult vr = (f && d->fn.vkGetFenceStatus) ? d->fn.vkGetFenceStatus(d->dev, f) : VK_ERROR_DEVICE_LOST;
+        if (vr == VK_SUCCESS) { uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_reftab_note_fence_signaled(&d->fences, fid, &dt); }
         if (vr == VK_SUCCESS && srng && sync_cnt > 0)
             (void)sync_h2g_locked(d, srng, sync_cnt, 0, get_fence_seq_locked(d, fid));
         VK_DONE_RES(vr);
@@ -5575,34 +5662,34 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uint32_t fids[256];
         for (uint32_t i = 0; i < cnt; i++) {
             fids[i] = uvk_rd_u32(&rd);
-            fs[i] = (VkFence)tab_get(&d->fences, fids[i]);
+            fs[i] = (VkFence)uvk_reftab_acquire(&d->fences, fids[i], NULL);
             if (!fs[i]) rd.err = 1;
         }
-        const uvk_mem_range_t *srng = sync_cnt ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)sync_cnt * sizeof(uvk_mem_range_t)) : NULL;
-        if (rd.err) VK_DONE_RES(VK_ERROR_UNKNOWN);
+        const uvk_mem_range_t *srng = sync_cnt ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, sync_cnt) : NULL;
+        if (rd.err) {
+            for (uint32_t i = 0; i < cnt; i++) if (fs[i]) vk_release_fence_locked(d, fids[i]);
+            VK_DONE_RES(VK_ERROR_UNKNOWN);
+        }
 
         VkDevice vkdev = d->dev;
         PFN_vkWaitForFences fn = d->fn.vkWaitForFences;
         vk_unlock_dev(d);
-        VkResult vr = fn(vkdev, cnt, fs, wait_all ? VK_TRUE : VK_FALSE, timeout);
-        if (vr == VK_SUCCESS && srng && sync_cnt > 0) {
-            vk_lock_dev(d);
-            uint64_t cseq = 0ULL;
-            if (wait_all || cnt == 1) {
-                for (uint32_t i = 0; i < cnt; i++) {
-                    uint64_t s = get_fence_seq_locked(d, fids[i]);
-                    if (s > cseq) cseq = s;
-                }
+        VkResult vr = uvk_wait_fences_sliced(r, fn, vkdev, cnt, fs, wait_all ? VK_TRUE : VK_FALSE,
+                                             timeout, &d->destroying, &g_ugpu_host_stop);
+        vk_lock_dev(d);
+        uint64_t cseq = 0ULL;
+        if (vr == VK_SUCCESS && (wait_all || cnt == 1)) {
+            uvk_ref_dtors_t dt = vk_ref_dtors(d);
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint64_t s = get_fence_seq_locked(d, fids[i]);
+                if (s > cseq) cseq = s;
+                uvk_reftab_note_fence_signaled(&d->fences, fids[i], &dt);
             }
+        }
+        for (uint32_t i = 0; i < cnt; i++) vk_release_fence_locked(d, fids[i]);
+        if (vr == VK_SUCCESS && srng && sync_cnt > 0)
             (void)sync_h2g_locked(d, srng, sync_cnt, 0, cseq);
-            vk_unlock_dev(d);
-        }
-        vk_put_dev_ref_scoped(d);
-        if (pkt_flags & UGPU_FLAG_SYNC) {
-            int32_t _vr = (int32_t)vr;
-            ugpu_host_reply(r, 0, &_vr, 4, NULL, 0);
-        }
-        return 0;
+        VK_DONE_RES(vr);
     }
 
     case UGPU_OP_VK_CREATE_SEMAPHORE: {
@@ -5625,7 +5712,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             VkSemaphore s = VK_NULL_HANDLE;
             rep.vk_res = d->fn.vkCreateSemaphore(d->dev, &ci, NULL, &s);
             if (rep.vk_res == VK_SUCCESS) {
-                rep.obj_id = tab_add(&d->sems, (uint64_t)s);
+                rep.obj_id = uvk_reftab_add(&d->sems, (uint64_t)s, 0ULL);
                 if (!rep.obj_id) {
                     if (d->fn.vkDestroySemaphore) d->fn.vkDestroySemaphore(d->dev, s, NULL);
                     rep.vk_res = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5640,8 +5727,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) == 0) {
             if (req.obj_id && req.obj_id < d->sem_meta_cap)
                 d->sem_metas[req.obj_id] = (uvk_sem_meta_t){ 0ULL, 0ULL };
-            VkSemaphore s = (VkSemaphore)tab_take(&d->sems, req.obj_id);
-            if (s) d->fn.vkDestroySemaphore(d->dev, s, NULL);
+            uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_reftab_destroy_sem(&d->sems, req.obj_id, &dt);
         }
         VK_DONE_EMPTY();
     }
@@ -5652,8 +5738,8 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) == 0) {
             uint32_t sync_cnt = (rd.pos + 4 <= rd.len) ? uvk_rd_u32(&rd) : 0;
             const uvk_mem_range_t *srng = (sync_cnt && sync_cnt <= 4096U)
-                ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)sync_cnt * sizeof(uvk_mem_range_t)) : NULL;
-            VkSemaphore s = (VkSemaphore)tab_get(&d->sems, req.obj_id);
+                ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, sync_cnt) : NULL;
+            VkSemaphore s = (VkSemaphore)uvk_reftab_get(&d->sems, req.obj_id);
             if (!rd.err && sync_cnt <= 4096U && s && d->fn.vkGetSemaphoreCounterValue) {
                 rep.vk_res = d->fn.vkGetSemaphoreCounterValue(d->dev, s, &rep.value);
                 if (rep.vk_res == VK_SUCCESS && srng && sync_cnt > 0) {
@@ -5677,12 +5763,15 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uint64_t vals[256];
         for (uint32_t i = 0; i < cnt; i++) {
             sids[i] = uvk_rd_u32(&rd);
-            sems[i] = (VkSemaphore)tab_get(&d->sems, sids[i]);
+            sems[i] = (VkSemaphore)uvk_reftab_acquire(&d->sems, sids[i], NULL);
             if (!sems[i]) rd.err = 1;
         }
         uvk_rd_bytes(&rd, vals, (size_t)cnt * sizeof(uint64_t));
-        const uvk_mem_range_t *srng = sync_cnt ? (const uvk_mem_range_t *)uvk_rd_ptr(&rd, (size_t)sync_cnt * sizeof(uvk_mem_range_t)) : NULL;
-        if (rd.err || !d->fn.vkWaitSemaphores) VK_DONE_RES(VK_ERROR_UNKNOWN);
+        const uvk_mem_range_t *srng = sync_cnt ? UVK_RD_ARR(&rd, ap, uvk_mem_range_t, sync_cnt) : NULL;
+        if (rd.err || !d->fn.vkWaitSemaphores) {
+            for (uint32_t i = 0; i < cnt; i++) if (sems[i]) vk_release_sem_locked(d, sids[i]);
+            VK_DONE_RES(VK_ERROR_UNKNOWN);
+        }
 
         VkSemaphoreWaitInfo wi = {0};
         wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -5694,18 +5783,19 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         VkDevice vkdev = d->dev;
         PFN_vkWaitSemaphores fn = d->fn.vkWaitSemaphores;
         vk_unlock_dev(d);
-        VkResult vr = fn(vkdev, &wi, timeout);
+        VkResult vr = uvk_wait_semaphores_sliced(r, fn, vkdev, &wi, timeout,
+                                                 &d->destroying, &g_ugpu_host_stop);
         vk_lock_dev(d);
-        if (vr == VK_SUCCESS && srng && sync_cnt > 0) {
-            uint64_t cseq = 0ULL;
-            if (!(flags & VK_SEMAPHORE_WAIT_ANY_BIT) || cnt == 1) {
-                for (uint32_t i = 0; i < cnt; i++) {
-                    uint64_t s = get_sem_completed_seq_locked(d, sids[i], vals[i]);
-                    if (s > cseq) cseq = s;
-                }
+        uint64_t cseq = 0ULL;
+        if (vr == VK_SUCCESS && srng && sync_cnt > 0 && (!(flags & VK_SEMAPHORE_WAIT_ANY_BIT) || cnt == 1)) {
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint64_t s = get_sem_completed_seq_locked(d, sids[i], vals[i]);
+                if (s > cseq) cseq = s;
             }
-            (void)sync_h2g_locked(d, srng, sync_cnt, 0, cseq);
         }
+        for (uint32_t i = 0; i < cnt; i++) vk_release_sem_locked(d, sids[i]);
+        if (vr == VK_SUCCESS && srng && sync_cnt > 0)
+            (void)sync_h2g_locked(d, srng, sync_cnt, 0, cseq);
         VK_DONE_RES(vr);
     }
 
@@ -5713,7 +5803,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         (void)uvk_rd_u32(&rd);
         uint32_t sid = uvk_rd_u32(&rd);
         uint64_t val = uvk_rd_u64(&rd);
-        VkSemaphore s = (VkSemaphore)tab_get(&d->sems, sid);
+        VkSemaphore s = (VkSemaphore)uvk_reftab_get(&d->sems, sid);
         VkResult vr = VK_ERROR_DEVICE_LOST;
         if (!rd.err && s && d->fn.vkSignalSemaphore) {
             VkSemaphoreSignalInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, NULL, s, val };
@@ -5787,7 +5877,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             req.size > 0ULL && req.qf_count <= UGPU_VK_MAX_QUEUES &&
             !(req.sharing_mode == (uint32_t)VK_SHARING_MODE_CONCURRENT && req.qf_count < 2U) &&
             d->fn.vkCreateBuffer) {
-            const uint32_t *qfs = req.qf_count ? (const uint32_t *)uvk_rd_ptr(&rd, (size_t)req.qf_count * 4U) : NULL;
+            const uint32_t *qfs = req.qf_count ? UVK_RD_ARR(&rd, ap, uint32_t, req.qf_count) : NULL;
             if (!rd.err) {
                 VkBufferCreateInfo ci = {0};
                 ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -5873,7 +5963,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         (void)uvk_rd_u32(&rd);
         uint32_t cnt = uvk_rd_u32(&rd);
         if (rd.err || cnt == 0U || cnt > 256U || !d->fn.vkBindBufferMemory) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_bind_mem_item_t *items = (const uvk_bind_mem_item_t *)uvk_rd_ptr(&rd, (size_t)cnt * sizeof(*items));
+        const uvk_bind_mem_item_t *items = UVK_RD_ARR(&rd, ap, uvk_bind_mem_item_t, cnt);
         if (rd.err || !items) VK_DONE_RES(VK_ERROR_UNKNOWN);
         VkResult vr = VK_SUCCESS;
         for (uint32_t i = 0; i < cnt && vr == VK_SUCCESS; i++) {
@@ -5954,7 +6044,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             while (md > 1U) { md >>= 1U; max_mips++; }
             if (req.mip_levels > max_mips) rd.err = 1;
             const uint32_t *qfs = (!rd.err && req.qf_count)
-                ? (const uint32_t *)uvk_rd_ptr(&rd, (size_t)req.qf_count * 4U) : NULL;
+                ? UVK_RD_ARR(&rd, ap, uint32_t, req.qf_count) : NULL;
             if (!rd.err && qfs) {
                 for (uint32_t qi = 0; qi < req.qf_count; qi++) {
                     if (qfs[qi] >= g_vk.num_qfs) { rd.err = 1; break; }
@@ -5976,7 +6066,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                     if (fc > 64U) {
                         rd.err = 1;
                     } else if (fc > 0U) {
-                        const VkFormat *fmts = (const VkFormat *)uvk_rd_ptr(&rd, (size_t)fc * sizeof(VkFormat));
+                        const VkFormat *fmts = UVK_RD_ARR(&rd, ap, VkFormat, fc);
                         if (fmts) {
                             for (uint32_t fi = 0; fi < fc; fi++) {
                                 if (!uvk_fmt_is_valid(fmts[fi])) { rd.err = 1; break; }
@@ -6126,7 +6216,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         (void)uvk_rd_u32(&rd);
         uint32_t cnt = uvk_rd_u32(&rd);
         if (rd.err || cnt == 0U || cnt > 256U || !d->fn.vkBindImageMemory) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        const uvk_bind_mem_item_t *items = (const uvk_bind_mem_item_t *)uvk_rd_ptr(&rd, (size_t)cnt * sizeof(*items));
+        const uvk_bind_mem_item_t *items = UVK_RD_ARR(&rd, ap, uvk_bind_mem_item_t, cnt);
         if (rd.err || !items) VK_DONE_RES(VK_ERROR_UNKNOWN);
         VkResult vr = VK_SUCCESS;
         for (uint32_t i = 0; i < cnt && vr == VK_SUCCESS; i++) {
@@ -6343,7 +6433,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         (void)uvk_rd_u32(&rd); /* pad */
         uvk_id_rep_t rep = { VK_ERROR_UNKNOWN, 0 };
         if (!rd.err && csz >= 4U && csz <= (16U << 20) && (csz & 3U) == 0U && d->fn.vkCreateShaderModule) {
-            const uint32_t *code = (const uint32_t *)uvk_rd_ptr(&rd, csz);
+            const uint32_t *code = (const uint32_t *)UVK_RD_BYTES_ALIGNED(&rd, ap, csz, _Alignof(uint32_t));
             if (!rd.err && code) {
                 uint32_t out_sz = 0;
                 uint32_t *patched = vk_patch_spirv_for_host(code, csz, &out_sz);
@@ -6524,7 +6614,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 plm.set_dsls[i] = dm;
             }
         }
-        const VkPushConstantRange *pcr = pc ? (const VkPushConstantRange *)uvk_rd_ptr(&rd, (size_t)pc * sizeof(VkPushConstantRange)) : NULL;
+        const VkPushConstantRange *pcr = pc ? UVK_RD_ARR(&rd, ap, VkPushConstantRange, pc) : NULL;
         if (!rd.err && pcr) {
             for (uint32_t i = 0; i < pc; i++) {
                 if (pcr[i].stageFlags == 0U || pcr[i].size == 0U ||
@@ -6574,7 +6664,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         (void)uvk_rd_u32(&rd);
         uvk_id_rep_t rep = { VK_ERROR_UNKNOWN, 0 };
         if (!rd.err && dsz <= (16U << 20) && d->fn.vkCreatePipelineCache) {
-            const void *data = dsz ? uvk_rd_ptr(&rd, dsz) : NULL;
+            const void *data = dsz ? UVK_RD_BYTES_ALIGNED(&rd, ap, dsz, 8U) : NULL;
             if (!rd.err) {
                 VkPipelineCacheCreateInfo ci = {0};
                 ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -6739,7 +6829,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 subs[i].pPreserveAttachments = pr_r[i];
             }
         }
-        const VkSubpassDependency *deps = (!rd.err && dc) ? (const VkSubpassDependency *)uvk_rd_ptr(&rd, (size_t)dc * sizeof(VkSubpassDependency)) : NULL;
+        const VkSubpassDependency *deps = (!rd.err && dc) ? UVK_RD_ARR(&rd, ap, VkSubpassDependency, dc) : NULL;
         if (!rd.err && deps) {
             for (uint32_t i = 0; i < dc; i++) {
                 if ((deps[i].srcSubpass != VK_SUBPASS_EXTERNAL && deps[i].srcSubpass >= sc) ||
@@ -6965,7 +7055,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 rd.err = 1;
             }
         }
-        const uint32_t *cmasks = (!rd.err && cmc) ? (const uint32_t *)uvk_rd_ptr(&rd, (size_t)cmc * 4U) : NULL;
+        const uint32_t *cmasks = (!rd.err && cmc) ? UVK_RD_ARR(&rd, ap, uint32_t, cmc) : NULL;
 
         if (!rd.err) {
             uvk_rp_meta_t rpm;
@@ -7069,7 +7159,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                         vfc == 0U || vfc > 64U) {
                         rd.err = 1;
                     } else {
-                        fai[i].pViewFormats = (const VkFormat *)uvk_rd_ptr(&rd, (size_t)vfc * sizeof(VkFormat));
+                        fai[i].pViewFormats = UVK_RD_ARR(&rd, ap, VkFormat, vfc);
                     }
                 }
                 has_fac = 1;
@@ -7155,9 +7245,9 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 rd.err = 1;
             } else {
                 if (vi.vertexBindingDescriptionCount)
-                    vi.pVertexBindingDescriptions = (const VkVertexInputBindingDescription *)uvk_rd_ptr(&rd, (size_t)vi.vertexBindingDescriptionCount * sizeof(VkVertexInputBindingDescription));
+                    vi.pVertexBindingDescriptions = UVK_RD_ARR(&rd, ap, VkVertexInputBindingDescription, vi.vertexBindingDescriptionCount);
                 if (vi.vertexAttributeDescriptionCount) {
-                    vi.pVertexAttributeDescriptions = (const VkVertexInputAttributeDescription *)uvk_rd_ptr(&rd, (size_t)vi.vertexAttributeDescriptionCount * sizeof(VkVertexInputAttributeDescription));
+                    vi.pVertexAttributeDescriptions = UVK_RD_ARR(&rd, ap, VkVertexInputAttributeDescription, vi.vertexAttributeDescriptionCount);
                     if (g_vk.shim_a2r10_vtx_mask && vi.pVertexAttributeDescriptions) {
                         int need_remap = 0;
                         for (uint32_t ai = 0; ai < vi.vertexAttributeDescriptionCount; ai++) {
@@ -7190,7 +7280,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 } else if (div_cnt > 0U) {
                     vi_div.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
                     vi_div.vertexBindingDivisorCount = div_cnt;
-                    vi_div.pVertexBindingDivisors = (const VkVertexInputBindingDivisorDescriptionEXT *)uvk_rd_ptr(&rd, (size_t)div_cnt * sizeof(VkVertexInputBindingDivisorDescriptionEXT));
+                    vi_div.pVertexBindingDivisors = UVK_RD_ARR(&rd, ap, VkVertexInputBindingDivisorDescriptionEXT, div_cnt);
                     if (host_supports_ext("VK_EXT_vertex_attribute_divisor")) {
                         vi.pNext = &vi_div;
                     }
@@ -7266,9 +7356,9 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
                 rd.err = 1;
             } else {
                 if (has_v && vp.viewportCount)
-                    vp.pViewports = (const VkViewport *)uvk_rd_ptr(&rd, (size_t)vp.viewportCount * sizeof(VkViewport));
+                    vp.pViewports = UVK_RD_ARR(&rd, ap, VkViewport, vp.viewportCount);
                 if (has_s && vp.scissorCount)
-                    vp.pScissors = (const VkRect2D *)uvk_rd_ptr(&rd, (size_t)vp.scissorCount * sizeof(VkRect2D));
+                    vp.pScissors = UVK_RD_ARR(&rd, ap, VkRect2D, vp.scissorCount);
             }
         }
         VkPipelineRasterizationProvokingVertexStateCreateInfoEXT rs_pv = {0};
@@ -7355,7 +7445,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             if (rd.err || cb.attachmentCount > 32U) {
                 rd.err = 1;
             } else if (cb.attachmentCount) {
-                cb.pAttachments = (const VkPipelineColorBlendAttachmentState *)uvk_rd_ptr(&rd, (size_t)cb.attachmentCount * sizeof(VkPipelineColorBlendAttachmentState));
+                cb.pAttachments = UVK_RD_ARR(&rd, ap, VkPipelineColorBlendAttachmentState, cb.attachmentCount);
             }
         }
         if (!rd.err && (pmask & (1U << 8))) {
@@ -7364,7 +7454,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             if (rd.err || dyn.dynamicStateCount > 64U) {
                 rd.err = 1;
             } else if (dyn.dynamicStateCount) {
-                dyn.pDynamicStates = (const VkDynamicState *)uvk_rd_ptr(&rd, (size_t)dyn.dynamicStateCount * sizeof(VkDynamicState));
+                dyn.pDynamicStates = UVK_RD_ARR(&rd, ap, VkDynamicState, dyn.dynamicStateCount);
             }
         }
 
@@ -7669,7 +7759,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uint32_t fl = uvk_rd_u32(&rd), max_sets = uvk_rd_u32(&rd), psc = uvk_rd_u32(&rd);
         uvk_id_rep_t rep = { VK_ERROR_UNKNOWN, 0 };
         if (!rd.err && max_sets > 0U && max_sets <= (1U << 20) && psc <= 256U && d->fn.vkCreateDescriptorPool) {
-            const VkDescriptorPoolSize *ps = psc ? (const VkDescriptorPoolSize *)uvk_rd_ptr(&rd, (size_t)psc * sizeof(VkDescriptorPoolSize)) : NULL;
+            const VkDescriptorPoolSize *ps = psc ? UVK_RD_ARR(&rd, ap, VkDescriptorPoolSize, psc) : NULL;
             if (!rd.err && ps) {
                 for (uint32_t i = 0; i < psc; i++) {
                     if (uvk_desc_type_kind(ps[i].type) == 0U ||
@@ -8105,7 +8195,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             VkCommandPool cp = VK_NULL_HANDLE;
             rep.vk_res = d->fn.vkCreateCommandPool(d->dev, &ci, NULL, &cp);
             if (rep.vk_res == VK_SUCCESS) {
-                rep.obj_id = tab_add(&d->cmd_pools, (uint64_t)cp);
+                rep.obj_id = uvk_reftab_add(&d->cmd_pools, (uint64_t)cp, 0ULL);
                 if (!rep.obj_id) {
                     if (d->fn.vkDestroyCommandPool) d->fn.vkDestroyCommandPool(d->dev, cp, NULL);
                     rep.vk_res = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -8120,8 +8210,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) == 0) {
             cb_free_pool_locked(d, req.obj_id);
             if (d->bcn) uvk_bcn_release_cmd_pool(d->bcn, req.obj_id);
-            VkCommandPool cp = (VkCommandPool)tab_take(&d->cmd_pools, req.obj_id);
-            if (cp) d->fn.vkDestroyCommandPool(d->dev, cp, NULL);
+            uvk_ref_dtors_t dt = vk_ref_dtors(d); uvk_reftab_destroy_pool(&d->cmd_pools, req.obj_id, &dt);
         }
         VK_DONE_EMPTY();
     }
@@ -8129,8 +8218,9 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_RESET_CMD_POOL: {
         (void)uvk_rd_u32(&rd);
         uint32_t cpid = uvk_rd_u32(&rd), fl = uvk_rd_u32(&rd);
-        VkCommandPool cp = (VkCommandPool)tab_get(&d->cmd_pools, cpid);
-        if (rd.err || !cp || !d->fn.vkResetCommandPool) VK_DONE_RES(VK_ERROR_UNKNOWN);
+        VkCommandPool cp = (VkCommandPool)uvk_reftab_get(&d->cmd_pools, cpid);
+        if (rd.err || !cp || uvk_reftab_in_flight(&d->cmd_pools, cpid) != 0U || !d->fn.vkResetCommandPool)
+            VK_DONE_RES(VK_ERROR_UNKNOWN);
         cb_meta_clear_pool_locked(d, cpid);
         if (d->bcn) uvk_bcn_release_cmd_pool(d->bcn, cpid);
         VkResult vr = d->fn.vkResetCommandPool(d->dev, cp, fl);
@@ -8142,7 +8232,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uint32_t cpid = uvk_rd_u32(&rd), lvl = uvk_rd_u32(&rd), cnt = uvk_rd_u32(&rd);
         uvk_wr_t wr;
         uvk_wr_init(&wr, (cnt > 0U && cnt <= 256U) ? (8U + (size_t)cnt * 4U) : 16U);
-        VkCommandPool cp = (VkCommandPool)tab_get(&d->cmd_pools, cpid);
+        VkCommandPool cp = (VkCommandPool)uvk_reftab_get(&d->cmd_pools, cpid);
         if (rd.err || !cp || cnt == 0U || cnt > 256U || !d->fn.vkAllocateCommandBuffers ||
             (lvl != (uint32_t)VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
              lvl != (uint32_t)VK_COMMAND_BUFFER_LEVEL_SECONDARY)) {
@@ -8159,12 +8249,8 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             if (vr == VK_SUCCESS) {
                 uvk_wr_u32(&wr, cnt);
                 for (uint32_t i = 0; i < cnt; i++) {
-                    uint32_t cid = tab_add(&d->cmd_bufs, (uint64_t)(uintptr_t)cbs[i]);
+                    uint32_t cid = uvk_reftab_add(&d->cmd_bufs, (uint64_t)(uintptr_t)cbs[i], (uint64_t)cpid);
                     if (cid) {
-                        while (cid >= d->cb_pool_ids.cap) {
-                            if (tab_add(&d->cb_pool_ids, 1ULL) == 0U) break;
-                        }
-                        if (cid < d->cb_pool_ids.cap) d->cb_pool_ids.items[cid] = (uint64_t)cpid;
                         (void)set_cb_level_locked(d, cid,
                             (lvl == (uint32_t)VK_COMMAND_BUFFER_LEVEL_SECONDARY) ? 2U : 1U);
                     }
@@ -8191,25 +8277,20 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_FREE_CMD_BUFS: {
         (void)uvk_rd_u32(&rd);
         uint32_t cpid = uvk_rd_u32(&rd), cnt = uvk_rd_u32(&rd);
-        VkCommandPool cp = (VkCommandPool)tab_get(&d->cmd_pools, cpid);
+        VkCommandPool cp = (VkCommandPool)uvk_reftab_get(&d->cmd_pools, cpid);
         if (!rd.err && cp && cnt > 0U && cnt <= 256U && d->fn.vkFreeCommandBuffers) {
             uint32_t cids[256];
             for (uint32_t i = 0; i < cnt; i++) cids[i] = uvk_rd_u32(&rd);
             if (!rd.err) {
-                VkCommandBuffer cbs[256];
-                uint32_t n = 0;
+                uvk_ref_dtors_t dt = vk_ref_dtors(d);
                 for (uint32_t i = 0; i < cnt; i++) {
                     uint32_t cid = cids[i];
-                    if (cid == 0U || cid >= d->cb_pool_ids.cap || d->cb_pool_ids.items[cid] != (uint64_t)cpid)
-                        continue;
+                    if (uvk_reftab_get_aux(&d->cmd_bufs, cid) != (uint64_t)cpid) continue;
                     cb_meta_clear_locked(d, cid);
                     if (d->bcn) uvk_bcn_release_cb(d->bcn, cid);
-                    VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)tab_take(&d->cmd_bufs, cid);
-                    d->cb_pool_ids.items[cid] = 0;
                     if (cid < d->cb_level_cap) d->cb_levels[cid] = 0;
-                    if (cb) cbs[n++] = cb;
+                    uvk_reftab_free_cb(&d->cmd_bufs, cid, &dt);
                 }
-                if (n > 0U) d->fn.vkFreeCommandBuffers(d->dev, cp, n, cbs);
             }
         }
         VK_DONE_EMPTY();
@@ -8218,8 +8299,9 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_RESET_CMD_BUF: {
         (void)uvk_rd_u32(&rd);
         uint32_t cbid = uvk_rd_u32(&rd), fl = uvk_rd_u32(&rd);
-        VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)tab_get(&d->cmd_bufs, cbid);
-        if (rd.err || !cb || !d->fn.vkResetCommandBuffer) VK_DONE_RES(VK_ERROR_UNKNOWN);
+        VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)uvk_reftab_get(&d->cmd_bufs, cbid);
+        if (rd.err || !cb || uvk_reftab_in_flight(&d->cmd_bufs, cbid) != 0U || !d->fn.vkResetCommandBuffer)
+            VK_DONE_RES(VK_ERROR_UNKNOWN);
         cb_meta_clear_locked(d, cbid);
         if (d->bcn) uvk_bcn_release_cb(d->bcn, cbid);
         VkResult vr = d->fn.vkResetCommandBuffer(cb, fl);
@@ -8229,16 +8311,17 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
     case UGPU_OP_VK_RECORD_CMD_BUF: {
         uvk_record_hdr_t rh;
         if (uvk_rd_bytes(&rd, &rh, sizeof(rh)) != 0) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)tab_get(&d->cmd_bufs, rh.cb_id);
+        VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)uvk_reftab_get(&d->cmd_bufs, rh.cb_id);
         uint8_t cb_lvl = get_cb_level_locked(d, rh.cb_id);
-        if (!cb || (cb_lvl != 1U && cb_lvl != 2U) ||
+        if (!cb || uvk_reftab_in_flight(&d->cmd_bufs, rh.cb_id) != 0U ||
+            (cb_lvl != 1U && cb_lvl != 2U) ||
             !d->fn.vkBeginCommandBuffer || !d->fn.vkEndCommandBuffer) {
             VK_DONE_RES(VK_ERROR_UNKNOWN);
         }
         int is_secondary = (cb_lvl == 2U);
         if (is_secondary && !rh.has_inherit) VK_DONE_RES(VK_ERROR_UNKNOWN);
         if (d->bcn) uvk_bcn_release_cb(d->bcn, rh.cb_id);
-        uint32_t cpid = (uint32_t)tab_get(&d->cb_pool_ids, rh.cb_id);
+        uint32_t cpid = (uint32_t)uvk_reftab_get_aux(&d->cmd_bufs, rh.cb_id);
 
         VkCommandBufferInheritanceInfo inh = {0};
         inh.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
@@ -8282,7 +8365,7 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         VkResult vr = d->fn.vkBeginCommandBuffer(cb, &bi);
         if (vr == VK_SUCCESS) {
             vr = replay_cmd_stream_locked(d, cb, rh.cb_id, cpid, is_secondary, init_in_rp,
-                                          init_rpm, rh.inh_subpass, &rd);
+                                          init_rpm, rh.inh_subpass, &rd, ap);
             if (vr == VK_SUCCESS) {
                 vr = d->fn.vkEndCommandBuffer(cb);
                 if (vr == VK_SUCCESS) {
@@ -8531,6 +8614,18 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) == 0) {
             uvk_swapchain_rec_t *sc = (uvk_swapchain_rec_t *)(uintptr_t)tab_take(&d->swapchains, req.obj_id);
             if (sc) {
+                pthread_mutex_lock(&sc->copy_mtx);
+                sc->destroying = 1;
+                pthread_cond_broadcast(&sc->copy_cv);
+                pthread_mutex_unlock(&sc->copy_mtx);
+                vk_unlock_dev(d);
+                pthread_mutex_lock(&sc->copy_mtx);
+                while (sc->refcnt > 0U) pthread_cond_wait(&sc->copy_cv, &sc->copy_mtx);
+                int join_thr = sc->copy_started;
+                if (join_thr) { sc->copy_stop = 1; pthread_cond_broadcast(&sc->copy_cv); }
+                pthread_mutex_unlock(&sc->copy_mtx);
+                if (join_thr) { pthread_join(sc->copy_thr, NULL); sc->copy_started = 0; }
+                vk_lock_dev(d);
                 if (d->fn.vkDeviceWaitIdle) d->fn.vkDeviceWaitIdle(d->dev);
                 destroy_swapchain_rec_locked(d, sc);
             }
@@ -8543,7 +8638,8 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         if (uvk_rd_bytes(&rd, &req, sizeof(req)) != 0 || req.num_wait_sems > 64) {
             VK_DONE_RES(VK_ERROR_UNKNOWN);
         }
-        VkQueue q = find_queue_locked(d, req.queue_id);
+        int8_t q_idx = find_queue_idx_locked(d, req.queue_id);
+        VkQueue q = (q_idx >= 0) ? d->queues[q_idx] : VK_NULL_HANDLE;
         uvk_swapchain_rec_t *sc = (uvk_swapchain_rec_t *)(uintptr_t)tab_get(&d->swapchains, req.swapchain_id);
         if (!q || !sc || req.image_index >= sc->image_count) {
             if (sc && req.image_index < sc->image_count &&
@@ -8556,13 +8652,16 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         uvk_swap_slot_t *sl = &sc->slots[req.image_index];
 
         VkSemaphore wsems[64];
+        uint32_t wsem_ids[64];
         VkPipelineStageFlags wstages[64];
         for (uint32_t i = 0; i < req.num_wait_sems; i++) {
-            wsems[i] = (VkSemaphore)tab_get(&d->sems, uvk_rd_u32(&rd));
+            wsem_ids[i] = uvk_rd_u32(&rd);
+            wsems[i] = (VkSemaphore)uvk_reftab_acquire(&d->sems, wsem_ids[i], NULL);
             wstages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
             if (!wsems[i]) rd.err = 1;
         }
         if (rd.err) {
+            for (uint32_t i = 0; i < req.num_wait_sems; i++) if (wsems[i]) vk_release_sem_locked(d, wsem_ids[i]);
             if ((req._pad & 2U) && sl->ready_efd >= 0) {
                 uint64_t one = 1ULL;
                 (void)write(sl->ready_efd, &one, sizeof(one));
@@ -8570,22 +8669,44 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
             VK_DONE_RES(VK_ERROR_UNKNOWN);
         }
 
+        pthread_mutex_lock(&sc->copy_mtx);
+        int sc_dead = sc->destroying;
+        if (!sc_dead) sc->refcnt++;
+        pthread_mutex_unlock(&sc->copy_mtx);
+        if (sc_dead) {
+            for (uint32_t i = 0; i < req.num_wait_sems; i++) vk_release_sem_locked(d, wsem_ids[i]);
+            if ((req._pad & 2U) && sl->ready_efd >= 0) { uint64_t one = 1ULL; (void)write(sl->ready_efd, &one, sizeof(one)); }
+            VK_DONE_RES(VK_ERROR_OUT_OF_DATE_KHR);
+        }
+
         VkDevice vkdev = d->dev;
         PFN_vkResetFences fn_reset = d->fn.vkResetFences;
         PFN_vkQueueSubmit fn_submit = d->fn.vkQueueSubmit;
         PFN_vkWaitForFences fn_wait = d->fn.vkWaitForFences;
-        /* All queue ops & DESTROY_SWAPCHAIN serialize on cmd_ring, so release d->mtx before
-         * copy_cv wait / vkQueueSubmit so control-ring vkWaitForFences runs lock-free in parallel! */
+        /* Release d->mtx first, then push sc ref cleanup (LIFO) so control-ring vkWaitForFences runs parallel */
         vk_unlock_dev(d);
+        ugpu_bus_push_cleanup(vk_swapchain_put_cb, sc);
 
-        if (sc->copy_started) {
-            /* Ensure any prior async copy on this slot completed before resetting sl->fence */
-            pthread_mutex_lock(&sc->copy_mtx);
-            while (sc->slot_inflight[req.image_index]) {
-                pthread_cond_wait(&sc->copy_cv, &sc->copy_mtx);
-            }
+        pthread_mutex_lock(&sc->copy_mtx);
+        while (sc->present_busy && !sc->destroying) pthread_cond_wait(&sc->copy_cv, &sc->copy_mtx);
+        if (sc->destroying) {
             pthread_mutex_unlock(&sc->copy_mtx);
+            if (req.num_wait_sems > 0) {
+                vk_lock_dev(d);
+                for (uint32_t i = 0; i < req.num_wait_sems; i++) vk_release_sem_locked(d, wsem_ids[i]);
+                vk_unlock_dev(d);
+            }
+            if ((req._pad & 2U) && sl->ready_efd >= 0) { uint64_t one = 1ULL; (void)write(sl->ready_efd, &one, sizeof(one)); }
+            vk_swapchain_put_scoped(sc);
+            vk_put_dev_ref_scoped(d);
+            int32_t pres_rep[2] = { (int32_t)VK_ERROR_OUT_OF_DATE_KHR, 0 };
+            if (pkt_flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, pres_rep, sizeof(pres_rep), NULL, 0);
+            return 0;
         }
+        sc->present_busy = 1;
+        while (sc->slot_inflight[req.image_index]) pthread_cond_wait(&sc->copy_cv, &sc->copy_mtx);
+        pthread_mutex_unlock(&sc->copy_mtx);
+        ugpu_bus_push_cleanup(vk_swapchain_unbusy_cb, sc);
 
         fn_reset(vkdev, 1, &sl->fence);
         VkSubmitInfo si = {0};
@@ -8597,75 +8718,80 @@ int ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t pkt_flag
         si.pCommandBuffers = &sl->copy_cb;
 
         VkResult vr = fn_submit(q, 1, &si, sl->fence);
-        int want_async = (vr == VK_SUCCESS && (req._pad & 1U) && sc->present_count > 0 &&
-                          sc->image_count >= 2 && sl->ready_efd >= 0);
+        if (req.num_wait_sems > 0) {
+            vk_lock_dev(d); uvk_ref_dtors_t dt = vk_ref_dtors(d);
+            uvk_reftab_release_sems_submitted(&d->sems, wsem_ids, req.num_wait_sems, q_idx, vr == VK_SUCCESS, &dt);
+            vk_unlock_dev(d);
+        }
+        pthread_mutex_lock(&sc->copy_mtx);
+        int want_async = (vr == VK_SUCCESS && !sc->destroying && (req._pad & 1U) &&
+                          sc->present_count > 0 && sc->image_count >= 2 && sl->ready_efd >= 0);
         if (want_async && !sc->copy_started) {
             sc->copy_stop = 0;
-            if (pthread_create(&sc->copy_thr, NULL, vk_swap_copy_thread_main, sc) == 0) {
-                sc->copy_started = 1;
-            }
+            if (pthread_create(&sc->copy_thr, NULL, vk_swap_copy_thread_main, sc) == 0) sc->copy_started = 1;
         }
         if (want_async && sc->copy_started) {
-            pthread_mutex_lock(&sc->copy_mtx);
-            while (sc->q_count >= UGPU_VK_MAX_SWAP_IMAGES) {
-                pthread_cond_wait(&sc->copy_cv, &sc->copy_mtx);
-            }
+            while (sc->q_count >= UGPU_VK_MAX_SWAP_IMAGES) pthread_cond_wait(&sc->copy_cv, &sc->copy_mtx);
             sc->slot_inflight[req.image_index] = 1;
             sc->q_idx[sc->q_tail] = req.image_index;
             sc->q_tail = (sc->q_tail + 1U) % UGPU_VK_MAX_SWAP_IMAGES;
             sc->q_count++;
+            sc->present_count++;
             pthread_cond_signal(&sc->copy_cv);
             pthread_mutex_unlock(&sc->copy_mtx);
-            sc->present_count++;
+            vk_swapchain_unbusy_scoped(sc);
+            vk_swapchain_put_scoped(sc);
             vk_put_dev_ref_scoped(d);
             int32_t pres_rep[2] = { (int32_t)vr, 1 };
-            if (pkt_flags & UGPU_FLAG_SYNC) {
-                ugpu_host_reply(r, 0, pres_rep, sizeof(pres_rep), NULL, 0);
-            }
+            if (pkt_flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, pres_rep, sizeof(pres_rep), NULL, 0);
             return 0;
         }
+        pthread_mutex_unlock(&sc->copy_mtx);
 
-        if (vr == VK_SUCCESS) {
-            vr = fn_wait(vkdev, 1, &sl->fence, VK_TRUE, 5000000000ULL);
-        }
-        if (vr == VK_SUCCESS) {
-            vk_swap_copy_slot(sc, req.image_index);
-            sc->present_count++;
-        }
-        /* Async guest callers (req._pad & 2) always wait on ready_efd; signal on fallback/error too! */
+        if (vr == VK_SUCCESS)
+            vr = uvk_wait_fences_sliced(r, fn_wait, vkdev, 1, &sl->fence, VK_TRUE, 5000000000ULL,
+                                        &d->destroying, &g_ugpu_host_stop);
+        if (vr == VK_SUCCESS) { vk_swap_copy_slot(sc, req.image_index); sc->present_count++; }
         if ((req._pad & 2U) && sl->ready_efd >= 0) {
             uint64_t one = 1ULL;
             (void)write(sl->ready_efd, &one, sizeof(one));
         }
+        vk_swapchain_unbusy_scoped(sc);
+        vk_swapchain_put_scoped(sc);
         vk_put_dev_ref_scoped(d);
         int32_t pres_rep[2] = { (int32_t)vr, 0 };
-        if (pkt_flags & UGPU_FLAG_SYNC) {
-            ugpu_host_reply(r, 0, pres_rep, sizeof(pres_rep), NULL, 0);
-        }
+        if (pkt_flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, pres_rep, sizeof(pres_rep), NULL, 0);
         return 0;
     }
 
     case UGPU_OP_VK_ACQUIRE_SIGNAL: {
         (void)uvk_rd_u32(&rd);
-        uint32_t qid = uvk_rd_u32(&rd);
-        uint32_t sem_id = uvk_rd_u32(&rd);
-        uint32_t fence_id = uvk_rd_u32(&rd);
+        uint32_t qid = uvk_rd_u32(&rd), sem_id = uvk_rd_u32(&rd), fence_id = uvk_rd_u32(&rd);
         if (rd.err) VK_DONE_RES(VK_ERROR_UNKNOWN);
-        VkQueue q = qid ? find_queue_locked(d, qid) : (d->num_queues ? d->queues[0] : VK_NULL_HANDLE);
-        VkSemaphore sem = (VkSemaphore)tab_get(&d->sems, sem_id);
-        VkFence fence = (VkFence)tab_get(&d->fences, fence_id);
-        if ((sem_id != 0U && !sem) || (fence_id != 0U && !fence)) VK_DONE_RES(VK_ERROR_UNKNOWN);
+        int8_t q_idx = qid ? find_queue_idx_locked(d, qid) : (d->num_queues ? (int8_t)0 : UVK_REF_Q_NONE);
+        VkQueue q = (q_idx >= 0) ? d->queues[q_idx] : VK_NULL_HANDLE;
+        VkSemaphore sem = sem_id ? (VkSemaphore)uvk_reftab_acquire(&d->sems, sem_id, NULL) : VK_NULL_HANDLE;
+        VkFence fence = fence_id ? (VkFence)uvk_reftab_acquire(&d->fences, fence_id, NULL) : VK_NULL_HANDLE;
+        if ((sem_id != 0U && !sem) || (fence_id != 0U && !fence)) {
+            if (sem) vk_release_sem_locked(d, sem_id);
+            if (fence) vk_release_fence_locked(d, fence_id);
+            VK_DONE_RES(VK_ERROR_UNKNOWN);
+        }
         VkResult vr = VK_SUCCESS;
-        if (q && (sem || fence) && d->fn.vkQueueSubmit) {
-            if (sem) {
-                VkSubmitInfo si = {0};
-                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                si.signalSemaphoreCount = 1;
-                si.pSignalSemaphores = &sem;
-                vr = d->fn.vkQueueSubmit(q, 1, &si, fence);
-            } else {
-                vr = d->fn.vkQueueSubmit(q, 0, NULL, fence);
-            }
+        PFN_vkQueueSubmit fn_submit = d->fn.vkQueueSubmit;
+        int did_sub = (q && (sem || fence) && fn_submit);
+        if (did_sub) {
+            d->submit_seq++;
+            if (fence_id != 0U) set_fence_seq_locked(d, fence_id, d->submit_seq);
+            uvk_retire_submit_begin(&d->retire, q_idx);
+            vk_unlock_dev(d);
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = 1, .pSignalSemaphores = &sem };
+            vr = sem ? fn_submit(q, 1, &si, fence) : fn_submit(q, 0, NULL, fence);
+            vk_lock_dev(d);
+        }
+        if (sem || fence) {
+            uvk_ref_dtors_t dt = vk_ref_dtors(d);
+            uvk_reftab_release_signal_submit(&d->fences, fence_id, &d->sems, sem_id, q_idx, did_sub, did_sub && vr == VK_SUCCESS, &dt);
         }
         VK_DONE_RES(vr);
     }

@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include "uproot_gpud.h"
+#include "host_sync_img.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -1677,7 +1678,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 err = -EINVAL;
             } else if (cnt > 0U) {
                 uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (uint64_t)(plen - 8U);
                 if ((uint64_t)cnt > avail_src / 4ULL) {
                     err = -EINVAL;
@@ -1779,16 +1780,20 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             memcpy(&shader, payload, 4);
             memcpy(&slen, payload + 4, 4);
             uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                ? (uint64_t)r->bulk_cap
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                 : (uint64_t)(plen - 8U);
             if ((int32_t)slen < 0 || (uint64_t)slen > avail_src) {
                 err = -EINVAL;
             } else {
                 const char *src = (slen == 0U)
                     ? ""
-                    : ((flags & UGPU_FLAG_BULK) ? (const char *)r->bulk_buf : (const char *)(payload + 8));
-                GLint len = (GLint)slen;
-                g_gl.ShaderSource(shader, 1, &src, &len);
+                    : ((flags & UGPU_FLAG_BULK) ? ugpu_host_bulk_snap_z(th, (size_t)slen) : (const char *)(payload + 8));
+                if (!src) {
+                    err = -ENOMEM;
+                } else {
+                    GLint len = (GLint)slen;
+                    g_gl.ShaderSource(shader, 1, &src, &len);
+                }
             }
         } else if (plen < 8) {
             err = -EINVAL;
@@ -1983,12 +1988,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 err = -EINVAL;
             } else if (req.has_data) {
                 uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (uint64_t)(plen - (uint32_t)sizeof(req));
                 if ((uint64_t)req.size > avail_src) {
                     err = -EINVAL;
                 } else if (req.size > 0) {
-                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.size);
+                    if (!dp) err = -ENOMEM;
                 }
             }
             if (err == 0) {
@@ -2005,13 +2011,14 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (plen >= sizeof(req) && g_gl.BufferSubData && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                ? (uint64_t)r->bulk_cap
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                 : (uint64_t)(plen - (uint32_t)sizeof(req));
             if (req.offset < 0 || req.size < 0 || (uint64_t)req.size > avail_src) {
                 err = -EINVAL;
             } else if (req.size > 0) {
-                const void *dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-                g_gl.BufferSubData(req.target, (GLintptr)req.offset, (GLsizeiptr)req.size, dp);
+                const void *dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.size);
+                if (!dp) err = -ENOMEM;
+                else g_gl.BufferSubData(req.target, (GLintptr)req.offset, (GLsizeiptr)req.size, dp);
             }
         }
         if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, err, NULL, 0, NULL, 0);
@@ -2062,7 +2069,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     err = -EINVAL;
                 } else {
                     uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                        ? (uint64_t)r->bulk_cap
+                        ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                         : (uint64_t)(plen - (uint32_t)sizeof(req));
                     uint64_t needed = 0ULL;
                     int ok = host_gl_image_bytes_checked(
@@ -2075,7 +2082,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     if (!ok || needed > avail_src) {
                         err = -EINVAL;
                     } else if (needed > 0ULL) {
-                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                        dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)needed);
+                        if (!dp) err = -ENOMEM;
                     }
                 }
             }
@@ -2110,7 +2118,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     err = -EINVAL;
                 } else {
                     uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                        ? (uint64_t)r->bulk_cap
+                        ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                         : (uint64_t)(plen - (uint32_t)sizeof(req));
                     uint64_t needed = 0ULL;
                     int ok = host_gl_image_bytes_checked(
@@ -2123,7 +2131,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     if (!ok || needed > avail_src) {
                         err = -EINVAL;
                     } else if (needed > 0ULL) {
-                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                        dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)needed);
+                        if (!dp) err = -ENOMEM;
                     } else {
                         err = 1; /* 0x0 sub-upload: safe no-op without passing NULL */
                     }
@@ -2162,7 +2171,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     err = -EINVAL;
                 } else {
                     uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                        ? (uint64_t)r->bulk_cap
+                        ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                         : (uint64_t)(plen - (uint32_t)sizeof(req));
                     uint64_t needed = 0ULL;
                     int ok = host_gl_image_bytes_checked(
@@ -2177,7 +2186,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     if (!ok || needed > avail_src) {
                         err = -EINVAL;
                     } else if (needed > 0ULL) {
-                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                        dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)needed);
+                        if (!dp) err = -ENOMEM;
                     }
                 }
             }
@@ -2212,7 +2222,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     err = -EINVAL;
                 } else {
                     uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                        ? (uint64_t)r->bulk_cap
+                        ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                         : (uint64_t)(plen - (uint32_t)sizeof(req));
                     uint64_t needed = 0ULL;
                     int ok = host_gl_image_bytes_checked(
@@ -2227,7 +2237,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     if (!ok || needed > avail_src) {
                         err = -EINVAL;
                     } else if (needed > 0ULL) {
-                        dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                        dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)needed);
+                        if (!dp) err = -ENOMEM;
                     } else {
                         err = 1;
                     }
@@ -2262,12 +2273,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 }
             } else if (req.has_data) {
                 uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (uint64_t)(plen - (uint32_t)sizeof(req));
                 if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
                     err = -EINVAL;
                 } else if (req.imageSize > 0) {
-                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.imageSize);
+                    if (!dp) err = -ENOMEM;
                 }
             } else if (req.imageSize < 0) {
                 err = -EINVAL;
@@ -2299,12 +2311,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 }
             } else if (req.has_data) {
                 uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (uint64_t)(plen - (uint32_t)sizeof(req));
                 if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
                     err = -EINVAL;
                 } else if (req.imageSize > 0) {
-                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.imageSize);
+                    if (!dp) err = -ENOMEM;
                 } else {
                     err = 1;
                 }
@@ -2338,12 +2351,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 }
             } else if (req.has_data) {
                 uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (uint64_t)(plen - (uint32_t)sizeof(req));
                 if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
                     err = -EINVAL;
                 } else if (req.imageSize > 0) {
-                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.imageSize);
+                    if (!dp) err = -ENOMEM;
                 }
             } else if (req.imageSize < 0) {
                 err = -EINVAL;
@@ -2375,12 +2389,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 }
             } else if (req.has_data) {
                 uint64_t avail_src = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (uint64_t)(plen - (uint32_t)sizeof(req));
                 if (req.imageSize < 0 || (uint64_t)req.imageSize > avail_src) {
                     err = -EINVAL;
                 } else if (req.imageSize > 0) {
-                    dp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                    dp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.imageSize);
+                    if (!dp) err = -ENOMEM;
                 } else {
                     err = 1;
                 }
@@ -2417,7 +2432,9 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             return 0;
         }
         ugpu_host_ctx_t *ctx = get_cur_ctx(th);
-        uint64_t avail_dst = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)r->h2c_cap;
+        uint64_t avail_dst = (flags & UGPU_FLAG_BULK)
+            ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+            : (uint64_t)r->h2c_cap;
         uint64_t needed = 0ULL;
         int ok = ctx ? host_gl_image_bytes_checked(
             req.width, req.height, 1, req.format, req.type,
@@ -2570,14 +2587,16 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             int bounds_ok = (sh.num_attribs <= 64U && descs_len64 <= rem_inline);
             if (bounds_ok) {
                 uint64_t avail_raw = (flags & UGPU_FLAG_BULK)
-                    ? (uint64_t)r->bulk_cap
+                    ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
                     : (rem_inline - descs_len64);
                 if (total_raw64 > avail_raw) bounds_ok = 0;
             }
-            if (!bounds_ok) {
-                err = -EINVAL;
+            const uint8_t *raw = bounds_ok
+                ? (const uint8_t *)ugpu_host_bulk_or_inline(th, flags, descs_p + (size_t)descs_len64, (size_t)total_raw64)
+                : NULL;
+            if (!bounds_ok || (total_raw64 > 0ULL && !raw)) {
+                err = bounds_ok ? -ENOMEM : -EINVAL;
             } else {
-                const uint8_t *raw = (flags & UGPU_FLAG_BULK) ? r->bulk_buf : (descs_p + (size_t)descs_len64);
 
                 GLint prev_vbo = 0, prev_ibo = 0;
                 g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
@@ -2705,24 +2724,30 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             uint64_t eb = host_gl_unif_vec_bytes(req.kind);
-            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
             if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
                 err = -EINVAL;
             } else if (req.count > 0) {
-                const void *vp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-                switch (req.kind) {
-                case UGPU_UNIF_1FV: if (g_gl.Uniform1fv) g_gl.Uniform1fv(req.loc, req.count, (const GLfloat *)vp); break;
-                case UGPU_UNIF_2FV: if (g_gl.Uniform2fv) g_gl.Uniform2fv(req.loc, req.count, (const GLfloat *)vp); break;
-                case UGPU_UNIF_3FV: if (g_gl.Uniform3fv) g_gl.Uniform3fv(req.loc, req.count, (const GLfloat *)vp); break;
-                case UGPU_UNIF_4FV: if (g_gl.Uniform4fv) g_gl.Uniform4fv(req.loc, req.count, (const GLfloat *)vp); break;
-                case UGPU_UNIF_1IV: if (g_gl.Uniform1iv) g_gl.Uniform1iv(req.loc, req.count, (const GLint *)vp); break;
-                case UGPU_UNIF_2IV: if (g_gl.Uniform2iv) g_gl.Uniform2iv(req.loc, req.count, (const GLint *)vp); break;
-                case UGPU_UNIF_3IV: if (g_gl.Uniform3iv) g_gl.Uniform3iv(req.loc, req.count, (const GLint *)vp); break;
-                case UGPU_UNIF_4IV: if (g_gl.Uniform4iv) g_gl.Uniform4iv(req.loc, req.count, (const GLint *)vp); break;
-                case UGPU_UNIF_1UIV: if (g_gl.Uniform1uiv) g_gl.Uniform1uiv(req.loc, req.count, (const GLuint *)vp); break;
-                case UGPU_UNIF_2UIV: if (g_gl.Uniform2uiv) g_gl.Uniform2uiv(req.loc, req.count, (const GLuint *)vp); break;
-                case UGPU_UNIF_3UIV: if (g_gl.Uniform3uiv) g_gl.Uniform3uiv(req.loc, req.count, (const GLuint *)vp); break;
-                case UGPU_UNIF_4UIV: if (g_gl.Uniform4uiv) g_gl.Uniform4uiv(req.loc, req.count, (const GLuint *)vp); break;
+                const void *vp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)((uint64_t)req.count * eb));
+                if (!vp) {
+                    err = -ENOMEM;
+                } else {
+                    switch (req.kind) {
+                    case UGPU_UNIF_1FV: if (g_gl.Uniform1fv) g_gl.Uniform1fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_2FV: if (g_gl.Uniform2fv) g_gl.Uniform2fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_3FV: if (g_gl.Uniform3fv) g_gl.Uniform3fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_4FV: if (g_gl.Uniform4fv) g_gl.Uniform4fv(req.loc, req.count, (const GLfloat *)vp); break;
+                    case UGPU_UNIF_1IV: if (g_gl.Uniform1iv) g_gl.Uniform1iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_2IV: if (g_gl.Uniform2iv) g_gl.Uniform2iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_3IV: if (g_gl.Uniform3iv) g_gl.Uniform3iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_4IV: if (g_gl.Uniform4iv) g_gl.Uniform4iv(req.loc, req.count, (const GLint *)vp); break;
+                    case UGPU_UNIF_1UIV: if (g_gl.Uniform1uiv) g_gl.Uniform1uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    case UGPU_UNIF_2UIV: if (g_gl.Uniform2uiv) g_gl.Uniform2uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    case UGPU_UNIF_3UIV: if (g_gl.Uniform3uiv) g_gl.Uniform3uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    case UGPU_UNIF_4UIV: if (g_gl.Uniform4uiv) g_gl.Uniform4uiv(req.loc, req.count, (const GLuint *)vp); break;
+                    }
                 }
             }
         } else if (plen < sizeof(req)) {
@@ -2738,21 +2763,27 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             uint64_t eb = host_gl_unif_mat_bytes(req.kind);
-            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
             if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
                 err = -EINVAL;
             } else if (req.count > 0) {
-                const GLfloat *vp = (flags & UGPU_FLAG_BULK) ? (const GLfloat *)r->bulk_buf : (const GLfloat *)(payload + sizeof(req));
-                switch (req.kind) {
-                case UGPU_UMAT_2FV:   if (g_gl.UniformMatrix2fv)   g_gl.UniformMatrix2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_3FV:   if (g_gl.UniformMatrix3fv)   g_gl.UniformMatrix3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_4FV:   if (g_gl.UniformMatrix4fv)   g_gl.UniformMatrix4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_2X3FV: if (g_gl.UniformMatrix2x3fv) g_gl.UniformMatrix2x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_3X2FV: if (g_gl.UniformMatrix3x2fv) g_gl.UniformMatrix3x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_2X4FV: if (g_gl.UniformMatrix2x4fv) g_gl.UniformMatrix2x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_4X2FV: if (g_gl.UniformMatrix4x2fv) g_gl.UniformMatrix4x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_3X4FV: if (g_gl.UniformMatrix3x4fv) g_gl.UniformMatrix3x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
-                case UGPU_UMAT_4X3FV: if (g_gl.UniformMatrix4x3fv) g_gl.UniformMatrix4x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                const GLfloat *vp = (const GLfloat *)ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)((uint64_t)req.count * eb));
+                if (!vp) {
+                    err = -ENOMEM;
+                } else {
+                    switch (req.kind) {
+                    case UGPU_UMAT_2FV:   if (g_gl.UniformMatrix2fv)   g_gl.UniformMatrix2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_3FV:   if (g_gl.UniformMatrix3fv)   g_gl.UniformMatrix3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_4FV:   if (g_gl.UniformMatrix4fv)   g_gl.UniformMatrix4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_2X3FV: if (g_gl.UniformMatrix2x3fv) g_gl.UniformMatrix2x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_3X2FV: if (g_gl.UniformMatrix3x2fv) g_gl.UniformMatrix3x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_2X4FV: if (g_gl.UniformMatrix2x4fv) g_gl.UniformMatrix2x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_4X2FV: if (g_gl.UniformMatrix4x2fv) g_gl.UniformMatrix4x2fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_3X4FV: if (g_gl.UniformMatrix3x4fv) g_gl.UniformMatrix3x4fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    case UGPU_UMAT_4X3FV: if (g_gl.UniformMatrix4x3fv) g_gl.UniformMatrix4x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
+                    }
                 }
             }
         } else if (plen < sizeof(req)) {
@@ -2768,11 +2799,16 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             uint64_t eb = host_gl_unif_vec_bytes(req.kind);
-            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
             if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
                 err = -EINVAL;
             } else if (req.count > 0) {
-                const void *vp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
+                const void *vp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)((uint64_t)req.count * eb));
+                if (!vp) {
+                    err = -ENOMEM;
+                } else {
                 int handled = 1;
                 switch (req.kind) {
                 case UGPU_UNIF_1FV: if (g_gl.ProgramUniform1fv) g_gl.ProgramUniform1fv(req.prog, req.loc, req.count, (const GLfloat *)vp); else handled = 0; break;
@@ -2808,6 +2844,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     }
                     if ((GLuint)prev_p != req.prog) g_gl.UseProgram((GLuint)prev_p);
                 }
+                }
             }
         } else if (plen < sizeof(req)) {
             err = -EINVAL;
@@ -2822,11 +2859,16 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (plen >= sizeof(req) && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
             uint64_t eb = host_gl_unif_mat_bytes(req.kind);
-            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
             if (req.count < 0 || eb == 0ULL || (uint64_t)req.count > avail_src / eb) {
                 err = -EINVAL;
             } else if (req.count > 0) {
-                const GLfloat *vp = (flags & UGPU_FLAG_BULK) ? (const GLfloat *)r->bulk_buf : (const GLfloat *)(payload + sizeof(req));
+                const GLfloat *vp = (const GLfloat *)ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)((uint64_t)req.count * eb));
+                if (!vp) {
+                    err = -ENOMEM;
+                } else {
                 int handled = 1;
                 switch (req.kind) {
                 case UGPU_UMAT_2FV:   if (g_gl.ProgramUniformMatrix2fv)   g_gl.ProgramUniformMatrix2fv(req.prog, req.loc, req.count, (GLboolean)req.transpose, vp); else handled = 0; break;
@@ -2855,6 +2897,7 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                     case UGPU_UMAT_4X3FV: if (g_gl.UniformMatrix4x3fv) g_gl.UniformMatrix4x3fv(req.loc, req.count, (GLboolean)req.transpose, vp); break;
                     }
                     if ((GLuint)prev_p != req.prog) g_gl.UseProgram((GLuint)prev_p);
+                }
                 }
             }
         } else if (plen < sizeof(req)) {
@@ -3324,19 +3367,8 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         if (g_gl.FenceSync && th->cur_ctx_id) {
             GLsync s = g_gl.FenceSync(a[0], a[1]);
             if (s) {
-                /* Flush immediately so cross-thread shared-context glWaitSync/glClientWaitSync
-                 * never races against an async glFlush still queued on the producer's 1:1 ring. */
                 if (g_gl.Flush) g_gl.Flush();
-                pthread_mutex_lock(&g_reg_mtx);
-                for (int i = 1; i < UGPU_MAX_SYNC; i++) {
-                    if (!g_gl_syncs[i]) {
-                        g_gl_syncs[i] = s;
-                        g_gl_sync_pids[i] = th->peer_pid;
-                        hid = (uint32_t)i;
-                        break;
-                    }
-                }
-                pthread_mutex_unlock(&g_reg_mtx);
+                hid = ugpu_host_gl_sync_add(s, th->peer_pid);
                 if (!hid && g_gl.DeleteSync) g_gl.DeleteSync(s);
             }
         }
@@ -3347,17 +3379,9 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
     case UGPU_OP_GL_DELETE_SYNC: {
         uint32_t hid = 0;
         if (plen >= 4) memcpy(&hid, payload, 4);
-        if (hid > 0 && hid < UGPU_MAX_SYNC) {
-            pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = NULL;
-            if (g_gl_syncs[hid] && ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[hid])) {
-                s = g_gl_syncs[hid];
-                g_gl_syncs[hid] = NULL;
-                g_gl_sync_pids[hid] = 0;
-            }
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (s && g_gl.DeleteSync && th->cur_ctx_id) g_gl.DeleteSync(s);
-        }
+        GLsync s = ugpu_host_gl_sync_mark_delete(hid, th->peer_pid);
+        if (s && g_gl.DeleteSync && th->cur_ctx_id) g_gl.DeleteSync(s);
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -3365,11 +3389,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         struct { uint32_t hid; uint32_t flags; uint64_t timeout; } req = {0};
         if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
         GLenum res = GL_WAIT_FAILED;
-        if (req.hid > 0 && req.hid < UGPU_MAX_SYNC && g_gl.ClientWaitSync && th->cur_ctx_id) {
-            pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[req.hid]) ? g_gl_syncs[req.hid] : NULL;
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (s) res = g_gl.ClientWaitSync(s, req.flags, req.timeout);
+        if (g_gl.ClientWaitSync && th->cur_ctx_id) {
+            GLsync s = ugpu_host_gl_sync_acquire(req.hid, th->peer_pid);
+            if (s) {
+                res = ugpu_host_gl_client_wait_sliced(r, g_gl.ClientWaitSync, s, req.flags, req.timeout);
+                GLsync del = ugpu_host_gl_sync_release(req.hid);
+                if (del && g_gl.DeleteSync) g_gl.DeleteSync(del);
+            }
         }
         ugpu_host_reply(r, 0, &res, sizeof(res), NULL, 0);
         return 0;
@@ -3377,15 +3403,16 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
 
     case UGPU_OP_GL_WAIT_SYNC: {
         struct { uint32_t hid; uint32_t flags; uint64_t timeout; } req = {0};
-        if (plen >= sizeof(req)) {
+        if (plen >= sizeof(req) && g_gl.WaitSync && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            if (req.hid > 0 && req.hid < UGPU_MAX_SYNC && g_gl.WaitSync && th->cur_ctx_id) {
-                pthread_mutex_lock(&g_reg_mtx);
-                GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[req.hid]) ? g_gl_syncs[req.hid] : NULL;
-                pthread_mutex_unlock(&g_reg_mtx);
-                if (s) g_gl.WaitSync(s, req.flags, req.timeout);
+            GLsync s = ugpu_host_gl_sync_acquire(req.hid, th->peer_pid);
+            if (s) {
+                g_gl.WaitSync(s, req.flags, req.timeout);
+                GLsync del = ugpu_host_gl_sync_release(req.hid);
+                if (del && g_gl.DeleteSync) g_gl.DeleteSync(del);
             }
         }
+        if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
         return 0;
     }
 
@@ -3398,11 +3425,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         memcpy(a, payload, 12);
         GLint v[4] = { GL_SIGNALED, 0, 0, 0 };
         GLsizei len = 1;
-        if (a[0] > 0 && a[0] < UGPU_MAX_SYNC && g_gl.GetSynciv && th->cur_ctx_id) {
-            pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[a[0]]) ? g_gl_syncs[a[0]] : NULL;
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (s) g_gl.GetSynciv(s, a[1], 1, &len, v);
+        if (g_gl.GetSynciv && th->cur_ctx_id) {
+            GLsync s = ugpu_host_gl_sync_acquire(a[0], th->peer_pid);
+            if (s) {
+                g_gl.GetSynciv(s, a[1], 1, &len, v);
+                GLsync del = ugpu_host_gl_sync_release(a[0]);
+                if (del && g_gl.DeleteSync) g_gl.DeleteSync(del);
+            }
         }
         int32_t out[2] = { len, v[0] };
         ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
@@ -3489,11 +3518,9 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             uint32_t target = a[0], iid = a[1];
             int handled_dmabuf = 0;
             if (iid > 0 && iid < UGPU_MAX_IMG) {
-                pthread_mutex_lock(&g_reg_mtx);
-                ugpu_bus_push_cleanup(ugpu_bus_unlock_mtx_cb, &g_reg_mtx);
-                ugpu_host_dmabuf_img_t *db = &g_egl_dmabufs[iid];
-                if (db->active && db->map[0] && g_gl.TexImage2D &&
-                    ugpu_pid_owns(th->peer_pid, g_egl_img_pids[iid])) {
+                ugpu_bus_mtx_lock(&g_reg_mtx);
+                ugpu_host_dmabuf_img_t *db = ugpu_host_egl_dmabuf_get_locked(iid, th->peer_pid);
+                if (db && db->map[0] && g_gl.TexImage2D) {
                     handled_dmabuf = 1;
                     uint32_t w = db->width, h = db->height, fc = db->fourcc;
                     uint32_t off0 = db->offset[0], pit0 = db->pitch[0];
@@ -3736,12 +3763,14 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                         }
                     }
                 }
-                ugpu_bus_pop_cleanup();
-                pthread_mutex_unlock(&g_reg_mtx);
+                ugpu_bus_mtx_unlock(&g_reg_mtx);
             }
             if (!handled_dmabuf && g_api.glEGLImageTargetTexture2DOES) {
-                EGLImageKHR img = ugpu_host_lookup_egl_image(iid, th->peer_pid);
-                if (img) g_api.glEGLImageTargetTexture2DOES(target, img);
+                EGLImageKHR img = ugpu_host_egl_img_acquire(iid, th->peer_pid);
+                if (img) {
+                    g_api.glEGLImageTargetTexture2DOES(target, img);
+                    ugpu_host_egl_img_release(iid);
+                }
             }
         }
         if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
@@ -3752,8 +3781,11 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t a[2] = {0, 0};
         if (plen >= 8 && g_api.glEGLImageTargetRenderbufferStorageOES && th->cur_ctx_id) {
             memcpy(a, payload, 8);
-            EGLImageKHR img = ugpu_host_lookup_egl_image(a[1], th->peer_pid);
-            if (img) g_api.glEGLImageTargetRenderbufferStorageOES(a[0], img);
+            EGLImageKHR img = ugpu_host_egl_img_acquire(a[1], th->peer_pid);
+            if (img) {
+                g_api.glEGLImageTargetRenderbufferStorageOES(a[0], img);
+                ugpu_host_egl_img_release(a[1]);
+            }
         }
         if (flags & UGPU_FLAG_SYNC) ugpu_host_reply(r, 0, NULL, 0, NULL, 0);
         return 0;
@@ -3794,12 +3826,15 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         int err = 0;
         if (plen >= sizeof(req) && g_gl.ProgramBinary && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
             if ((int32_t)req.len < 0 || (uint64_t)req.len > avail_src) {
                 err = -EINVAL;
             } else {
-                const void *bp = (flags & UGPU_FLAG_BULK) ? (const void *)r->bulk_buf : (const void *)(payload + sizeof(req));
-                g_gl.ProgramBinary(req.prog, req.fmt, bp, (GLsizei)req.len);
+                const void *bp = ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)req.len);
+                if (!bp) err = -ENOMEM;
+                else g_gl.ProgramBinary(req.prog, req.fmt, bp, (GLsizei)req.len);
             }
         } else if (plen < sizeof(req)) {
             err = -EINVAL;
@@ -3851,11 +3886,13 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         uint32_t hid = 0;
         if (plen >= 4) memcpy(&hid, payload, 4);
         GLboolean res = GL_FALSE;
-        if (hid > 0 && hid < UGPU_MAX_SYNC && th->cur_ctx_id) {
-            pthread_mutex_lock(&g_reg_mtx);
-            GLsync s = ugpu_pid_owns(th->peer_pid, g_gl_sync_pids[hid]) ? g_gl_syncs[hid] : NULL;
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (s) res = g_gl.IsSync ? g_gl.IsSync(s) : GL_TRUE;
+        if (th->cur_ctx_id) {
+            GLsync s = ugpu_host_gl_sync_acquire(hid, th->peer_pid);
+            if (s) {
+                res = g_gl.IsSync ? g_gl.IsSync(s) : GL_TRUE;
+                GLsync del = ugpu_host_gl_sync_release(hid);
+                if (del && g_gl.DeleteSync) g_gl.DeleteSync(del);
+            }
         }
         ugpu_host_reply(r, 0, &res, 1, NULL, 0);
         return 0;
@@ -4113,20 +4150,12 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
             GLuint pid = 0;
             int err = 0;
             if (flags & UGPU_FLAG_BULK) {
-                if ((uint64_t)a[2] > (uint64_t)r->bulk_cap) {
+                if (!r->bulk_buf || (uint64_t)a[2] > (uint64_t)r->bulk_cap) {
                     err = -EINVAL;
                 } else if (g_gl.CreateShaderProgramv && th->cur_ctx_id) {
-                    /* Snapshot bulk shader source into a private NUL-terminated buffer to prevent shared-memory TOCTOU */
-                    char *copy = (char *)malloc((size_t)a[2] + 1U);
-                    if (!copy) {
-                        err = -ENOMEM;
-                    } else {
-                        if (a[2] > 0U) memcpy(copy, r->bulk_buf, (size_t)a[2]);
-                        copy[a[2]] = '\0';
-                        const char *src = copy;
-                        pid = g_gl.CreateShaderProgramv(a[1], 1, &src);
-                        free(copy);
-                    }
+                    const char *src = ugpu_host_bulk_snap_z(th, (size_t)a[2]);
+                    if (!src) err = -ENOMEM;
+                    else pid = g_gl.CreateShaderProgramv(a[1], 1, &src);
                 }
             } else {
                 const char *src = host_cstr_bounded(payload + 12, (size_t)(plen - 12U));
@@ -4148,7 +4177,9 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
         int err = 0;
         if (plen >= sizeof(req) && g_gl.ShaderBinary && th->cur_ctx_id) {
             memcpy(&req, payload, sizeof(req));
-            uint64_t avail_src = (flags & UGPU_FLAG_BULK) ? (uint64_t)r->bulk_cap : (uint64_t)(plen - (uint32_t)sizeof(req));
+            uint64_t avail_src = (flags & UGPU_FLAG_BULK)
+                ? (r->bulk_buf ? (uint64_t)r->bulk_cap : 0ULL)
+                : (uint64_t)(plen - (uint32_t)sizeof(req));
             if ((int32_t)req.count < 0 || (int32_t)req.len < 0 ||
                 req.count > 65536U || (uint64_t)req.count > avail_src / 4ULL) {
                 err = -EINVAL;
@@ -4157,10 +4188,14 @@ int ugpu_host_gles_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                 if ((uint64_t)req.len > avail_src - sh_bytes) {
                     err = -EINVAL;
                 } else {
-                    const uint8_t *raw = (flags & UGPU_FLAG_BULK) ? r->bulk_buf : (payload + sizeof(req));
-                    const GLuint *sh = (const GLuint *)raw;
-                    const void *bin = raw + (size_t)sh_bytes;
-                    g_gl.ShaderBinary((GLsizei)req.count, sh, req.fmt, bin, (GLsizei)req.len);
+                    const uint8_t *raw = (const uint8_t *)ugpu_host_bulk_or_inline(th, flags, payload + sizeof(req), (size_t)(sh_bytes + (uint64_t)req.len));
+                    if (!raw) {
+                        err = -ENOMEM;
+                    } else {
+                        const GLuint *sh = (const GLuint *)raw;
+                        const void *bin = raw + (size_t)sh_bytes;
+                        g_gl.ShaderBinary((GLsizei)req.count, sh, req.fmt, bin, (GLsizei)req.len);
+                    }
                 }
             }
         } else if (plen < sizeof(req)) {

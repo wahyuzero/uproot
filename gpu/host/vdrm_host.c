@@ -15,6 +15,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -155,6 +157,12 @@ typedef struct {
 #define VDRM_MAX_BOS       2048
 #define VDRM_MAX_SYNCOBJS  256
 #define VDRM_MAX_FENCES    512
+#if SIZE_MAX > 0xFFFFFFFFULL
+#define VDRM_MAX_BO_SIZE   (512ULL * 1024ULL * 1024ULL)
+#else
+#define VDRM_MAX_BO_SIZE   (128ULL * 1024ULL * 1024ULL)
+#endif
+_Static_assert(VDRM_MAX_BO_SIZE <= (uint64_t)(SIZE_MAX / 2U) && VDRM_MAX_BO_SIZE <= (uint64_t)UINT32_MAX, "VDRM_MAX_BO_SIZE bounds");
 
 typedef struct {
     int       used;
@@ -237,18 +245,31 @@ typedef struct vr_work_item {
     vr_work_fn_t         fn;
     void                *arg;
     int                  done;
+    int                  bus_fault;
     pthread_mutex_t      mtx;
     pthread_cond_t       cond;
     struct vr_work_item *next;
 } vr_work_item_t;
 
+static _Thread_local sigjmp_buf            s_vr_bus_jmp;
+static _Thread_local volatile sig_atomic_t s_vr_bus_armed = 0;
+
+int ugpu_vdrm_try_bus_recover(void) {
+    if (s_vr_bus_armed) {
+        s_vr_bus_armed = 0;
+        siglongjmp(s_vr_bus_jmp, 1);
+    }
+    return 0;
+}
+
 static vr_api_t        g_vr;
 static vr_callbacks_t  g_vr_cb;
-static int             g_vr_inited = 0;
-static int             g_vr_verbose = 0;
-static uint32_t        g_vr_capset_mask = 0;
+static pthread_mutex_t g_vr_init_mtx = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int     g_vr_inited = 0;
+static _Atomic int     g_vr_verbose = 0;
+static _Atomic uint32_t g_vr_capset_mask = 0;
 static uint32_t        g_vr_req_mode = UGPU_VDRM_CAP_ALL;
-static int             g_vr_stop = 0;
+static _Atomic int     g_vr_stop = 0;
 static int             g_vr_drain_polls = 0;
 static int             g_vr_wake_efd = -1;
 static pthread_t       g_vr_thread;
@@ -274,15 +295,48 @@ static int vr_cookie_sentinel = 0x5644524D;
  * 3. Fence Callbacks & Async Event Pipe Delivery
  * ========================================================================= */
 
-static void signal_fence_locked(vdrm_fence_t *f) {
+typedef struct { int fds[256]; int n; int pipes[64]; int np; } vdrm_ev_batch_t;
+
+static void vdrm_ev_push(vdrm_ev_batch_t *b, int fd) {
+    if (fd >= 0) { if (b->n < 256) b->fds[b->n++] = fd; else close(fd); }
+}
+
+static void vdrm_pipe_push(vdrm_ev_batch_t *b, int wfd) {
+    int dfd = (wfd >= 0 && b->np < 64) ? fcntl(wfd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (dfd >= 0) b->pipes[b->np++] = dfd;
+}
+
+static void vdrm_write_nb(int fd, const void *buf, size_t len) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && !(fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct pollfd pf = { fd, POLLOUT, 0 };
+    if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLOUT)) (void)write(fd, buf, len);
+}
+
+static void vdrm_ev_flush(vdrm_ev_batch_t *b) {
+    const uint64_t one = 1ULL;
+    const uint32_t ev[2] = { VIRTGPU_EVENT_FENCE_SIGNALED, 8U };
+    for (int i = 0; i < b->n; i++) { vdrm_write_nb(b->fds[i], &one, sizeof(one)); close(b->fds[i]); }
+    for (int i = 0; i < b->np; i++) { vdrm_write_nb(b->pipes[i], ev, sizeof(ev)); close(b->pipes[i]); }
+    b->n = 0; b->np = 0;
+}
+
+static int vdrm_validate_eventfd(int fd) {
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return -EBADF;
+    if ((st.st_mode & S_IFMT) != 0) return -EINVAL;
+    char pbuf[48], lbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "/proc/self/fd/%d", fd);
+    ssize_t ln = readlink(pbuf, lbuf, sizeof(lbuf) - 1);
+    if (ln > 0) { lbuf[ln] = '\0'; if (strcmp(lbuf, "anon_inode:[eventfd]") != 0) return -EINVAL; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    return (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) ? -EINVAL : 0;
+}
+
+static void signal_fence_locked(vdrm_fence_t *f, vdrm_ev_batch_t *evb) {
     if (!f->used || f->signaled) return;
     f->signaled = 1;
-    if (f->out_efd >= 0) {
-        uint64_t one = 1ULL;
-        (void)write(f->out_efd, &one, sizeof(one));
-        close(f->out_efd);
-        f->out_efd = -1;
-    }
+    if (f->out_efd >= 0) { vdrm_ev_push(evb, f->out_efd); f->out_efd = -1; }
     vdrm_client_t *cl = f->client;
     if (cl && cl->active) {
         for (uint32_t i = 0; i < f->num_out_syncobjs; i++) {
@@ -293,9 +347,7 @@ static void signal_fence_locked(vdrm_fence_t *f) {
                     uint64_t new_pt = (pt > 0ULL) ? pt : 1ULL;
                     if (new_pt > cl->syncobjs[s].point) cl->syncobjs[s].point = new_pt;
                     if (cl->syncobjs[s].ev_fd >= 0 && cl->syncobjs[s].point >= cl->syncobjs[s].ev_point) {
-                        uint64_t one = 1ULL;
-                        (void)write(cl->syncobjs[s].ev_fd, &one, sizeof(one));
-                        close(cl->syncobjs[s].ev_fd);
+                        vdrm_ev_push(evb, cl->syncobjs[s].ev_fd);
                         cl->syncobjs[s].ev_fd = -1;
                     }
                     break;
@@ -305,33 +357,35 @@ static void signal_fence_locked(vdrm_fence_t *f) {
         /* Deliver DRM VIRTGPU_EVENT_FENCE_SIGNALED if ring is in poll_rings_mask */
         if (cl->event_pipe_wfd >= 0 && f->ring_idx < 64U &&
             ((cl->poll_rings_mask >> f->ring_idx) & 1ULL)) {
-            uint32_t ev[2] = { VIRTGPU_EVENT_FENCE_SIGNALED, 8U };
-            (void)write(cl->event_pipe_wfd, ev, sizeof(ev));
+            vdrm_pipe_push(evb, cl->event_pipe_wfd);
         }
     }
 }
 
 static void on_vr_write_fence(void *cookie, uint32_t fence_id) {
     (void)cookie;
+    vdrm_ev_batch_t evb = { .n = 0, .np = 0 };
     pthread_mutex_lock(&g_vdrm_state_mtx);
     for (int i = 0; i < VDRM_MAX_FENCES; i++) {
         if (g_vdrm_fences[i].used && g_vdrm_fences[i].ctx_id == 0U &&
             g_vdrm_fences[i].fence_id <= (uint64_t)fence_id) {
-            signal_fence_locked(&g_vdrm_fences[i]);
+            signal_fence_locked(&g_vdrm_fences[i], &evb);
         }
     }
     pthread_cond_broadcast(&g_vdrm_fence_cond);
     pthread_mutex_unlock(&g_vdrm_state_mtx);
+    vdrm_ev_flush(&evb);
 }
 
 static void on_vr_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id) {
     (void)cookie;
+    vdrm_ev_batch_t evb = { .n = 0, .np = 0 };
     pthread_mutex_lock(&g_vdrm_state_mtx);
     for (int i = 0; i < VDRM_MAX_FENCES; i++) {
         if (g_vdrm_fences[i].used && g_vdrm_fences[i].ctx_id == ctx_id &&
             g_vdrm_fences[i].ring_idx == ring_idx &&
             g_vdrm_fences[i].fence_id <= fence_id) {
-            signal_fence_locked(&g_vdrm_fences[i]);
+            signal_fence_locked(&g_vdrm_fences[i], &evb);
         }
     }
     /* Also notify poll_rings_mask even for ring-internal fences */
@@ -340,13 +394,13 @@ static void on_vr_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ri
         if (cl && cl->active && cl->ctx_id == ctx_id &&
             cl->event_pipe_wfd >= 0 && ring_idx < 64U &&
             ((cl->poll_rings_mask >> ring_idx) & 1ULL)) {
-            uint32_t ev[2] = { VIRTGPU_EVENT_FENCE_SIGNALED, 8U };
-            (void)write(cl->event_pipe_wfd, ev, sizeof(ev));
+            vdrm_pipe_push(&evb, cl->event_pipe_wfd);
             break;
         }
     }
     pthread_cond_broadcast(&g_vdrm_fence_cond);
     pthread_mutex_unlock(&g_vdrm_state_mtx);
+    vdrm_ev_flush(&evb);
 }
 
 static int on_vr_get_drm_fd(void *cookie) {
@@ -358,11 +412,12 @@ static int on_vr_get_drm_fd(void *cookie) {
  * 4. Dedicated Single-Owner virglrenderer Thread & Work Queue
  * ========================================================================= */
 
-static void vr_run_sync(vr_work_fn_t fn, void *arg) {
+static int vr_run_sync(vr_work_fn_t fn, void *arg) {
     vr_work_item_t item;
     item.fn = fn;
     item.arg = arg;
     item.done = 0;
+    item.bus_fault = 0;
     item.next = NULL;
     pthread_mutex_init(&item.mtx, NULL);
     pthread_cond_init(&item.cond, NULL);
@@ -382,9 +437,38 @@ static void vr_run_sync(vr_work_fn_t fn, void *arg) {
     while (!item.done) {
         pthread_cond_wait(&item.cond, &item.mtx);
     }
+    int faulted = item.bus_fault;
     pthread_mutex_unlock(&item.mtx);
     pthread_cond_destroy(&item.cond);
     pthread_mutex_destroy(&item.mtx);
+    return faulted ? -EFAULT : 0;
+}
+
+static int vr_call_guarded(vr_work_fn_t fn, void *arg) {
+    vr_work_fn_t volatile vfn = fn;
+    void *volatile varg = arg;
+    if (sigsetjmp(s_vr_bus_jmp, 0) != 0) {
+        s_vr_bus_armed = 0;
+        return -EFAULT;
+    }
+    s_vr_bus_armed = 1;
+    vfn(varg);
+    s_vr_bus_armed = 0;
+    return 0;
+}
+
+static void vr_bg_ctx_poll(void *arg) {
+    uint32_t cid = (uint32_t)(uintptr_t)arg;
+    if (g_vr.ctx_poll) g_vr.ctx_poll(cid);
+}
+
+static void vr_bg_poll(void *arg) {
+    (void)arg;
+    if (g_vr.poll) g_vr.poll();
+}
+
+static void vr_exec_item_guarded(vr_work_item_t *it) {
+    if (vr_call_guarded(it->fn, it->arg) != 0) it->bus_fault = 1;
 }
 
 static void vr_drain_queue(void) {
@@ -397,7 +481,7 @@ static void vr_drain_queue(void) {
         }
         pthread_mutex_unlock(&g_vr_q_mtx);
         if (!it) break;
-        it->fn(it->arg);
+        vr_exec_item_guarded(it);
         pthread_mutex_lock(&it->mtx);
         it->done = 1;
         pthread_cond_signal(&it->cond);
@@ -471,7 +555,9 @@ static int vr_load_libs(void) {
 #undef VSYM
     if (!g_vr.init || !g_vr.cleanup || !g_vr.get_cap_set || !g_vr.fill_caps ||
         !g_vr.res_create || !g_vr.submit_cmd) {
-        if (g_vr_verbose) fprintf(stderr, "[uproot-gpud] vdrm: missing core virglrenderer symbols\n");
+        if (atomic_load_explicit(&g_vr_verbose, memory_order_relaxed))
+            fprintf(stderr, "[uproot-gpud] vdrm: missing core virglrenderer symbols\n");
+        dlclose(g_vr.lib_vr); g_vr.lib_vr = NULL;
         return -1;
     }
     return 0;
@@ -551,7 +637,7 @@ static void *vr_worker_main(void *arg) {
     }
 
     /* Main virglrenderer service loop: drain work queue + poll context FDs + virgl_renderer_poll */
-    while (!g_vr_stop) {
+    while (!atomic_load_explicit(&g_vr_stop, memory_order_acquire)) {
         vr_drain_queue();
 
         struct pollfd pfds[VDRM_MAX_CLIENTS + 1];
@@ -591,12 +677,12 @@ static void *vr_worker_main(void *arg) {
             }
             for (int i = 1; i < nfds; i++) {
                 if ((pfds[i].revents & (POLLIN | POLLHUP)) && g_vr.ctx_poll) {
-                    g_vr.ctx_poll(pctx[i]);
+                    (void)vr_call_guarded(vr_bg_ctx_poll, (void *)(uintptr_t)pctx[i]);
                 }
             }
         }
         if (need_poll && g_vr.poll) {
-            g_vr.poll();
+            (void)vr_call_guarded(vr_bg_poll, NULL);
             if (!has_active_ctx && g_vr_drain_polls > 0) {
                 g_vr_drain_polls--;
             }
@@ -609,62 +695,58 @@ static void *vr_worker_main(void *arg) {
 }
 
 int ugpu_vdrm_host_init(uint32_t mode_mask, int verbose, uint32_t *out_capsets) {
-    if (g_vr_inited) {
-        if (out_capsets) *out_capsets = g_vr_capset_mask;
+    if (atomic_load_explicit(&g_vr_inited, memory_order_acquire)) {
+        if (out_capsets) *out_capsets = atomic_load_explicit(&g_vr_capset_mask, memory_order_acquire);
         return 0;
     }
-    g_vr_verbose = verbose;
+    pthread_mutex_lock(&g_vr_init_mtx);
+    if (atomic_load_explicit(&g_vr_inited, memory_order_acquire)) {
+        if (out_capsets) *out_capsets = atomic_load_explicit(&g_vr_capset_mask, memory_order_acquire);
+        pthread_mutex_unlock(&g_vr_init_mtx); return 0;
+    }
+    atomic_store_explicit(&g_vr_verbose, verbose, memory_order_relaxed);
     g_vr_req_mode = mode_mask ? mode_mask : UGPU_VDRM_CAP_ALL;
-    if (vr_load_libs() != 0) return -1;
-
+    if (vr_load_libs() != 0) { pthread_mutex_unlock(&g_vr_init_mtx); return -1; }
     g_vr_wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (g_vr_wake_efd < 0) return -1;
-    g_vr_stop = 0;
-
-    vr_init_sync_t isync;
-    memset(&isync, 0, sizeof(isync));
-    pthread_mutex_init(&isync.mtx, NULL);
-    pthread_cond_init(&isync.cond, NULL);
-
+    if (g_vr_wake_efd < 0) { pthread_mutex_unlock(&g_vr_init_mtx); return -1; }
+    atomic_store_explicit(&g_vr_stop, 0, memory_order_release);
+    vr_init_sync_t isync = {0};
+    pthread_mutex_init(&isync.mtx, NULL); pthread_cond_init(&isync.cond, NULL);
     if (pthread_create(&g_vr_thread, NULL, vr_worker_main, &isync) != 0) {
-        close(g_vr_wake_efd);
-        g_vr_wake_efd = -1;
-        return -1;
+        pthread_cond_destroy(&isync.cond); pthread_mutex_destroy(&isync.mtx);
+        close(g_vr_wake_efd); g_vr_wake_efd = -1; pthread_mutex_unlock(&g_vr_init_mtx); return -1;
     }
 
     pthread_mutex_lock(&isync.mtx);
-    while (!isync.ready) {
-        pthread_cond_wait(&isync.cond, &isync.mtx);
-    }
+    while (!isync.ready) pthread_cond_wait(&isync.cond, &isync.mtx);
     pthread_mutex_unlock(&isync.mtx);
-    pthread_cond_destroy(&isync.cond);
-    pthread_mutex_destroy(&isync.mtx);
+    pthread_cond_destroy(&isync.cond); pthread_mutex_destroy(&isync.mtx);
 
     if (!isync.ok) {
         pthread_join(g_vr_thread, NULL);
-        close(g_vr_wake_efd);
-        g_vr_wake_efd = -1;
+        close(g_vr_wake_efd); g_vr_wake_efd = -1;
+        pthread_mutex_unlock(&g_vr_init_mtx);
         return -1;
     }
-    g_vr_capset_mask = isync.capsets;
-    g_vr_inited = 1;
-    if (out_capsets) *out_capsets = g_vr_capset_mask;
+    atomic_store_explicit(&g_vr_capset_mask, isync.capsets, memory_order_release);
+    atomic_store_explicit(&g_vr_inited, 1, memory_order_release);
+    if (out_capsets) *out_capsets = isync.capsets;
+    pthread_mutex_unlock(&g_vr_init_mtx);
     return 0;
 }
 
 void ugpu_vdrm_host_shutdown(void) {
-    if (!g_vr_inited) return;
-    g_vr_stop = 1;
+    pthread_mutex_lock(&g_vr_init_mtx);
+    if (!atomic_load_explicit(&g_vr_inited, memory_order_acquire)) { pthread_mutex_unlock(&g_vr_init_mtx); return; }
+    atomic_store_explicit(&g_vr_stop, 1, memory_order_release);
     if (g_vr_wake_efd >= 0) {
         uint64_t one = 1ULL;
         (void)write(g_vr_wake_efd, &one, sizeof(one));
     }
     pthread_join(g_vr_thread, NULL);
-    if (g_vr_wake_efd >= 0) {
-        close(g_vr_wake_efd);
-        g_vr_wake_efd = -1;
-    }
-    g_vr_inited = 0;
+    if (g_vr_wake_efd >= 0) { close(g_vr_wake_efd); g_vr_wake_efd = -1; }
+    atomic_store_explicit(&g_vr_inited, 0, memory_order_release);
+    pthread_mutex_unlock(&g_vr_init_mtx);
 }
 
 /* =========================================================================
@@ -696,7 +778,8 @@ static int recv_msg_exact(int fd, void *buf, size_t len, int *out_fd) {
         if (first && out_fd) {
             first = 0;
             for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                    cm->cmsg_len >= CMSG_LEN(0)) {
                     int cnt = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
                     int *fds = (int *)CMSG_DATA(cm);
                     for (int i = 0; i < cnt; i++) {
@@ -774,11 +857,31 @@ static int send_reply_msg(int fd, int32_t err, const void *payload, uint32_t ple
  * 6. Per-Client BO & Context Management (Executed on virglrenderer Thread)
  * ========================================================================= */
 
-static uint64_t align_page_u64(uint64_t sz) {
+static int vdrm_align_bo_size(uint64_t sz, uint64_t *out_sz) {
+    if (sz > VDRM_MAX_BO_SIZE) return -EINVAL;
     uint64_t ps = (uint64_t)sysconf(_SC_PAGESIZE);
     if (ps < 4096ULL) ps = 4096ULL;
-    if (sz == 0) return ps;
-    return (sz + ps - 1ULL) & ~(ps - 1ULL);
+    if (sz == 0ULL) { *out_sz = ps; return 0; }
+    if (sz > UINT64_MAX - (ps - 1ULL)) return -EINVAL;
+    uint64_t al = (sz + ps - 1ULL) & ~(ps - 1ULL);
+    if (al == 0ULL || al > VDRM_MAX_BO_SIZE) return -EINVAL;
+    *out_sz = al; return 0;
+}
+
+static int vdrm_validate_execbuf_payload(const vdrm_execbuf_req_t *eb, uint32_t plen,
+                                         size_t *o_in, size_t *o_out, size_t *o_cmd) {
+    if ((eb->cmd_size & 3U) != 0U) return -EINVAL;
+    uint64_t b0 = 0, b1 = 0, b2 = 0, tot = sizeof(*eb), i0, i1, i2;
+    if (__builtin_mul_overflow((uint64_t)eb->num_bo_handles, 4ULL, &b0) || __builtin_add_overflow(tot, b0, &tot)) return -EINVAL;
+    i0 = tot;
+    if (__builtin_mul_overflow((uint64_t)eb->num_in_syncobjs, (uint64_t)sizeof(vdrm_execbuf_syncobj_t), &b1) || __builtin_add_overflow(tot, b1, &tot)) return -EINVAL;
+    i1 = tot;
+    if (__builtin_mul_overflow((uint64_t)eb->num_out_syncobjs, (uint64_t)sizeof(vdrm_execbuf_syncobj_t), &b2) || __builtin_add_overflow(tot, b2, &tot)) return -EINVAL;
+    i2 = tot;
+    if (__builtin_add_overflow(tot, (uint64_t)eb->cmd_size, &tot) ||
+        tot > (uint64_t)plen || tot > (uint64_t)VDRM_MAX_PAYLOAD || tot > (uint64_t)SIZE_MAX) return -EINVAL;
+    *o_in = (size_t)i0; *o_out = (size_t)i1; *o_cmd = (size_t)i2;
+    return 0;
 }
 
 static vdrm_bo_t *client_find_bo(vdrm_client_t *cl, uint32_t gem_handle) {
@@ -793,7 +896,7 @@ static vdrm_bo_t *client_find_bo_by_offset(vdrm_client_t *cl, uint64_t mmap_offs
     if (!cl) return NULL;
     for (uint32_t i = 0; i < cl->bo_cap; i++) {
         if (cl->bos[i].used && mmap_offset >= cl->bos[i].mmap_offset &&
-            mmap_offset < cl->bos[i].mmap_offset + cl->bos[i].size) {
+            (mmap_offset - cl->bos[i].mmap_offset) < cl->bos[i].size) {
             return &cl->bos[i];
         }
     }
@@ -921,16 +1024,20 @@ static void vr_ensure_default_ctx_on_vr_thread(vdrm_client_t *cl) {
     char name[32];
     snprintf(name, sizeof(name), "uproot-%d", cl->guest_pid);
     int rc = -1;
+    uint32_t chosen_cap = 0;
     if (g_vr.ctx_create_flags && (g_vr_capset_mask & (1U << VR_CAPSET_VIRGL2))) {
         rc = g_vr.ctx_create_flags(cl->ctx_id, VR_CAPSET_VIRGL2, (uint32_t)strlen(name), name);
-        if (rc == 0) cl->capset_id = VR_CAPSET_VIRGL2;
+        if (rc == 0) chosen_cap = VR_CAPSET_VIRGL2;
     }
     if (rc != 0 && g_vr.ctx_create) {
         rc = g_vr.ctx_create(cl->ctx_id, (uint32_t)strlen(name), name);
-        if (rc == 0) cl->capset_id = VR_CAPSET_VIRGL;
+        if (rc == 0) chosen_cap = VR_CAPSET_VIRGL;
     }
     if (rc == 0) {
+        pthread_mutex_lock(&g_vdrm_state_mtx);
+        cl->capset_id = chosen_cap;
         cl->ctx_created = 1;
+        pthread_mutex_unlock(&g_vdrm_state_mtx);
         vr_attach_existing_bos_on_vr_thread(cl);
     }
 }
@@ -1039,9 +1146,11 @@ static void vr_do_ctx_init(void *p) {
         w->err = (rc < 0) ? rc : -EINVAL;
         return;
     }
+    pthread_mutex_lock(&g_vdrm_state_mtx);
     cl->ctx_created = 1;
     cl->capset_id = capset_id;
     cl->poll_rings_mask = poll_mask;
+    pthread_mutex_unlock(&g_vdrm_state_mtx);
     vr_attach_existing_bos_on_vr_thread(cl);
     w->err = 0;
 }
@@ -1058,16 +1167,22 @@ static void vr_do_res_create(void *p) {
     vdrm_client_t *cl = w->cl;
     vr_ensure_default_ctx_on_vr_thread(cl);
 
-    vdrm_bo_t *bo = client_alloc_bo_slot(cl);
-    if (!bo) { w->err = -ENOMEM; return; }
-
     uint64_t bw = w->rc.width ? w->rc.width : 1ULL;
     uint64_t bh = w->rc.height ? w->rc.height : 1ULL;
     uint64_t bd = w->rc.depth ? w->rc.depth : 1ULL;
     uint64_t ba = w->rc.array_size ? w->rc.array_size : 1ULL;
-    uint64_t min_sz = (w->rc.target == 0U) ? bw : (bw * bh * bd * ba * 4ULL);
-    uint64_t req_sz = (w->rc.size >= min_sz) ? (uint64_t)w->rc.size : min_sz;
-    uint64_t alloc_sz = align_page_u64(req_sz);
+    uint64_t min_sz = bw, alloc_sz = 0;
+    if (w->rc.target != 0U) {
+        if (__builtin_mul_overflow(min_sz, bh, &min_sz) || __builtin_mul_overflow(min_sz, bd, &min_sz) ||
+            __builtin_mul_overflow(min_sz, ba, &min_sz) || __builtin_mul_overflow(min_sz, 4ULL, &min_sz)) {
+            w->err = -EINVAL; return;
+        }
+    }
+    uint64_t req_sz = ((uint64_t)w->rc.size >= min_sz) ? (uint64_t)w->rc.size : min_sz;
+    if (vdrm_align_bo_size(req_sz, &alloc_sz) != 0) { w->err = -EINVAL; return; }
+
+    vdrm_bo_t *bo = client_alloc_bo_slot(cl);
+    if (!bo) { w->err = -ENOMEM; return; }
 
     int mfd = ugpu_create_memfd("vdrm_bo", (size_t)alloc_sz);
     if (mfd < 0) { w->err = -ENOMEM; return; }
@@ -1156,6 +1271,8 @@ static void vr_do_res_create_blob(void *p) {
     vdrm_client_t *cl = w->cl;
     vr_ensure_default_ctx_on_vr_thread(cl);
     if (!g_vr.res_create_blob) { w->err = -ENOSYS; return; }
+    uint64_t alloc_sz = 0;
+    if (w->req.size == 0ULL || vdrm_align_bo_size(w->req.size, &alloc_sz) != 0) { w->err = -EINVAL; return; }
 
     /* Submit embedded blob setup command first (Venus vkAllocateMemory/AssignResourceId) */
     if (w->req.cmd_size > 0 && w->cmd) {
@@ -1170,8 +1287,6 @@ static void vr_do_res_create_blob(void *p) {
     if (!bo) { w->err = -ENOMEM; return; }
     memset(bo, 0, sizeof(*bo));
     bo->fd = -1;
-
-    uint64_t alloc_sz = align_page_u64(w->req.size);
     uint32_t res_id = atomic_fetch_add(&g_next_res_id, 1U);
 
     int need_guest_iov = (w->req.blob_mem == VR_BLOB_MEM_GUEST ||
@@ -1309,7 +1424,7 @@ typedef struct {
     vdrm_client_t          *cl;
     vdrm_execbuf_req_t      req;
     const uint32_t         *bo_handles;
-    const vdrm_execbuf_syncobj_t *out_syncs;
+    const uint8_t          *out_syncs;
     const void             *cmd;
     int                     want_out_fence;
     int                     out_fence_fd;
@@ -1379,15 +1494,14 @@ static void vr_do_execbuf(void *p) {
             if (nos > 8U) nos = 8U;
             slot->num_out_syncobjs = nos;
             for (uint32_t i = 0; i < nos; i++) {
-                slot->out_sync_handles[i] = w->out_syncs[i].handle;
-                slot->out_sync_points[i] = w->out_syncs[i].point;
+                vdrm_execbuf_syncobj_t os;
+                memcpy(&os, w->out_syncs + (size_t)i * sizeof(os), sizeof(os));
+                slot->out_sync_handles[i] = os.handle;
+                slot->out_sync_points[i] = os.point;
             }
-        } else if (out_efd >= 0) {
-            uint64_t one = 1ULL;
-            (void)write(out_efd, &one, sizeof(one));
-            close(out_efd);
         }
         pthread_mutex_unlock(&g_vdrm_state_mtx);
+        if (!slot && out_efd >= 0) { const uint64_t one = 1ULL; vdrm_write_nb(out_efd, &one, sizeof(one)); close(out_efd); }
 
         for (uint32_t i = 0; i < w->req.num_bo_handles; i++) {
             vdrm_bo_t *bo = client_find_bo(cl, w->bo_handles[i]);
@@ -1403,10 +1517,12 @@ static void vr_do_execbuf(void *p) {
             frc = -1;
         }
         if (frc != 0 && slot) {
+            vdrm_ev_batch_t evb = { .n = 0, .np = 0 };
             pthread_mutex_lock(&g_vdrm_state_mtx);
-            signal_fence_locked(slot);
+            signal_fence_locked(slot, &evb);
             pthread_cond_broadcast(&g_vdrm_fence_cond);
             pthread_mutex_unlock(&g_vdrm_state_mtx);
+            vdrm_ev_flush(&evb);
         }
         if (g_vr.poll) g_vr.poll();
         if (cl->ctx_created && g_vr.ctx_poll) g_vr.ctx_poll(cl->ctx_id);
@@ -1584,10 +1700,11 @@ static void vr_do_prime_import(void *p) {
     }
 
     /* 3. External/guest-allocated DMA-BUF/memfd (not created via VDRM) */
-    size_t fsz = ugpu_fd_size(w->in_fd);
-    if (fsz == 0) fsz = (size_t)st_in.st_size;
-    if (fsz == 0) fsz = 4096;
-    uint64_t alloc_sz = align_page_u64((uint64_t)fsz);
+    uint64_t fsz = (uint64_t)ugpu_fd_size(w->in_fd);
+    if (fsz == 0ULL && st_in.st_size > 0) fsz = (uint64_t)st_in.st_size;
+    if (fsz == 0ULL) fsz = 4096ULL;
+    uint64_t alloc_sz = 0;
+    if (vdrm_align_bo_size(fsz, &alloc_sz) != 0) { w->err = -EINVAL; return; }
     vdrm_bo_t *bo = client_alloc_bo_slot(cl);
     if (!bo) { w->err = -ENOMEM; return; }
     memset(bo, 0, sizeof(*bo));
@@ -1614,7 +1731,9 @@ static void vr_do_client_cleanup(void *p) {
     }
     if (cl->ctx_created && g_vr.ctx_destroy) {
         g_vr.ctx_destroy(cl->ctx_id);
+        pthread_mutex_lock(&g_vdrm_state_mtx);
         cl->ctx_created = 0;
+        pthread_mutex_unlock(&g_vdrm_state_mtx);
     }
     if (g_vr.poll) {
         g_vr.poll();
@@ -1668,7 +1787,8 @@ static int32_t handle_syncobj_wait(
     int64_t deadline = req->timeout_nsec;
 
     for (;;) {
-        vr_run_sync(vr_do_poll_once, cl);
+        int prc = vr_run_sync(vr_do_poll_once, cl);
+        if (prc < 0) return prc;
         pthread_mutex_lock(&g_vdrm_state_mtx);
         int st = syncobj_wait_check_locked(cl, handles, points, req->count_handles, req->flags, out_first);
         if (st < 0) { pthread_mutex_unlock(&g_vdrm_state_mtx); return st; }
@@ -1705,8 +1825,8 @@ void ugpu_vdrm_client_main(int cfd) {
         return;
     }
 
-    if (!g_vr_inited) {
-        if (ugpu_vdrm_host_init(UGPU_VDRM_CAP_ALL, g_vr_verbose, NULL) != 0) {
+    if (!atomic_load_explicit(&g_vr_inited, memory_order_acquire)) {
+        if (ugpu_vdrm_host_init(UGPU_VDRM_CAP_ALL, atomic_load_explicit(&g_vr_verbose, memory_order_relaxed), NULL) != 0) {
             (void)send_reply_msg(cfd, -ENODEV, NULL, 0, -1);
             if (ev_pipe_fd >= 0) close(ev_pipe_fd);
             close(cfd);
@@ -1751,7 +1871,7 @@ void ugpu_vdrm_client_main(int cfd) {
 
     vdrm_hello_rep_t hrep;
     hrep.ctx_id = cl->ctx_id;
-    hrep.capset_mask = g_vr_capset_mask;
+    hrep.capset_mask = atomic_load_explicit(&g_vr_capset_mask, memory_order_acquire);
     hrep.max_rings = 64U;
     hrep.flags = 0U;
     if (send_reply_msg(cfd, 0, &hrep, sizeof(hrep), -1) != 0) goto done;
@@ -1801,7 +1921,7 @@ void ugpu_vdrm_client_main(int cfd) {
             case VIRTGPU_PARAM_HOST_VISIBLE:         val = 1ULL; break;
             case VIRTGPU_PARAM_CROSS_DEVICE:         val = 0ULL; break;
             case VIRTGPU_PARAM_CONTEXT_INIT:         val = 1ULL; break;
-            case VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs: val = (uint64_t)g_vr_capset_mask; break;
+            case VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs: val = (uint64_t)atomic_load_explicit(&g_vr_capset_mask, memory_order_acquire); break;
             case VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME:  val = 1ULL; break;
             default: err = -EINVAL; break;
             }
@@ -1823,7 +1943,7 @@ void ugpu_vdrm_client_main(int cfd) {
             uint8_t *out = (uint8_t *)calloc(1, gc.size);
             if (!out) { (void)send_reply_msg(cfd, -ENOMEM, NULL, 0, -1); break; }
             w_get_caps_t w = { cl, gc.cap_set_id, gc.cap_set_ver, gc.size, out, 0 };
-            vr_run_sync(vr_do_get_caps, &w);
+            if (vr_run_sync(vr_do_get_caps, &w) != 0) w.err = -EFAULT;
             (void)send_reply_msg(cfd, w.err, w.err == 0 ? out : NULL, w.err == 0 ? gc.size : 0U, -1);
             free(out);
             break;
@@ -1832,7 +1952,7 @@ void ugpu_vdrm_client_main(int cfd) {
         case VDRM_OP_CONTEXT_INIT: {
             uint32_t np = req.payload_len / (uint32_t)sizeof(vdrm_ctx_param_t);
             w_ctx_init_t w = { cl, (vdrm_ctx_param_t *)pbuf, np, 0 };
-            vr_run_sync(vr_do_ctx_init, &w);
+            if (vr_run_sync(vr_do_ctx_init, &w) != 0) w.err = -EFAULT;
             (void)send_reply_msg(cfd, w.err, NULL, 0, -1);
             break;
         }
@@ -1846,7 +1966,7 @@ void ugpu_vdrm_client_main(int cfd) {
             memset(&w, 0, sizeof(w));
             w.cl = cl;
             memcpy(&w.rc, pbuf, sizeof(w.rc));
-            vr_run_sync(vr_do_res_create, &w);
+            if (vr_run_sync(vr_do_res_create, &w) != 0) w.err = -EFAULT;
             vdrm_res_create_rep_t rep;
             rep.rc = w.rc;
             rep.mmap_offset = w.mmap_offset;
@@ -1863,12 +1983,12 @@ void ugpu_vdrm_client_main(int cfd) {
             memset(&w, 0, sizeof(w));
             w.cl = cl;
             memcpy(&w.req, pbuf, sizeof(w.req));
-            if (sizeof(w.req) + w.req.cmd_size > req.payload_len) {
+            if ((w.req.cmd_size & 3U) != 0U || w.req.cmd_size > req.payload_len - sizeof(w.req)) {
                 (void)send_reply_msg(cfd, -EINVAL, NULL, 0, -1);
                 break;
             }
             w.cmd = (w.req.cmd_size > 0) ? (pbuf + sizeof(w.req)) : NULL;
-            vr_run_sync(vr_do_res_create_blob, &w);
+            if (vr_run_sync(vr_do_res_create_blob, &w) != 0) w.err = -EFAULT;
             (void)send_reply_msg(cfd, w.err, w.err == 0 ? &w.rep : NULL, w.err == 0 ? sizeof(w.rep) : 0U, -1);
             break;
         }
@@ -1913,23 +2033,15 @@ void ugpu_vdrm_client_main(int cfd) {
             }
             vdrm_execbuf_req_t eb;
             memcpy(&eb, pbuf, sizeof(eb));
-            size_t need = sizeof(eb) +
-                          (size_t)eb.num_bo_handles * sizeof(uint32_t) +
-                          (size_t)eb.num_in_syncobjs * sizeof(vdrm_execbuf_syncobj_t) +
-                          (size_t)eb.num_out_syncobjs * sizeof(vdrm_execbuf_syncobj_t) +
-                          (size_t)eb.cmd_size;
-            if (need > req.payload_len) {
+            size_t off_in = 0, off_out = 0, off_cmd = 0;
+            if (vdrm_validate_execbuf_payload(&eb, req.payload_len, &off_in, &off_out, &off_cmd) != 0) {
                 (void)send_reply_msg(cfd, -EINVAL, NULL, 0, -1);
                 break;
             }
-            size_t off = sizeof(eb);
-            const uint32_t *bos = (const uint32_t *)(pbuf + off);
-            off += (size_t)eb.num_bo_handles * sizeof(uint32_t);
-            const vdrm_execbuf_syncobj_t *in_s = (const vdrm_execbuf_syncobj_t *)(pbuf + off);
-            off += (size_t)eb.num_in_syncobjs * sizeof(vdrm_execbuf_syncobj_t);
-            const vdrm_execbuf_syncobj_t *out_s = (const vdrm_execbuf_syncobj_t *)(pbuf + off);
-            off += (size_t)eb.num_out_syncobjs * sizeof(vdrm_execbuf_syncobj_t);
-            const void *cmd = (eb.cmd_size > 0) ? (pbuf + off) : NULL;
+            const uint32_t *bos = (const uint32_t *)(pbuf + sizeof(eb));
+            const uint8_t *in_s = pbuf + off_in;
+            const uint8_t *out_s = pbuf + off_out;
+            const void *cmd = (eb.cmd_size > 0) ? (pbuf + off_cmd) : NULL;
 
             /* Wait on in_fence_fd if provided */
             if (in_fd >= 0 && (eb.flags & VIRTGPU_EXECBUF_FENCE_FD_IN)) {
@@ -1941,7 +2053,11 @@ void ugpu_vdrm_client_main(int cfd) {
                 uint32_t ih[16];
                 uint64_t ip[16];
                 uint32_t nc = eb.num_in_syncobjs < 16U ? eb.num_in_syncobjs : 16U;
-                for (uint32_t i = 0; i < nc; i++) { ih[i] = in_s[i].handle; ip[i] = in_s[i].point; }
+                for (uint32_t i = 0; i < nc; i++) {
+                    vdrm_execbuf_syncobj_t is;
+                    memcpy(&is, in_s + (size_t)i * sizeof(is), sizeof(is));
+                    ih[i] = is.handle; ip[i] = is.point;
+                }
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
                 vdrm_syncobj_wait_req_t wr = {
@@ -1960,9 +2076,9 @@ void ugpu_vdrm_client_main(int cfd) {
             w.cmd = cmd;
             w.want_out_fence = (eb.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) ? 1 : 0;
             w.out_fence_fd = -1;
-            vr_run_sync(vr_do_execbuf, &w);
+            if (vr_run_sync(vr_do_execbuf, &w) != 0) w.err = -EFAULT;
 
-            (void)send_reply_msg(cfd, w.err, NULL, 0, w.out_fence_fd);
+            (void)send_reply_msg(cfd, w.err, NULL, 0, (w.err == 0) ? w.out_fence_fd : -1);
             if (w.out_fence_fd >= 0) close(w.out_fence_fd);
             break;
         }
@@ -1978,7 +2094,7 @@ void ugpu_vdrm_client_main(int cfd) {
             memcpy(&w.req, pbuf, sizeof(w.req));
             w.to_host = (req.op == VDRM_OP_TRANSFER_TO_HOST) ? 1 : 0;
             w.err = 0;
-            vr_run_sync(vr_do_transfer, &w);
+            if (vr_run_sync(vr_do_transfer, &w) != 0) w.err = -EFAULT;
             (void)send_reply_msg(cfd, w.err, NULL, 0, -1);
             break;
         }
@@ -1994,39 +2110,40 @@ void ugpu_vdrm_client_main(int cfd) {
             if (!bo) { (void)send_reply_msg(cfd, -ENOENT, NULL, 0, -1); break; }
             uint64_t target_fid = bo->last_fence_id;
             int32_t err = 0;
-            for (int iter = 0; iter < 400; iter++) {
-                vr_run_sync(vr_do_poll_once, cl);
-                int done = 1;
-                if (target_fid > 0) {
-                    pthread_mutex_lock(&g_vdrm_state_mtx);
-                    for (int i = 0; i < VDRM_MAX_FENCES; i++) {
-                        if (g_vdrm_fences[i].used && g_vdrm_fences[i].fence_id == target_fid &&
-                            !g_vdrm_fences[i].signaled) {
-                            done = 0;
-                            break;
-                        }
+            int done = (target_fid == 0);
+            for (int iter = 0; iter < 400 && !done; iter++) {
+                int prc = vr_run_sync(vr_do_poll_once, cl);
+                if (prc < 0) { err = prc; break; }
+                done = 1;
+                pthread_mutex_lock(&g_vdrm_state_mtx);
+                for (int i = 0; i < VDRM_MAX_FENCES; i++) {
+                    if (g_vdrm_fences[i].used && g_vdrm_fences[i].fence_id == target_fid &&
+                        !g_vdrm_fences[i].signaled) {
+                        done = 0;
+                        break;
                     }
-                    pthread_mutex_unlock(&g_vdrm_state_mtx);
                 }
+                pthread_mutex_unlock(&g_vdrm_state_mtx);
                 if (done) break;
                 if (wr.flags & VIRTGPU_WAIT_NOWAIT) { err = -EBUSY; break; }
                 usleep(1000);
             }
+            if (!done && err == 0) err = -ETIMEDOUT;
             (void)send_reply_msg(cfd, err, NULL, 0, -1);
             break;
         }
 
         case VDRM_OP_GEM_CLOSE: {
             w_gem_close_t w = { cl, req.arg0, 0 };
-            vr_run_sync(vr_do_gem_close, &w);
+            if (vr_run_sync(vr_do_gem_close, &w) != 0) w.err = -EFAULT;
             (void)send_reply_msg(cfd, w.err, NULL, 0, -1);
             break;
         }
 
         case VDRM_OP_PRIME_HANDLE_TO_FD: {
             w_prime_export_t w = { cl, req.arg0, -1, 0 };
-            vr_run_sync(vr_do_prime_export, &w);
-            (void)send_reply_msg(cfd, w.err, NULL, 0, w.out_fd);
+            if (vr_run_sync(vr_do_prime_export, &w) != 0) w.err = -EFAULT;
+            (void)send_reply_msg(cfd, w.err, NULL, 0, (w.err == 0) ? w.out_fd : -1);
             if (w.out_fd >= 0) close(w.out_fd);
             break;
         }
@@ -2036,7 +2153,7 @@ void ugpu_vdrm_client_main(int cfd) {
             memset(&w, 0, sizeof(w));
             w.cl = cl;
             w.in_fd = in_fd;
-            vr_run_sync(vr_do_prime_import, &w);
+            if (vr_run_sync(vr_do_prime_import, &w) != 0) w.err = -EFAULT;
             in_fd = w.in_fd; /* -1 if transferred to BO, else closed at end of loop */
             (void)send_reply_msg(cfd, w.err, w.err == 0 ? &w.rep : NULL, w.err == 0 ? sizeof(w.rep) : 0U, -1);
             break;
@@ -2127,15 +2244,17 @@ void ugpu_vdrm_client_main(int cfd) {
             vdrm_syncobj_wait_req_t wr;
             memcpy(&wr, pbuf, sizeof(wr));
             int is_tl = (req.op == VDRM_OP_SYNCOBJ_TIMELINE_WAIT);
-            size_t need = sizeof(wr) + (size_t)wr.count_handles * (sizeof(uint32_t) + (is_tl ? sizeof(uint64_t) : 0U));
-            if (wr.count_handles > 64U || need > req.payload_len) {
+            if (wr.count_handles > 64U ||
+                sizeof(wr) + (size_t)wr.count_handles * (sizeof(uint32_t) + (is_tl ? sizeof(uint64_t) : 0U)) > req.payload_len) {
                 (void)send_reply_msg(cfd, -EINVAL, NULL, 0, -1);
                 break;
             }
             const uint32_t *hs = (const uint32_t *)(pbuf + sizeof(wr));
-            const uint64_t *pts = is_tl ? (const uint64_t *)(pbuf + sizeof(wr) + (size_t)wr.count_handles * sizeof(uint32_t)) : NULL;
+            uint64_t pts_buf[64];
+            if (is_tl && wr.count_handles > 0U)
+                memcpy(pts_buf, pbuf + sizeof(wr) + (size_t)wr.count_handles * sizeof(uint32_t), (size_t)wr.count_handles * sizeof(uint64_t));
             uint32_t first = 0;
-            int32_t err = handle_syncobj_wait(cl, &wr, hs, pts, &first);
+            int32_t err = handle_syncobj_wait(cl, &wr, hs, is_tl ? pts_buf : NULL, &first);
             vdrm_syncobj_wait_rep_t rep = { first, 0 };
             (void)send_reply_msg(cfd, err, err == 0 ? &rep : NULL, err == 0 ? sizeof(rep) : 0U, -1);
             break;
@@ -2145,21 +2264,21 @@ void ugpu_vdrm_client_main(int cfd) {
         case VDRM_OP_SYNCOBJ_SIGNAL: {
             uint32_t cnt = req.payload_len / (uint32_t)sizeof(uint32_t);
             const uint32_t *hs = (const uint32_t *)pbuf;
+            vdrm_ev_batch_t evb = { .n = 0, .np = 0 };
             pthread_mutex_lock(&g_vdrm_state_mtx);
             for (uint32_t i = 0; i < cnt; i++) {
                 vdrm_syncobj_t *so = find_syncobj_locked(cl, hs[i]);
                 if (so) {
                     so->point = (req.op == VDRM_OP_SYNCOBJ_SIGNAL) ? 1ULL : 0ULL;
                     if (so->point > 0ULL && so->ev_fd >= 0 && so->point >= so->ev_point) {
-                        uint64_t one = 1ULL;
-                        (void)write(so->ev_fd, &one, sizeof(one));
-                        close(so->ev_fd);
+                        vdrm_ev_push(&evb, so->ev_fd);
                         so->ev_fd = -1;
                     }
                 }
             }
             pthread_cond_broadcast(&g_vdrm_fence_cond);
             pthread_mutex_unlock(&g_vdrm_state_mtx);
+            vdrm_ev_flush(&evb);
             (void)send_reply_msg(cfd, 0, NULL, 0, -1);
             break;
         }
@@ -2167,15 +2286,19 @@ void ugpu_vdrm_client_main(int cfd) {
         case VDRM_OP_SYNCOBJ_QUERY:
         case VDRM_OP_SYNCOBJ_TIMELINE_SIGNAL: {
             uint32_t cnt = req.arg0;
-            size_t need = (size_t)cnt * (sizeof(uint32_t) + sizeof(uint64_t));
-            if (cnt > 64U || req.payload_len < need) {
+            if (cnt > 64U || req.payload_len < (size_t)cnt * (sizeof(uint32_t) + sizeof(uint64_t))) {
                 (void)send_reply_msg(cfd, -EINVAL, NULL, 0, -1);
                 break;
             }
             const uint32_t *hs = (const uint32_t *)pbuf;
-            uint64_t pts_out[64];
-            const uint64_t *pts_in = (const uint64_t *)(pbuf + (size_t)cnt * sizeof(uint32_t));
-            vr_run_sync(vr_do_poll_once, cl);
+            uint64_t pts_out[64], pts_in[64];
+            if (cnt > 0U) memcpy(pts_in, pbuf + (size_t)cnt * sizeof(uint32_t), (size_t)cnt * sizeof(uint64_t));
+            int prc = vr_run_sync(vr_do_poll_once, cl);
+            if (prc < 0) {
+                (void)send_reply_msg(cfd, prc, NULL, 0, -1);
+                break;
+            }
+            vdrm_ev_batch_t evb = { .n = 0, .np = 0 };
             pthread_mutex_lock(&g_vdrm_state_mtx);
             for (uint32_t i = 0; i < cnt; i++) {
                 vdrm_syncobj_t *so = find_syncobj_locked(cl, hs[i]);
@@ -2184,15 +2307,14 @@ void ugpu_vdrm_client_main(int cfd) {
                 } else if (so && pts_in[i] > so->point) {
                     so->point = pts_in[i];
                     if (so->ev_fd >= 0 && so->point >= so->ev_point) {
-                        uint64_t one = 1ULL;
-                        (void)write(so->ev_fd, &one, sizeof(one));
-                        close(so->ev_fd);
+                        vdrm_ev_push(&evb, so->ev_fd);
                         so->ev_fd = -1;
                     }
                 }
             }
             if (req.op == VDRM_OP_SYNCOBJ_TIMELINE_SIGNAL) pthread_cond_broadcast(&g_vdrm_fence_cond);
             pthread_mutex_unlock(&g_vdrm_state_mtx);
+            vdrm_ev_flush(&evb);
             if (req.op == VDRM_OP_SYNCOBJ_QUERY) {
                 (void)send_reply_msg(cfd, 0, pts_out, cnt * (uint32_t)sizeof(uint64_t), -1);
             } else {
@@ -2209,6 +2331,7 @@ void ugpu_vdrm_client_main(int cfd) {
             vdrm_syncobj_transfer_t tr;
             memcpy(&tr, pbuf, sizeof(tr));
             int32_t err = 0;
+            vdrm_ev_batch_t evb = { .n = 0, .np = 0 };
             pthread_mutex_lock(&g_vdrm_state_mtx);
             vdrm_syncobj_t *src = find_syncobj_locked(cl, tr.src_handle);
             vdrm_syncobj_t *dst = find_syncobj_locked(cl, tr.dst_handle);
@@ -2217,10 +2340,15 @@ void ugpu_vdrm_client_main(int cfd) {
                 uint64_t val = tr.dst_point ? tr.dst_point : src->point;
                 if (src->point >= (tr.src_point ? tr.src_point : 1ULL)) {
                     if (val > dst->point) dst->point = val;
+                    if (dst->ev_fd >= 0 && dst->point >= dst->ev_point) {
+                        vdrm_ev_push(&evb, dst->ev_fd);
+                        dst->ev_fd = -1;
+                    }
                 }
                 pthread_cond_broadcast(&g_vdrm_fence_cond);
             }
             pthread_mutex_unlock(&g_vdrm_state_mtx);
+            vdrm_ev_flush(&evb);
             (void)send_reply_msg(cfd, err, NULL, 0, -1);
             break;
         }
@@ -2230,22 +2358,26 @@ void ugpu_vdrm_client_main(int cfd) {
                 (void)send_reply_msg(cfd, -EINVAL, NULL, 0, -1);
                 break;
             }
+            int32_t vrc = vdrm_validate_eventfd(in_fd);
+            if (vrc != 0) { (void)send_reply_msg(cfd, vrc, NULL, 0, -1); break; }
             vdrm_syncobj_eventfd_req_t er;
             memcpy(&er, pbuf, sizeof(er));
             int32_t err = 0;
+            int sig_fd = -1, old_ev = -1;
             pthread_mutex_lock(&g_vdrm_state_mtx);
             vdrm_syncobj_t *so = find_syncobj_locked(cl, er.handle);
             if (!so) err = -ENOENT;
             else if (so->point >= (er.point ? er.point : 1ULL)) {
-                uint64_t one = 1ULL;
-                (void)write(in_fd, &one, sizeof(one));
+                sig_fd = in_fd; in_fd = -1;
             } else {
-                if (so->ev_fd >= 0) close(so->ev_fd);
+                old_ev = so->ev_fd;
                 so->ev_fd = in_fd;
                 so->ev_point = er.point ? er.point : 1ULL;
                 in_fd = -1;
             }
             pthread_mutex_unlock(&g_vdrm_state_mtx);
+            if (old_ev >= 0) close(old_ev);
+            if (sig_fd >= 0) { const uint64_t one = 1ULL; vdrm_write_nb(sig_fd, &one, sizeof(one)); close(sig_fd); }
             (void)send_reply_msg(cfd, err, NULL, 0, -1);
             break;
         }

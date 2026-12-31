@@ -174,17 +174,16 @@ typedef struct {
 } xcb_api_t;
 
 static xcb_api_t g_xcb;
+static pthread_once_t g_xcb_once = PTHREAD_ONCE_INIT;
 
-static int xcb_load_once(void) {
-    if (g_xcb.loaded) return g_xcb.libxcb ? 0 : -1;
-    g_xcb.loaded = 1;
+static void xcb_load_impl(void) {
     /* Runtime dlopen() of guest X11/XCB libraries (0 link-time dependency, not bundled):
      *   - libxcb.so.1 / libxcb.so, libxcb-shm.so.0 / libxcb-shm.so,
      *     libxcb-dri3.so.0 / libxcb-dri3.so : XCB (MIT License)
      *   - libX11.so.6 / libX11.so           : X.Org libX11 (MIT License) */
     g_xcb.libxcb = dlopen("libxcb.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!g_xcb.libxcb) g_xcb.libxcb = dlopen("libxcb.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!g_xcb.libxcb) return -1;
+    if (!g_xcb.libxcb) return;
 
 #define LX(f) *(void **)(&g_xcb.f) = dlsym(g_xcb.libxcb, #f)
     LX(xcb_connect); LX(xcb_disconnect); LX(xcb_connection_has_error);
@@ -224,7 +223,12 @@ static int xcb_load_once(void) {
         *(void **)(&g_xcb.xcb_dri3_query_version_reply) = dlsym(g_xcb.libdri3, "xcb_dri3_query_version_reply");
         *(void **)(&g_xcb.xcb_dri3_pixmap_from_buffer_checked) = dlsym(g_xcb.libdri3, "xcb_dri3_pixmap_from_buffer_checked");
     }
-    return g_xcb.xcb_connect ? 0 : -1;
+    g_xcb.loaded = g_xcb.xcb_connect ? 1 : 0;
+}
+
+static int xcb_load_once(void) {
+    pthread_once(&g_xcb_once, xcb_load_impl);
+    return g_xcb.loaded ? 0 : -1;
 }
 
 typedef enum {
@@ -273,10 +277,10 @@ struct wsi_surface {
     pthread_mutex_t     pres_mtx;
     pthread_cond_t      pres_cv;
     pthread_t           pres_thr;
-    int                 pres_started;
+    _Atomic int         pres_started;
     int                 pres_stop;
     int                 pres_active;
-    pid_t               pres_owner_pid;
+    _Atomic int         pres_owner_pid;
 
     uint32_t            q_slot[UGPU_WSI_MAX_SLOTS];
     int                 q_fence[UGPU_WSI_MAX_SLOTS];
@@ -862,7 +866,7 @@ static int x11_do_present_slot(wsi_surface_t *ws, uint32_t slot_idx, int fence_f
         static int dbg_cnt = 0;
         if (dbg_cnt++ < 3) {
             uint8_t px[4] = {0,0,0,0};
-            if (sl->map) memcpy(px, sl->map, 4);
+            if (sl->map && sl->buf_size >= 4U) memcpy(px, sl->map, 4);
             fprintf(stderr, "[wsi_x11] present slot=%u mode=%s win=0x%x depth=%u map=%p px0=[%u,%u,%u,%u]\n",
                     slot_idx, wsi_x11_mode_name(ws), ws->win, ws->depth, sl->map, px[0], px[1], px[2], px[3]);
         }
@@ -929,6 +933,10 @@ static int x11_do_present_slot(wsi_surface_t *ws, uint32_t slot_idx, int fence_f
     }
 
     if (ws->mode == X11_MODE_SHM_MEMFD && ws->bridge_seg[slot_idx] && ws->bridge_map[slot_idx] && sl->map) {
+        if (ws->width == 0 || ws->height == 0 || sl->stride < ws->width) return -1;
+        uint64_t d_need = (uint64_t)ws->width * (uint64_t)ws->height * 4ULL;
+        uint64_t s_need = ((uint64_t)(ws->height - 1U) * (uint64_t)sl->stride + (uint64_t)ws->width) * 4ULL;
+        if (d_need > (uint64_t)ws->bridge_size || s_need > (uint64_t)sl->buf_size) return -1;
         /* Drain the PREVIOUS X11 ShmPutImage sync fence for THIS bridge slot before overwriting it!
          * Because bridge_map is triple-buffered and each slot gets its own pipelined GetInputFocus
          * cookie right after ShmPutImage, this reply is already sitting in the socket buffer from
@@ -1000,6 +1008,9 @@ static int x11_do_present_slot(wsi_surface_t *ws, uint32_t slot_idx, int fence_f
     }
 
     if (sl->map && g_xcb.xcb_put_image) {
+        if (ws->width == 0 || ws->height == 0 || sl->stride < ws->width) return -1;
+        uint64_t s_need = ((uint64_t)(ws->height - 1U) * (uint64_t)sl->stride + (uint64_t)ws->width) * 4ULL;
+        if (s_need > (uint64_t)sl->buf_size) return -1;
         /* Chunked rows to stay under X11 max request length (256 KiB) */
         uint64_t s_start = 1, s_end = 5;
         if (is_dmabuf) (void)ioctl(sl->fd, DMA_BUF_IOCTL_SYNC, &s_start);
@@ -1136,26 +1147,33 @@ static void *x11_present_thread_main(void *arg) {
 }
 
 static void x11_stop_present_thread(wsi_surface_t *ws) {
-    if (!ws || !ws->pres_started) return;
-    if (ws->pres_owner_pid != getpid()) {
+    if (!ws || !atomic_load_explicit(&ws->pres_started, memory_order_acquire)) return;
+    if (atomic_load_explicit(&ws->pres_owner_pid, memory_order_acquire) != (int)getpid()) {
         /* Post-fork child did not inherit the thread */
-        ws->pres_started = 0;
+        atomic_store_explicit(&ws->pres_started, 0, memory_order_release);
         ws->q_count = 0;
         ws->pres_active = 0;
         return;
     }
     pthread_mutex_lock(&ws->pres_mtx);
+    if (!atomic_load_explicit(&ws->pres_started, memory_order_relaxed)) {
+        pthread_mutex_unlock(&ws->pres_mtx);
+        return;
+    }
     ws->pres_stop = 1;
     pthread_cond_broadcast(&ws->pres_cv);
     pthread_mutex_unlock(&ws->pres_mtx);
     pthread_join(ws->pres_thr, NULL);
-    ws->pres_started = 0;
+    pthread_mutex_lock(&ws->pres_mtx);
+    atomic_store_explicit(&ws->pres_started, 0, memory_order_release);
     ws->pres_stop = 0;
+    pthread_mutex_unlock(&ws->pres_mtx);
 }
 
 void wsi_x11_flush_sync(wsi_surface_t *ws) {
     if (!ws) return;
-    if (ws->pres_started && ws->pres_owner_pid == getpid()) {
+    if (atomic_load_explicit(&ws->pres_started, memory_order_acquire) &&
+        atomic_load_explicit(&ws->pres_owner_pid, memory_order_acquire) == (int)getpid()) {
         pthread_mutex_lock(&ws->pres_mtx);
         while (ws->q_count > 0 || ws->pres_active || ws->drain_last_req) {
             pthread_cond_wait(&ws->pres_cv, &ws->pres_mtx);
@@ -1183,7 +1201,9 @@ void wsi_x11_flush_sync(wsi_surface_t *ws) {
 }
 
 void wsi_x11_wait_slot(wsi_surface_t *ws, uint32_t slot_idx) {
-    if (!ws || !ws->pres_started || ws->pres_owner_pid != getpid() || ws->nslots == 0) return;
+    if (!ws || !atomic_load_explicit(&ws->pres_started, memory_order_acquire) ||
+        atomic_load_explicit(&ws->pres_owner_pid, memory_order_acquire) != (int)getpid() ||
+        ws->nslots == 0) return;
     uint32_t slot = slot_idx % ws->nslots;
     pthread_mutex_lock(&ws->pres_mtx);
     while (ws->slot_busy[slot]) {
@@ -1203,7 +1223,8 @@ void wsi_x11_begin_swap(wsi_surface_t *ws) {
 
 int wsi_x11_can_async_present(wsi_surface_t *ws) {
     if (!ws || !ws->wd || !ws->wd->conn || ws->present_count == 0) return 0;
-    if (ws->pres_started && ws->pres_owner_pid != getpid()) return 0;
+    if (atomic_load_explicit(&ws->pres_started, memory_order_acquire) &&
+        atomic_load_explicit(&ws->pres_owner_pid, memory_order_acquire) != (int)getpid()) return 0;
     return ((ws->nslots >= 3 && ws->mode == X11_MODE_DRI3_DMABUF) ||
             (ws->nslots >= 2 &&
              (ws->mode == X11_MODE_SHM_MEMFD || ws->mode == X11_MODE_SHM_DMABUF))) ? 1 : 0;
@@ -1267,18 +1288,25 @@ int wsi_x11_present_damage(wsi_surface_t *ws, uint32_t slot_idx, int fence_fd,
                        (ws->mode == X11_MODE_SHM_MEMFD || ws->mode == X11_MODE_SHM_DMABUF))));
 
     if (can_async) {
-        pid_t me = getpid();
-        if (ws->pres_started && ws->pres_owner_pid != me) {
+        int me = (int)getpid();
+        int started = atomic_load_explicit(&ws->pres_started, memory_order_acquire);
+        if (started && atomic_load_explicit(&ws->pres_owner_pid, memory_order_acquire) != me) {
             can_async = 0;
-        } else if (!ws->pres_started) {
-            ws->pres_stop = 0;
-            ws->pres_owner_pid = me;
-            ws->last_geom_ns = ugpu_now_ns();
-            if (pthread_create(&ws->pres_thr, NULL, x11_present_thread_main, ws) == 0) {
-                ws->pres_started = 1;
-            } else {
+        } else if (!started) {
+            pthread_mutex_lock(&ws->pres_mtx);
+            if (!atomic_load_explicit(&ws->pres_started, memory_order_relaxed)) {
+                ws->pres_stop = 0;
+                atomic_store_explicit(&ws->pres_owner_pid, me, memory_order_release);
+                ws->last_geom_ns = ugpu_now_ns();
+                if (pthread_create(&ws->pres_thr, NULL, x11_present_thread_main, ws) == 0) {
+                    atomic_store_explicit(&ws->pres_started, 1, memory_order_release);
+                } else {
+                    can_async = 0;
+                }
+            } else if (atomic_load_explicit(&ws->pres_owner_pid, memory_order_acquire) != me) {
                 can_async = 0;
             }
+            pthread_mutex_unlock(&ws->pres_mtx);
         }
     }
 

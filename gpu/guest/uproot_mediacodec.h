@@ -66,6 +66,17 @@ int umc_encode(umc_session_t *s, const void *y_plane, const void *uv_plane,
 /* Poll for a delayed encoded bitstream packet without queueing new input. */
 int umc_poll_encode(umc_session_t *s, uint32_t timeout_ms, ugpu_mc_encode_rep_t *out_rep);
 
+/* Persistent host DMA-BUF surface allocator client (reclaimed by uproot-gpud on close/SIGKILL). */
+typedef struct umc_surf_client umc_surf_client_t;
+
+umc_surf_client_t *umc_surf_client_open(void);
+void               umc_surf_client_close(umc_surf_client_t *c);
+int                umc_surf_alloc_dmabuf(umc_surf_client_t *c, uint32_t size,
+                                         uint32_t width, uint32_t height,
+                                         int *out_fd, uint32_t *out_surf_id,
+                                         uint32_t *out_buf_size);
+int                umc_surf_free_dmabuf(umc_surf_client_t *c, uint32_t surf_id);
+
 #ifdef __cplusplus
 }
 #endif

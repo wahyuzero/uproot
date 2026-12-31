@@ -17,6 +17,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -242,9 +243,30 @@ static void on_wl_global(void *data, void *reg, uint32_t name, const char *iface
 }
 static void on_wl_global_remove(void *data, void *reg, uint32_t name) { (void)data; (void)reg; (void)name; }
 
+static int str_icontains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
 static int test_wayland_live(void) {
     const char *wld = getenv("WAYLAND_DISPLAY");
-    if (!wld || !wld[0]) return 0;
+    if (!wld || !wld[0]) {
+        printf("SKIP_WAYLAND_WSI: WAYLAND_DISPLAY not set\n");
+        return 0;
+    }
     void *lwl  = dlopen("libwayland-client.so.0", RTLD_NOW);
     void *lwle = dlopen("libwayland-egl.so.1", RTLD_NOW);
     if (!lwl || !lwle) return -1;
@@ -345,6 +367,24 @@ int main(void) {
     const char *gl_ven = (const char *)p_glGetString(GL_VENDOR);
     const char *gl_ren = (const char *)p_glGetString(GL_RENDERER);
     const char *gl_ver = (const char *)p_glGetString(GL_VERSION);
+    if (!gl_ven || !gl_ren || !gl_ver) {
+        fprintf(stderr, "glGetString returned NULL (ven=%p ren=%p ver=%p)\n",
+                (const void *)gl_ven, (const void *)gl_ren, (const void *)gl_ver);
+        return 1;
+    }
+    if (maj < 1 || (maj == 1 && min < 4)) {
+        fprintf(stderr, "EGL version %d.%d < 1.4\n", maj, min);
+        return 1;
+    }
+    if (!strstr(gl_ver, "OpenGL ES 3.")) {
+        fprintf(stderr, "Unexpected GLES version (expected OpenGL ES 3.x): %s\n", gl_ver);
+        return 1;
+    }
+    if (str_icontains(gl_ren, "llvmpipe") || str_icontains(gl_ren, "softpipe") ||
+        str_icontains(gl_ren, "swiftshader") || str_icontains(gl_ren, "lavapipe")) {
+        fprintf(stderr, "Software renderer rejected: %s\n", gl_ren);
+        return 1;
+    }
     printf("PASS_IDENTITY: egl=%d.%d vendor=%s gl=%s | %s | %s\n", maj, min, ev, gl_ven, gl_ren, gl_ver);
 
     /* Test 2: VAO + VBO + glMapBufferRange/glUnmapBuffer */
@@ -469,6 +509,10 @@ int main(void) {
 
     /* Test 6: fork() safety after eglInitialize() */
     pid_t fp = fork();
+    if (fp < 0) {
+        perror("fork");
+        return 1;
+    }
     if (fp == 0) {
         EGLDisplay cdpy = p_eglGetDisplay(EGL_DEFAULT_DISPLAY);
         EGLint cm = 0, cn = 0;
@@ -484,10 +528,13 @@ int main(void) {
         p_glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, cpx);
         _exit((cpx[0] == 0 && cpx[1] == 255 && cpx[2] == 0) ? 0 : 4);
     }
-    int wst = 0;
-    waitpid(fp, &wst, 0);
-    if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
-        fprintf(stderr, "fork() child EGL failed: status=0x%x\n", wst);
+    int wst = -1;
+    pid_t wp;
+    do {
+        wp = waitpid(fp, &wst, 0);
+    } while (wp < 0 && errno == EINTR);
+    if (wp != fp || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        fprintf(stderr, "fork() child EGL failed: wp=%d status=0x%x\n", (int)wp, wst);
         return 1;
     }
     /* Verify parent context still works cleanly after child exit! */

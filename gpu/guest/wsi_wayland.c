@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,14 +183,14 @@ static struct {
     const struct wl_interface *wl_callback_interface;
 } g_wl;
 
-static int wl_load_once(void) {
-    if (g_wl.loaded) return g_wl.libwl ? 0 : -1;
-    g_wl.loaded = 1;
+static pthread_once_t g_wl_once = PTHREAD_ONCE_INIT;
+
+static void wl_load_impl(void) {
     /* Runtime dlopen() of guest Wayland client library (0 link-time dependency, not bundled):
      *   - libwayland-client.so.0 : Wayland (MIT License) */
     g_wl.libwl = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!g_wl.libwl) g_wl.libwl = dlopen("libwayland-client.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!g_wl.libwl) return -1;
+    if (!g_wl.libwl) return;
 
 #define LW(f) *(void **)(&g_wl.f) = dlsym(g_wl.libwl, #f)
     LW(wl_display_connect); LW(wl_display_disconnect); LW(wl_display_get_fd);
@@ -208,8 +209,12 @@ static int wl_load_once(void) {
     g_wl.wl_callback_interface = (const struct wl_interface *)dlsym(g_wl.libwl, "wl_callback_interface");
 #undef LW
     g_dmabuf_buf_types[0] = g_wl.wl_buffer_interface;
+    g_wl.loaded = (g_wl.wl_display_connect && g_wl.wl_proxy_marshal_constructor && g_wl.wl_shm_interface) ? 1 : 0;
+}
 
-    return (g_wl.wl_display_connect && g_wl.wl_proxy_marshal_constructor && g_wl.wl_shm_interface) ? 0 : -1;
+static int wl_load_once(void) {
+    pthread_once(&g_wl_once, wl_load_impl);
+    return g_wl.loaded ? 0 : -1;
 }
 
 typedef struct {
@@ -771,11 +776,15 @@ int wsi_wl_present_damage(wsi_surface_t *ws, uint32_t slot_idx, int fence_fd,
 
     if (!ws->use_direct_fd && ws->bridge_map[slot_idx] && ws->slots[slot_idx].map) {
         wsi_slot_t *sl = &ws->slots[slot_idx];
+        if (ws->width == 0 || ws->height == 0 || sl->stride < ws->width) return -1;
+        uint64_t dst_need = (uint64_t)ws->width * (uint64_t)ws->height * 4ULL;
+        uint64_t src_need = ((uint64_t)(ws->height - 1U) * (uint64_t)sl->stride + (uint64_t)ws->width) * 4ULL;
+        if (dst_need > (uint64_t)ws->bridge_size || src_need > (uint64_t)sl->buf_size) return -1;
         uint64_t s_start = 1, s_end = 5;
         int is_dmabuf = (sl->backing_type == UGPU_BACKING_AHB_DMABUF);
         if (is_dmabuf) (void)ioctl(sl->fd, DMA_BUF_IOCTL_SYNC, &s_start);
         if (sl->stride == ws->width) {
-            memcpy(ws->bridge_map[slot_idx], sl->map, (size_t)ws->width * (size_t)ws->height * 4UL);
+            memcpy(ws->bridge_map[slot_idx], sl->map, (size_t)dst_need);
         } else {
             size_t row_b = (size_t)ws->width * 4UL;
             size_t s_pitch = (size_t)sl->stride * 4UL;

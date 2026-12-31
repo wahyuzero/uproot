@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 #include "va_abi.h"
 #include "uproot_mediacodec.h"
+#include "vaapi_dmabuf.h"
 #include "../common/uproot_gpu_ring.h"
 
 #include <errno.h>
@@ -58,6 +59,9 @@ typedef struct {
     size_t          mem_size;
     int             mfd;
     uint8_t        *map;
+    uint32_t        host_surf_id;
+    uint32_t        backing_kind;
+    int             is_dmabuf;
     VASurfaceStatus status;
     int             has_frame;
     VAContextID     owner_ctx;
@@ -74,6 +78,8 @@ typedef struct {
     size_t       alloc_size;
     int          is_derived_surface;
     VASurfaceID  derived_surf_id;
+    int          mapped;
+    int          mapped_write;
 } va_buffer_t;
 
 typedef struct {
@@ -126,6 +132,7 @@ typedef struct {
 typedef struct {
     pthread_mutex_t     mtx;
     ugpu_mc_probe_rep_t probe;
+    va_dmabuf_pool_t    dmabuf_pool;
     char                vendor_str[128];
     uint32_t            next_id;
     va_config_t         configs[MAX_CONFIGS];
@@ -386,6 +393,7 @@ static void store_decoded_nv12_into_surface(va_surface_t *s, const uint8_t *src,
     uint32_t cw = rep->width < s->width ? rep->width : s->width;
     uint32_t ch = rep->height < s->height ? rep->height : s->height;
     uint32_t sstr = rep->stride ? rep->stride : rep->width;
+    va_dmabuf_sync_begin(s->mfd, s->is_dmabuf, 1);
     for (uint32_t y = 0; y < ch; y++) {
         memcpy(s->map + (size_t)y * s->stride, src + (size_t)y * sstr, cw);
     }
@@ -394,6 +402,7 @@ static void store_decoded_nv12_into_surface(va_surface_t *s, const uint8_t *src,
     for (uint32_t y = 0; y < ch / 2U; y++) {
         memcpy(dst_uv + (size_t)y * s->stride, src_uv + (size_t)y * sstr, cw);
     }
+    va_dmabuf_sync_end(s->mfd, s->is_dmabuf, 1);
     s->has_frame = 1;
     s->status = VASurfaceReady;
 }
@@ -609,10 +618,12 @@ static VAStatus uproot_vaCreateSurfaces2(VADriverContextP ctx, unsigned int form
         return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
     va_drv_t *d = (va_drv_t *)ctx->pDriverData;
 
-    uint32_t stride = (width + 15U) & ~15U;
+    /* Align NV12 pitch to 64 B so DRM_FORMAT_MOD_LINEAR imports cleanly on Adreno/Freedreno
+     * and Mali/Zink; va_dmabuf_alloc_surface() rounds total size up to host page size. */
+    uint32_t stride = (width + 63U) & ~63U;
     uint32_t ah = (height + 1U) & ~1U;
     uint32_t uv_off = stride * ah;
-    size_t msz = ((size_t)uv_off + (size_t)stride * (ah / 2U) + 4095U) & ~4095U;
+    size_t msz = (size_t)uv_off + (size_t)stride * (ah / 2U);
 
     pthread_mutex_lock(&d->mtx);
     unsigned int created = 0;
@@ -620,13 +631,13 @@ static VAStatus uproot_vaCreateSurfaces2(VADriverContextP ctx, unsigned int form
         va_surface_t *s = NULL;
         for (int i = 0; i < MAX_SURFACES; i++) if (!d->surfaces[i].used) { s = &d->surfaces[i]; break; }
         if (!s) break;
-        int mfd = ugpu_create_memfd("uproot_va_surf", msz);
-        if (mfd < 0) break;
-        uint8_t *mm = (uint8_t *)mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-        if (mm == MAP_FAILED) { close(mfd); break; }
+        va_dmabuf_alloc_t ba;
+        if (va_dmabuf_alloc_surface(&d->dmabuf_pool, msz, width, height, &ba) != 0) break;
         /* Initialize NV12 surface to neutral video black (Y=16, UV=128) instead of 0x00 (neon green) */
-        memset(mm, 16, uv_off);
-        memset(mm + uv_off, 128, (size_t)stride * (ah / 2U));
+        va_dmabuf_sync_begin(ba.fd, ba.is_dmabuf, 1);
+        memset(ba.map, 16, uv_off);
+        memset(ba.map + uv_off, 128, (size_t)stride * (ah / 2U));
+        va_dmabuf_sync_end(ba.fd, ba.is_dmabuf, 1);
         memset(s, 0, sizeof(*s));
         s->used = 1;
         s->id = alloc_id(d);
@@ -634,9 +645,12 @@ static VAStatus uproot_vaCreateSurfaces2(VADriverContextP ctx, unsigned int form
         s->height = height;
         s->stride = stride;
         s->uv_offset = uv_off;
-        s->mem_size = msz;
-        s->mfd = mfd;
-        s->map = mm;
+        s->mem_size = ba.mem_size;
+        s->mfd = ba.fd;
+        s->map = ba.map;
+        s->host_surf_id = ba.host_surf_id;
+        s->backing_kind = ba.backing_kind;
+        s->is_dmabuf = ba.is_dmabuf;
         s->status = VASurfaceReady;
         surfaces[k] = s->id;
         created++;
@@ -644,7 +658,10 @@ static VAStatus uproot_vaCreateSurfaces2(VADriverContextP ctx, unsigned int form
     if (created < num_surfaces) {
         for (unsigned int k = 0; k < created; k++) {
             va_surface_t *s = find_surf(d, surfaces[k]);
-            if (s) { munmap(s->map, s->mem_size); close(s->mfd); s->used = 0; }
+            if (s) {
+                va_dmabuf_free_surface(&d->dmabuf_pool, s->mfd, s->map, s->mem_size, s->host_surf_id);
+                s->mfd = -1; s->map = NULL; s->host_surf_id = 0U; s->used = 0;
+            }
         }
         pthread_mutex_unlock(&d->mtx);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -665,9 +682,8 @@ static VAStatus uproot_vaDestroySurfaces(VADriverContextP ctx, VASurfaceID *list
     for (int i = 0; i < num; i++) {
         va_surface_t *s = find_surf(d, list[i]);
         if (s) {
-            if (s->map) munmap(s->map, s->mem_size);
-            if (s->mfd >= 0) close(s->mfd);
-            s->used = 0;
+            va_dmabuf_free_surface(&d->dmabuf_pool, s->mfd, s->map, s->mem_size, s->host_surf_id);
+            s->mfd = -1; s->map = NULL; s->host_surf_id = 0U; s->used = 0;
         }
     }
     pthread_mutex_unlock(&d->mtx);
@@ -770,7 +786,6 @@ static VAStatus uproot_vaBufferSetNumElements(VADriverContextP ctx, VABufferID b
 }
 
 static VAStatus uproot_vaMapBuffer2(VADriverContextP ctx, VABufferID buf_id, void **pbuf, uint32_t flags) {
-    (void)flags;
     va_drv_t *d = (va_drv_t *)ctx->pDriverData;
     pthread_mutex_lock(&d->mtx);
     va_buffer_t *b = find_buf(d, buf_id);
@@ -778,6 +793,12 @@ static VAStatus uproot_vaMapBuffer2(VADriverContextP ctx, VABufferID buf_id, voi
     if (b->is_derived_surface) {
         va_surface_t *s = find_surf(d, b->derived_surf_id);
         if (!s || !s->map) { pthread_mutex_unlock(&d->mtx); return VA_STATUS_ERROR_INVALID_SURFACE; }
+        int for_write = (flags == 0U || (flags & 2U) != 0U) ? 1 : 0;
+        if (!b->mapped) {
+            va_dmabuf_sync_begin(s->mfd, s->is_dmabuf, for_write);
+            b->mapped = 1;
+            b->mapped_write = for_write;
+        }
         *pbuf = s->map;
     } else {
         *pbuf = b->data;
@@ -793,9 +814,15 @@ static VAStatus uproot_vaMapBuffer(VADriverContextP ctx, VABufferID buf_id, void
 static VAStatus uproot_vaUnmapBuffer(VADriverContextP ctx, VABufferID buf_id) {
     va_drv_t *d = (va_drv_t *)ctx->pDriverData;
     pthread_mutex_lock(&d->mtx);
-    int ok = (find_buf(d, buf_id) != NULL);
+    va_buffer_t *b = find_buf(d, buf_id);
+    if (b && b->is_derived_surface && b->mapped) {
+        va_surface_t *s = find_surf(d, b->derived_surf_id);
+        if (s) va_dmabuf_sync_end(s->mfd, s->is_dmabuf, b->mapped_write);
+        b->mapped = 0;
+        b->mapped_write = 0;
+    }
     pthread_mutex_unlock(&d->mtx);
-    return ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_BUFFER;
+    return b ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_BUFFER;
 }
 
 static VAStatus uproot_vaDestroyBuffer(VADriverContextP ctx, VABufferID buf_id) {
@@ -803,6 +830,12 @@ static VAStatus uproot_vaDestroyBuffer(VADriverContextP ctx, VABufferID buf_id) 
     pthread_mutex_lock(&d->mtx);
     va_buffer_t *b = find_buf(d, buf_id);
     if (!b) { pthread_mutex_unlock(&d->mtx); return VA_STATUS_ERROR_INVALID_BUFFER; }
+    if (b->is_derived_surface && b->mapped) {
+        va_surface_t *s = find_surf(d, b->derived_surf_id);
+        if (s) va_dmabuf_sync_end(s->mfd, s->is_dmabuf, b->mapped_write);
+        b->mapped = 0;
+        b->mapped_write = 0;
+    }
     if (!b->is_derived_surface) free(b->data);
     b->data = NULL;
     b->used = 0;
@@ -931,7 +964,9 @@ static VAStatus va_end_picture_encode(va_drv_t *d, va_context_t *c, va_surface_t
     memset(&rep, 0, sizeof(rep));
     uint32_t fl = UGPU_MC_FLAG_DRAIN | (is_idr ? UGPU_MC_FLAG_KEYFRAME : 0U);
     int64_t pts = (int64_t)(c->frame_seq++ * 33333ULL);
+    va_dmabuf_sync_begin(s->mfd, s->is_dmabuf, 0);
     int rc = umc_encode(c->mc, s->map, s->map + s->uv_offset, s->width, s->height, s->stride, pts, fl, 80, &rep);
+    va_dmabuf_sync_end(s->mfd, s->is_dmabuf, 0);
     if (rc != 0) return VA_STATUS_ERROR_OPERATION_FAILED;
     for (int p = 0; p < 3 && !rep.has_packet; p++) {
         (void)umc_poll_encode(c->mc, 40, &rep);
@@ -1335,6 +1370,7 @@ static VAStatus uproot_vaGetImage(VADriverContextP ctx, VASurfaceID surface,
     if (cw > im->va_img.width) cw = im->va_img.width;
     if (ch > im->va_img.height) ch = im->va_img.height;
 
+    va_dmabuf_sync_begin(s->mfd, s->is_dmabuf, 0);
     for (uint32_t r = 0; r < ch; r++) {
         memcpy(dst + im->va_img.offsets[0] + (size_t)r * im->va_img.pitches[0],
                s->map + (size_t)r * s->stride, cw);
@@ -1353,6 +1389,7 @@ static VAStatus uproot_vaGetImage(VADriverContextP ctx, VASurfaceID surface,
             for (uint32_t c = 0; c < cw / 2U; c++) { du[c] = ruv[c * 2U]; dv[c] = ruv[c * 2U + 1U]; }
         }
     }
+    va_dmabuf_sync_end(s->mfd, s->is_dmabuf, 0);
     pthread_mutex_unlock(&d->mtx);
     return VA_STATUS_SUCCESS;
 }
@@ -1376,6 +1413,7 @@ static VAStatus uproot_vaPutImage(VADriverContextP ctx, VASurfaceID surface, VAI
     if (cw > im->va_img.width) cw = im->va_img.width;
     if (ch > im->va_img.height) ch = im->va_img.height;
 
+    va_dmabuf_sync_begin(s->mfd, s->is_dmabuf, 1);
     for (uint32_t r = 0; r < ch; r++) {
         memcpy(s->map + (size_t)r * s->stride,
                src + im->va_img.offsets[0] + (size_t)r * im->va_img.pitches[0], cw);
@@ -1394,6 +1432,7 @@ static VAStatus uproot_vaPutImage(VADriverContextP ctx, VASurfaceID surface, VAI
             for (uint32_t c = 0; c < cw / 2U; c++) { ruv[c * 2U] = su[c]; ruv[c * 2U + 1U] = sv[c]; }
         }
     }
+    va_dmabuf_sync_end(s->mfd, s->is_dmabuf, 1);
     pthread_mutex_unlock(&d->mtx);
     return VA_STATUS_SUCCESS;
 }
@@ -1410,6 +1449,7 @@ static VAStatus uproot_vaExportSurfaceHandle(VADriverContextP ctx, VASurfaceID s
      * pending AMediaCodec decode output is materialized before exporting the FD
      * (0 ns fast-path when s->has_frame is already 1 or on unused probe surfaces). */
     if (!s->has_frame && s->owner_ctx != 0) va_sync_surface_locked(d, s);
+    va_dmabuf_sync_flush_export(s->mfd, s->is_dmabuf);
     int dfd = dup(s->mfd);
     if (dfd < 0) { pthread_mutex_unlock(&d->mtx); return VA_STATUS_ERROR_ALLOCATION_FAILED; }
     VADRMPRIMESurfaceDescriptor *desc = (VADRMPRIMESurfaceDescriptor *)descriptor;
@@ -1481,10 +1521,14 @@ static VAStatus uproot_vaTerminate(VADriverContextP ctx) {
     }
     for (int i = 0; i < MAX_SURFACES; i++) {
         if (d->surfaces[i].used) {
-            if (d->surfaces[i].map) munmap(d->surfaces[i].map, d->surfaces[i].mem_size);
-            if (d->surfaces[i].mfd >= 0) close(d->surfaces[i].mfd);
+            va_dmabuf_free_surface(&d->dmabuf_pool, d->surfaces[i].mfd, d->surfaces[i].map,
+                                   d->surfaces[i].mem_size, d->surfaces[i].host_surf_id);
+            d->surfaces[i].mfd = -1;
+            d->surfaces[i].map = NULL;
+            d->surfaces[i].host_surf_id = 0U;
         }
     }
+    va_dmabuf_pool_destroy(&d->dmabuf_pool);
     pthread_mutex_destroy(&d->mtx);
     free(d);
     ctx->pDriverData = NULL;
@@ -1530,6 +1574,7 @@ static VAStatus uproot_va_driver_init(VADriverContextP ctx) {
     va_drv_t *d = (va_drv_t *)calloc(1, sizeof(*d));
     if (!d) return VA_STATUS_ERROR_ALLOCATION_FAILED;
     pthread_mutex_init(&d->mtx, NULL);
+    va_dmabuf_pool_init(&d->dmabuf_pool);
     d->probe = pr;
     snprintf(d->vendor_str, sizeof(d->vendor_str),
              "uProot-AMediaCodec VA-API (%s)",

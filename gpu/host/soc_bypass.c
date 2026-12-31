@@ -380,6 +380,20 @@ static int check_needed_libc(
     return 0;
 }
 
+static inline int elf_span_ok(uint64_t off, uint64_t sz, size_t flen) {
+    return (off <= (uint64_t)flen && sz <= (uint64_t)flen - off);
+}
+
+static inline int elf_aligned_ok(uint64_t off, size_t align) {
+    return (align <= 1U || (off % (uint64_t)align) == 0ULL);
+}
+
+/* Shrink effective string table length to last NUL byte so any offset < len is O(1)-safe for strcmp(). */
+static inline size_t elf_strtab_safe_len(const char *tab, size_t tab_sz) {
+    while (tab_sz > 0U && tab[tab_sz - 1U] != '\0') tab_sz--;
+    return tab_sz;
+}
+
 static int verify_elf64_icd(
     const uint8_t     *base,
     size_t             flen,
@@ -412,27 +426,29 @@ static int verify_elf64_icd(
     /* Primary path: parse section headers (standard on Debian/Ubuntu/Alpine/Mesa .so) */
     if (eh->e_shoff != 0 && eh->e_shentsize == sizeof(Elf64_Shdr) &&
         eh->e_shnum > 0 && eh->e_shnum < 4096U &&
-        eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) <= flen) {
+        elf_aligned_ok(eh->e_shoff, _Alignof(Elf64_Shdr)) &&
+        elf_span_ok(eh->e_shoff, (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr), flen)) {
         const Elf64_Shdr *shdrs = (const Elf64_Shdr *)(base + eh->e_shoff);
         const char *shstr = NULL;
         size_t shstr_sz = 0;
         if (eh->e_shstrndx < eh->e_shnum) {
             const Elf64_Shdr *ss = &shdrs[eh->e_shstrndx];
-            if (ss->sh_offset + ss->sh_size <= flen) {
+            if (elf_span_ok(ss->sh_offset, ss->sh_size, flen)) {
                 shstr = (const char *)(base + ss->sh_offset);
-                shstr_sz = (size_t)ss->sh_size;
+                shstr_sz = elf_strtab_safe_len(shstr, (size_t)ss->sh_size);
             }
         }
 
         for (uint16_t i = 0; i < eh->e_shnum; i++) {
             const Elf64_Shdr *sh = &shdrs[i];
-            if (sh->sh_type == SHT_NOBITS || sh->sh_offset + sh->sh_size > flen) continue;
+            if (sh->sh_type == SHT_NOBITS || !elf_span_ok(sh->sh_offset, sh->sh_size, flen)) continue;
 
-            if (sh->sh_type == SHT_DYNAMIC && sh->sh_link < eh->e_shnum) {
+            if (sh->sh_type == SHT_DYNAMIC && sh->sh_link < eh->e_shnum &&
+                elf_aligned_ok(sh->sh_offset, _Alignof(Elf64_Dyn))) {
                 const Elf64_Shdr *strsh = &shdrs[sh->sh_link];
-                if (strsh->sh_offset + strsh->sh_size <= flen) {
+                if (elf_span_ok(strsh->sh_offset, strsh->sh_size, flen)) {
                     const char *strtab = (const char *)(base + strsh->sh_offset);
-                    size_t strsz = (size_t)strsh->sh_size;
+                    size_t strsz = elf_strtab_safe_len(strtab, (size_t)strsh->sh_size);
                     size_t nent = (size_t)(sh->sh_size / sizeof(Elf64_Dyn));
                     const Elf64_Dyn *dyn = (const Elf64_Dyn *)(base + sh->sh_offset);
                     parsed_dynamic = 1;
@@ -444,11 +460,12 @@ static int verify_elf64_icd(
                         }
                     }
                 }
-            } else if (sh->sh_type == SHT_DYNSYM && sh->sh_link < eh->e_shnum) {
+            } else if (sh->sh_type == SHT_DYNSYM && sh->sh_link < eh->e_shnum &&
+                       elf_aligned_ok(sh->sh_offset, _Alignof(Elf64_Sym))) {
                 const Elf64_Shdr *strsh = &shdrs[sh->sh_link];
-                if (strsh->sh_offset + strsh->sh_size <= flen) {
+                if (elf_span_ok(strsh->sh_offset, strsh->sh_size, flen)) {
                     const char *strtab = (const char *)(base + strsh->sh_offset);
-                    size_t strsz = (size_t)strsh->sh_size;
+                    size_t strsz = elf_strtab_safe_len(strtab, (size_t)strsh->sh_size);
                     size_t nsym = (size_t)(sh->sh_size / sizeof(Elf64_Sym));
                     const Elf64_Sym *syms = (const Elf64_Sym *)(base + sh->sh_offset);
                     parsed_dynsym = 1;
@@ -479,14 +496,15 @@ static int verify_elf64_icd(
     if ((!parsed_dynamic || !parsed_dynsym || !saw_marker) &&
         eh->e_phoff != 0 && eh->e_phentsize == sizeof(Elf64_Phdr) &&
         eh->e_phnum > 0 && eh->e_phnum < 256U &&
-        eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) <= flen) {
+        elf_aligned_ok(eh->e_phoff, _Alignof(Elf64_Phdr)) &&
+        elf_span_ok(eh->e_phoff, (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr), flen)) {
         const Elf64_Phdr *phdrs = (const Elf64_Phdr *)(base + eh->e_phoff);
         const Elf64_Phdr *dyn_ph = NULL;
         for (uint16_t i = 0; i < eh->e_phnum; i++) {
             if (phdrs[i].p_type == PT_DYNAMIC) dyn_ph = &phdrs[i];
             if (!saw_marker && phdrs[i].p_type == PT_LOAD &&
                 (phdrs[i].p_flags & PF_R) && !(phdrs[i].p_flags & PF_X) &&
-                phdrs[i].p_offset + phdrs[i].p_filesz <= flen &&
+                elf_span_ok(phdrs[i].p_offset, phdrs[i].p_filesz, flen) &&
                 phdrs[i].p_filesz >= marker_len) {
                 if (memmem(base + phdrs[i].p_offset, (size_t)phdrs[i].p_filesz,
                            required_dev_marker, marker_len) != NULL) {
@@ -498,7 +516,7 @@ static int verify_elf64_icd(
         if (!saw_marker) {
             for (uint16_t i = 0; i < eh->e_phnum; i++) {
                 if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_R) &&
-                    phdrs[i].p_offset + phdrs[i].p_filesz <= flen &&
+                    elf_span_ok(phdrs[i].p_offset, phdrs[i].p_filesz, flen) &&
                     phdrs[i].p_filesz >= marker_len) {
                     if (memmem(base + phdrs[i].p_offset, (size_t)phdrs[i].p_filesz,
                                required_dev_marker, marker_len) != NULL) {
@@ -510,7 +528,8 @@ static int verify_elf64_icd(
         }
 
         if ((!parsed_dynamic || !parsed_dynsym) && dyn_ph &&
-            dyn_ph->p_offset + dyn_ph->p_filesz <= flen) {
+            elf_aligned_ok(dyn_ph->p_offset, _Alignof(Elf64_Dyn)) &&
+            elf_span_ok(dyn_ph->p_offset, dyn_ph->p_filesz, flen)) {
             uint64_t str_va = 0, str_sz = 0, sym_va = 0, hash_va = 0;
             size_t nent = (size_t)(dyn_ph->p_filesz / sizeof(Elf64_Dyn));
             const Elf64_Dyn *dyn = (const Elf64_Dyn *)(base + dyn_ph->p_offset);
@@ -521,46 +540,54 @@ static int verify_elf64_icd(
                 else if (dyn[k].d_tag == DT_SYMTAB) sym_va = dyn[k].d_un.d_ptr;
                 else if (dyn[k].d_tag == DT_HASH) hash_va = dyn[k].d_un.d_ptr;
             }
-            /* Translate vaddr -> file offset via PT_LOAD */
+            /* Translate vaddr -> file offset via PT_LOAD (overflow-safe) */
             uint64_t str_off = UINT64_MAX, sym_off = UINT64_MAX, hash_off = UINT64_MAX;
             for (uint16_t i = 0; i < eh->e_phnum; i++) {
                 if (phdrs[i].p_type != PT_LOAD) continue;
-                uint64_t v0 = phdrs[i].p_vaddr, v1 = v0 + phdrs[i].p_filesz;
+                uint64_t v0 = phdrs[i].p_vaddr, fsz = phdrs[i].p_filesz;
+                if (!elf_span_ok(phdrs[i].p_offset, fsz, flen) || fsz > UINT64_MAX - v0) continue;
+                uint64_t v1 = v0 + fsz;
                 if (str_va >= v0 && str_va < v1) str_off = phdrs[i].p_offset + (str_va - v0);
                 if (sym_va >= v0 && sym_va < v1) sym_off = phdrs[i].p_offset + (sym_va - v0);
                 if (hash_va >= v0 && hash_va < v1) hash_off = phdrs[i].p_offset + (hash_va - v0);
             }
-            if (!parsed_dynamic && str_off != UINT64_MAX && str_sz > 0 && str_off + str_sz <= flen) {
+            if (!parsed_dynamic && str_off != UINT64_MAX && str_sz > 0 &&
+                elf_span_ok(str_off, str_sz, flen)) {
                 const char *strtab = (const char *)(base + str_off);
+                size_t safe_str_sz = elf_strtab_safe_len(strtab, (size_t)str_sz);
                 parsed_dynamic = 1;
                 for (size_t k = 0; k < nent; k++) {
                     if (dyn[k].d_tag == DT_NULL) break;
-                    if (dyn[k].d_tag == DT_NEEDED && dyn[k].d_un.d_val < str_sz) {
+                    if (dyn[k].d_tag == DT_NEEDED && dyn[k].d_un.d_val < safe_str_sz) {
                         check_needed_libc(strtab + dyn[k].d_un.d_val,
                                           &saw_glibc, &saw_musl, &saw_bionic, &saw_unver_dl_m);
                     }
                 }
             }
             if (!parsed_dynsym && sym_off != UINT64_MAX && str_off != UINT64_MAX &&
-                str_off + str_sz <= flen && sym_off < str_off) {
+                elf_aligned_ok(sym_off, _Alignof(Elf64_Sym)) &&
+                elf_span_ok(str_off, str_sz, flen) && sym_off < str_off) {
                 size_t nsym = (size_t)((str_off - sym_off) / sizeof(Elf64_Sym));
-                if (hash_off != UINT64_MAX && hash_off + 8U <= flen) {
+                if (hash_off != UINT64_MAX && elf_span_ok(hash_off, 8U, flen)) {
                     uint32_t nchain = 0;
                     memcpy(&nchain, base + hash_off + 4U, 4);
                     if (nchain > 0 && nchain < nsym) nsym = nchain;
                 }
                 if (nsym > 65536U) nsym = 65536U;
-                const char *strtab = (const char *)(base + str_off);
-                const Elf64_Sym *syms = (const Elf64_Sym *)(base + sym_off);
-                parsed_dynsym = 1;
-                for (size_t k = 0; k < nsym; k++) {
-                    uint8_t bind = ELF64_ST_BIND(syms[k].st_info);
-                    if (syms[k].st_shndx != SHN_UNDEF &&
-                        (bind == STB_GLOBAL || bind == STB_WEAK) &&
-                        syms[k].st_name < str_sz &&
-                        strcmp(strtab + syms[k].st_name, "vk_icdGetInstanceProcAddr") == 0) {
-                        saw_icd_export = 1;
-                        break;
+                if (elf_span_ok(sym_off, (uint64_t)nsym * sizeof(Elf64_Sym), flen)) {
+                    const char *strtab = (const char *)(base + str_off);
+                    size_t safe_str_sz = elf_strtab_safe_len(strtab, (size_t)str_sz);
+                    const Elf64_Sym *syms = (const Elf64_Sym *)(base + sym_off);
+                    parsed_dynsym = 1;
+                    for (size_t k = 0; k < nsym; k++) {
+                        uint8_t bind = ELF64_ST_BIND(syms[k].st_info);
+                        if (syms[k].st_shndx != SHN_UNDEF &&
+                            (bind == STB_GLOBAL || bind == STB_WEAK) &&
+                            syms[k].st_name < safe_str_sz &&
+                            strcmp(strtab + syms[k].st_name, "vk_icdGetInstanceProcAddr") == 0) {
+                            saw_icd_export = 1;
+                            break;
+                        }
                     }
                 }
             }
@@ -629,37 +656,42 @@ static int verify_elf32_icd(
 
     if (eh->e_shoff != 0 && eh->e_shentsize == sizeof(Elf32_Shdr) &&
         eh->e_shnum > 0 && eh->e_shnum < 4096U &&
-        (uint64_t)eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf32_Shdr) <= flen) {
+        elf_aligned_ok(eh->e_shoff, _Alignof(Elf32_Shdr)) &&
+        elf_span_ok(eh->e_shoff, (uint64_t)eh->e_shnum * sizeof(Elf32_Shdr), flen)) {
         const Elf32_Shdr *shdrs = (const Elf32_Shdr *)(base + eh->e_shoff);
         for (uint16_t i = 0; i < eh->e_shnum; i++) {
             const Elf32_Shdr *sh = &shdrs[i];
-            if (sh->sh_type == SHT_NOBITS || (uint64_t)sh->sh_offset + sh->sh_size > flen) continue;
-            if (sh->sh_type == SHT_DYNAMIC && sh->sh_link < eh->e_shnum) {
+            if (sh->sh_type == SHT_NOBITS || !elf_span_ok(sh->sh_offset, sh->sh_size, flen)) continue;
+            if (sh->sh_type == SHT_DYNAMIC && sh->sh_link < eh->e_shnum &&
+                elf_aligned_ok(sh->sh_offset, _Alignof(Elf32_Dyn))) {
                 const Elf32_Shdr *strsh = &shdrs[sh->sh_link];
-                if ((uint64_t)strsh->sh_offset + strsh->sh_size <= flen) {
+                if (elf_span_ok(strsh->sh_offset, strsh->sh_size, flen)) {
                     const char *strtab = (const char *)(base + strsh->sh_offset);
+                    size_t strsz = elf_strtab_safe_len(strtab, (size_t)strsh->sh_size);
                     size_t nent = sh->sh_size / sizeof(Elf32_Dyn);
                     const Elf32_Dyn *dyn = (const Elf32_Dyn *)(base + sh->sh_offset);
                     parsed_dynamic = 1;
                     for (size_t k = 0; k < nent; k++) {
                         if (dyn[k].d_tag == DT_NULL) break;
-                        if (dyn[k].d_tag == DT_NEEDED && (uint32_t)dyn[k].d_un.d_val < strsh->sh_size) {
+                        if (dyn[k].d_tag == DT_NEEDED && (uint32_t)dyn[k].d_un.d_val < strsz) {
                             check_needed_libc(strtab + (uint32_t)dyn[k].d_un.d_val,
                                               &saw_glibc, &saw_musl, &saw_bionic, &saw_unver_dl_m);
                         }
                     }
                 }
-            } else if (sh->sh_type == SHT_DYNSYM && sh->sh_link < eh->e_shnum) {
+            } else if (sh->sh_type == SHT_DYNSYM && sh->sh_link < eh->e_shnum &&
+                       elf_aligned_ok(sh->sh_offset, _Alignof(Elf32_Sym))) {
                 const Elf32_Shdr *strsh = &shdrs[sh->sh_link];
-                if ((uint64_t)strsh->sh_offset + strsh->sh_size <= flen) {
+                if (elf_span_ok(strsh->sh_offset, strsh->sh_size, flen)) {
                     const char *strtab = (const char *)(base + strsh->sh_offset);
+                    size_t strsz = elf_strtab_safe_len(strtab, (size_t)strsh->sh_size);
                     size_t nsym = sh->sh_size / sizeof(Elf32_Sym);
                     const Elf32_Sym *syms = (const Elf32_Sym *)(base + sh->sh_offset);
                     for (size_t k = 0; k < nsym; k++) {
                         uint8_t bind = ELF32_ST_BIND(syms[k].st_info);
                         if (syms[k].st_shndx != SHN_UNDEF &&
                             (bind == STB_GLOBAL || bind == STB_WEAK) &&
-                            syms[k].st_name < strsh->sh_size &&
+                            syms[k].st_name < strsz &&
                             strcmp(strtab + syms[k].st_name, "vk_icdGetInstanceProcAddr") == 0) {
                             saw_icd_export = 1;
                             break;
@@ -671,11 +703,12 @@ static int verify_elf32_icd(
     }
     if (eh->e_phoff != 0 && eh->e_phentsize == sizeof(Elf32_Phdr) &&
         eh->e_phnum > 0 && eh->e_phnum < 256U &&
-        (uint64_t)eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf32_Phdr) <= flen) {
+        elf_aligned_ok(eh->e_phoff, _Alignof(Elf32_Phdr)) &&
+        elf_span_ok(eh->e_phoff, (uint64_t)eh->e_phnum * sizeof(Elf32_Phdr), flen)) {
         const Elf32_Phdr *phdrs = (const Elf32_Phdr *)(base + eh->e_phoff);
         for (uint16_t i = 0; i < eh->e_phnum && !saw_marker; i++) {
             if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_R) &&
-                (uint64_t)phdrs[i].p_offset + phdrs[i].p_filesz <= flen &&
+                elf_span_ok(phdrs[i].p_offset, phdrs[i].p_filesz, flen) &&
                 phdrs[i].p_filesz >= marker_len) {
                 if (memmem(base + phdrs[i].p_offset, phdrs[i].p_filesz,
                            required_dev_marker, marker_len) != NULL) {
@@ -716,7 +749,7 @@ int ugpu_verify_bypass_icd(
         set_reason(reason_out, reason_sz, "empty path");
         return 0;
     }
-    int fd = open(host_so_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(host_so_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
         snprintf(reason_out, reason_sz, "open failed (%s)", strerror(errno));
         return 0;
@@ -772,6 +805,47 @@ static int overlay_is_whiteout(const char *upper_dir, const char *guest_vpath) {
     return (lstat(wh, &st) == 0);
 }
 
+/* Reject empty paths, control characters, or any ".." path component. */
+static int is_safe_guest_path(const char *p, int require_abs, int allow_slash) {
+    if (!p || !p[0]) return 0;
+    if (require_abs && p[0] != '/') return 0;
+    for (const unsigned char *u = (const unsigned char *)p; *u; u++) {
+        if (*u < 0x20U || *u == 0x7FU) return 0;
+        if (!allow_slash && *u == '/') return 0;
+    }
+    const char *s = p;
+    while (*s) {
+        while (*s == '/') s++;
+        if (!*s) break;
+        const char *e = s;
+        while (*e && *e != '/') e++;
+        size_t clen = (size_t)(e - s);
+        if (clen == 2U && s[0] == '.' && s[1] == '.') return 0;
+        s = e;
+    }
+    return 1;
+}
+
+/* Verify candidate resolves via realpath() strictly inside root_dir. */
+static int realpath_within_root(const char *root_dir, const char *cand,
+                                char *out_real, size_t out_sz) {
+    char real_root[PATH_MAX];
+    char real_cand[PATH_MAX];
+    if (!root_dir || root_dir[0] != '/' || !cand || !out_real || out_sz == 0) return 0;
+    if (!realpath(root_dir, real_root)) return 0;
+    if (!realpath(cand, real_cand)) return 0;
+    size_t rlen = strlen(real_root);
+    while (rlen > 1U && real_root[rlen - 1U] == '/') real_root[--rlen] = '\0';
+    if (!(rlen == 1U && real_root[0] == '/')) {
+        if (strncmp(real_cand, real_root, rlen) != 0) return 0;
+        if (real_cand[rlen] != '/' && real_cand[rlen] != '\0') return 0;
+    }
+    size_t clen = strlen(real_cand);
+    if (clen + 1U > out_sz) return 0;
+    memcpy(out_real, real_cand, clen + 1U);
+    return 1;
+}
+
 /* Resolve a guest absolute path against upper_dir (if set) then rootfs_dir. */
 static int resolve_guest_file(
     const char *rootfs_dir,
@@ -780,25 +854,32 @@ static int resolve_guest_file(
     char       *out_host,
     size_t      out_sz
 ) {
-    if (!guest_vpath || guest_vpath[0] != '/') return 0;
+    if (!is_safe_guest_path(guest_vpath, 1, 1)) return 0;
     char cand[PATH_MAX];
+    char real_out[PATH_MAX];
     struct stat st;
 
     if (upper_dir && upper_dir[0] == '/') {
         if (overlay_is_whiteout(upper_dir, guest_vpath)) return 0;
         int n = snprintf(cand, sizeof(cand), "%s%s", upper_dir, guest_vpath);
-        if (n > 0 && (size_t)n < sizeof(cand) && stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
-            if ((size_t)n + 1U <= out_sz) {
-                memcpy(out_host, cand, (size_t)n + 1U);
+        if (n > 0 && (size_t)n < sizeof(cand) &&
+            realpath_within_root(upper_dir, cand, real_out, sizeof(real_out)) &&
+            stat(real_out, &st) == 0 && S_ISREG(st.st_mode)) {
+            size_t rlen = strlen(real_out);
+            if (rlen + 1U <= out_sz) {
+                memcpy(out_host, real_out, rlen + 1U);
                 return 1;
             }
         }
     }
     if (rootfs_dir && rootfs_dir[0] == '/') {
         int n = snprintf(cand, sizeof(cand), "%s%s", rootfs_dir, guest_vpath);
-        if (n > 0 && (size_t)n < sizeof(cand) && stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
-            if ((size_t)n + 1U <= out_sz) {
-                memcpy(out_host, cand, (size_t)n + 1U);
+        if (n > 0 && (size_t)n < sizeof(cand) &&
+            realpath_within_root(rootfs_dir, cand, real_out, sizeof(real_out)) &&
+            stat(real_out, &st) == 0 && S_ISREG(st.st_mode)) {
+            size_t rlen = strlen(real_out);
+            if (rlen + 1U <= out_sz) {
+                memcpy(out_host, real_out, rlen + 1U);
                 return 1;
             }
         }
@@ -808,8 +889,13 @@ static int resolve_guest_file(
 
 /* Minimal strict JSON extractor for "library_path" : "<value>" */
 static int extract_json_library_path(const char *json_host_path, char *out_lib, size_t out_sz) {
-    int fd = open(json_host_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(json_host_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
     char buf[4096];
     ssize_t rn = read(fd, buf, sizeof(buf) - 1U);
     close(fd);
@@ -847,7 +933,8 @@ static int resolve_guest_icd_lib(
     if (lib_spec[0] == '/') {
         return resolve_guest_file(rootfs_dir, upper_dir, lib_spec, out_host, out_sz);
     }
-    /* Relative soname (e.g. "libvulkan_freedreno.so"): search standard guest libdirs */
+    /* Relative soname (e.g. "libvulkan_freedreno.so"): forbid '/' or '..' components */
+    if (!is_safe_guest_path(lib_spec, 0, 0)) return 0;
     static const char *const libdirs[] = {
         "/usr/lib/aarch64-linux-gnu",
         "/usr/lib/x86_64-linux-gnu",
@@ -888,12 +975,14 @@ static int scan_guest_icd_dir(
     int                   verbose,
     ugpu_bypass_result_t *out
 ) {
-    if (!layer_root || layer_root[0] != '/') return 0;
+    if (!layer_root || layer_root[0] != '/' || !is_safe_guest_path(guest_dir, 1, 1)) return 0;
     char host_dir[PATH_MAX];
+    char real_dir[PATH_MAX];
     int dn = snprintf(host_dir, sizeof(host_dir), "%s%s", layer_root, guest_dir);
     if (dn <= 0 || (size_t)dn >= sizeof(host_dir)) return 0;
+    if (!realpath_within_root(layer_root, host_dir, real_dir, sizeof(real_dir))) return 0;
 
-    DIR *d = opendir(host_dir);
+    DIR *d = opendir(real_dir);
     if (!d) return 0;
 
     int found = 0;
@@ -959,8 +1048,8 @@ static int probe_backend_icds(
         char resolved[PATH_MAX];
         const char *target = NULL;
         struct stat st;
-        if (stat(env_icd, &st) == 0 && S_ISREG(st.st_mode)) {
-            target = env_icd;
+        if (realpath(env_icd, resolved) && stat(resolved, &st) == 0 && S_ISREG(st.st_mode)) {
+            target = resolved;
         } else if (resolve_guest_file(rootfs_dir, upper_dir, env_icd, resolved, sizeof(resolved))) {
             target = resolved;
         }
@@ -1065,9 +1154,10 @@ static int probe_backend_icds(
             char cand[PATH_MAX];
             int n = snprintf(cand, sizeof(cand), "%s/%s%s.so", host_dirs[di], bases[bi], suf);
             if (n <= 0 || (size_t)n >= sizeof(cand)) continue;
+            char real_cand[PATH_MAX];
             struct stat st;
-            if (stat(cand, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-            if (ugpu_verify_bypass_icd(cand, guest_libc, marker, reason, sizeof(reason))) {
+            if (!realpath(cand, real_cand) || stat(real_cand, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (ugpu_verify_bypass_icd(real_cand, guest_libc, marker, reason, sizeof(reason))) {
                 out->kind = UGPU_BYPASS_RES_SO;
                 snprintf(out->backend, sizeof(out->backend), "%s", bname);
                 snprintf(out->path, sizeof(out->path), "%s", cand);
@@ -1187,10 +1277,20 @@ int ugpu_resolve_soc_bypass(
 
 static void print_json_escaped(const char *s) {
     putchar('"');
-    for (; s && *s; s++) {
-        if (*s == '"' || *s == '\\') { putchar('\\'); putchar(*s); }
-        else if (*s == '\n') fputs("\\n", stdout);
-        else putchar(*s);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"':  fputs("\\\"", stdout); break;
+        case '\\': fputs("\\\\", stdout); break;
+        case '\b': fputs("\\b", stdout);  break;
+        case '\f': fputs("\\f", stdout);  break;
+        case '\n': fputs("\\n", stdout);  break;
+        case '\r': fputs("\\r", stdout);  break;
+        case '\t': fputs("\\t", stdout);  break;
+        default:
+            if (*p < 0x20U) printf("\\u%04x", (unsigned)*p);
+            else putchar((int)*p);
+            break;
+        }
     }
     putchar('"');
 }

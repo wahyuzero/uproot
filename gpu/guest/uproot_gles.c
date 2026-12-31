@@ -1512,7 +1512,8 @@ static void uproot_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
         size_t al = (st && (st->pack_align == 1 || st->pack_align == 2 || st->pack_align == 4 || st->pack_align == 8))
             ? (size_t)st->pack_align : 4UL;
         size_t stride = (((size_t)rlen * bpp) + al - 1UL) & ~(al - 1UL);
-        int rows_per = (stride > 0) ? (int)(1048576UL / stride) : 1;
+        size_t chunk_cap = (r->bulk_cap && r->bulk_cap < 1048576UL) ? r->bulk_cap : 1048576UL;
+        int rows_per = (stride > 0) ? (int)(chunk_cap / stride) : 1;
         if (rows_per < 1) rows_per = 1;
         uint8_t *base = (uint8_t *)pixels + (size_t)skip_r * stride + (size_t)skip_p * bpp;
         if (skip_r) send_tracked_sub(r, 8, GL_PACK_SKIP_ROWS, 0, 0, 0, 0);
@@ -1521,6 +1522,7 @@ static void uproot_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
             int bh = height - ry;
             if (bh > rows_per) bh = rows_per;
             size_t bsz = (size_t)(bh - 1) * stride + (size_t)width * bpp;
+            if (!r->bulk_buf || bsz > r->bulk_cap) break;
             struct { int32_t x, y, width, height; uint32_t format, type, byte_len, pbo_mode; uint64_t pbo_off; } req = {
                 x, y + ry, width, bh, format, type, (uint32_t)bsz, 0, 0
             };

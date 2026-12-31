@@ -17,6 +17,8 @@
  */
 #define _GNU_SOURCE
 #include "mc_host.h"
+#include "mc_dmabuf.h"
+#include "uproot_gpud.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -259,6 +261,26 @@ int ugpu_mc_probe_host(ugpu_mc_probe_rep_t *out) {
     return out->available ? 0 : -1;
 }
 
+static void mc_print_json_escaped(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"':  fputs("\\\"", stdout); break;
+        case '\\': fputs("\\\\", stdout); break;
+        case '\b': fputs("\\b", stdout);  break;
+        case '\f': fputs("\\f", stdout);  break;
+        case '\n': fputs("\\n", stdout);  break;
+        case '\r': fputs("\\r", stdout);  break;
+        case '\t': fputs("\\t", stdout);  break;
+        default:
+            if (*p < 0x20U) printf("\\u%04x", (unsigned)*p);
+            else putchar((int)*p);
+            break;
+        }
+    }
+    putchar('"');
+}
+
 int ugpu_mc_print_probe(int json_mode) {
     ugpu_mc_probe_rep_t rep;
     ugpu_mc_probe_host(&rep);
@@ -267,13 +289,13 @@ int ugpu_mc_print_probe(int json_mode) {
         printf("{\"available\":%s,\"dec_mask\":%u,\"enc_mask\":%u,\"max_width\":%u,\"max_height\":%u,\"decoders\":{",
                rep.available ? "true" : "false", rep.dec_mask, rep.enc_mask, rep.max_width, rep.max_height);
         for (int i = 0; i < 5; i++) {
-            printf("%s\"%s\":\"%s\"", i ? "," : "", k_lbl[i],
-                   (rep.dec_mask & (1U << i)) ? rep.dec_names[i] : "");
+            printf("%s\"%s\":", i ? "," : "", k_lbl[i]);
+            mc_print_json_escaped((rep.dec_mask & (1U << i)) ? rep.dec_names[i] : "");
         }
         printf("},\"encoders\":{");
         for (int i = 0; i < 5; i++) {
-            printf("%s\"%s\":\"%s\"", i ? "," : "", k_lbl[i],
-                   (rep.enc_mask & (1U << i)) ? rep.enc_names[i] : "");
+            printf("%s\"%s\":", i ? "," : "", k_lbl[i]);
+            mc_print_json_escaped((rep.enc_mask & (1U << i)) ? rep.enc_names[i] : "");
         }
         printf("}}\n");
     } else {
@@ -480,8 +502,11 @@ static int normalize_output_to_nv12(mc_session_t *s, const uint8_t *src, size_t 
     return 0;
 }
 
+#define MC_MAX_TIMEOUT_MS 5000U
+
 static void mc_decode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_decode_rep_t *rep) {
-    uint64_t deadline = ugpu_now_ns() + (uint64_t)(timeout_ms ? timeout_ms : 5U) * 1000000ULL;
+    uint32_t clamped = timeout_ms ? (timeout_ms > MC_MAX_TIMEOUT_MS ? MC_MAX_TIMEOUT_MS : timeout_ms) : 5U;
+    uint64_t deadline = ugpu_now_ns() + (uint64_t)clamped * 1000000ULL;
     for (;;) {
         uint64_t now = ugpu_now_ns();
         int64_t rem_us = (now < deadline) ? (int64_t)((deadline - now) / 1000ULL) : 0;
@@ -519,7 +544,8 @@ static void mc_decode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_
 }
 
 static void mc_encode_poll_locked(mc_session_t *s, uint32_t timeout_ms, ugpu_mc_encode_rep_t *rep) {
-    uint64_t deadline = ugpu_now_ns() + (uint64_t)(timeout_ms ? timeout_ms : 10U) * 1000000ULL;
+    uint32_t clamped = timeout_ms ? (timeout_ms > MC_MAX_TIMEOUT_MS ? MC_MAX_TIMEOUT_MS : timeout_ms) : 10U;
+    uint64_t deadline = ugpu_now_ns() + (uint64_t)clamped * 1000000ULL;
     size_t written = 0;
     int has_frame_data = 0;
     for (;;) {
@@ -590,9 +616,9 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         return;
     }
 
-    pthread_mutex_lock(&g_mc_mtx);
+    ugpu_bus_mtx_lock(&g_mc_mtx);
     if (mc_load_ndk_locked() != 0) {
-        pthread_mutex_unlock(&g_mc_mtx);
+        ugpu_bus_mtx_unlock(&g_mc_mtx);
         rep.status = -ENOSYS;
         ugpu_host_reply(r, -ENOSYS, &rep, sizeof(rep), NULL, 0);
         return;
@@ -602,7 +628,7 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         if (!g_mc_sessions[i].used) { s = &g_mc_sessions[i]; break; }
     }
     if (!s) {
-        pthread_mutex_unlock(&g_mc_mtx);
+        ugpu_bus_mtx_unlock(&g_mc_mtx);
         rep.status = -ENOMEM;
         ugpu_host_reply(r, -ENOMEM, &rep, sizeof(rep), NULL, 0);
         return;
@@ -619,7 +645,7 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     s->in_mfd = -1;
     s->out_mfd = -1;
     pthread_mutex_init(&s->mtx, NULL);
-    pthread_mutex_unlock(&g_mc_mtx);
+    ugpu_bus_mtx_unlock(&g_mc_mtx);
 
     /* Allocate codec outside global lock */
     AMediaCodec *codec = s->is_encoder
@@ -739,7 +765,8 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     if (s->in_stride <= 0) s->in_stride = (int32_t)req.width;
     if (s->in_slice_h <= 0) s->in_slice_h = (int32_t)req.height;
 
-    size_t yuv_sz = align_page_sz((size_t)req.width * (size_t)req.height * 3U / 2U + 65536U);
+    size_t enc_str = ((size_t)req.width + 63U) & ~63U;
+    size_t yuv_sz = align_page_sz(enc_str * (((size_t)req.height + 1U) & ~1U) * 3U / 2U + 65536U);
     size_t bit_sz = align_page_sz((size_t)req.width * (size_t)req.height);
     if (bit_sz < 4U * 1024U * 1024U) bit_sz = 4U * 1024U * 1024U;
 
@@ -767,9 +794,9 @@ static void handle_mc_create(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     return;
 
 fail:
-    pthread_mutex_lock(&g_mc_mtx);
+    ugpu_bus_mtx_lock(&g_mc_mtx);
     destroy_session_unlocked(s);
-    pthread_mutex_unlock(&g_mc_mtx);
+    ugpu_bus_mtx_unlock(&g_mc_mtx);
     ugpu_host_reply(r, rep.status, &rep, sizeof(rep), NULL, 0);
 }
 
@@ -784,19 +811,19 @@ static void handle_mc_decode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     ugpu_mc_decode_req_t req;
     memcpy(&req, payload, sizeof(req));
 
-    pthread_mutex_lock(&g_mc_mtx);
+    ugpu_bus_mtx_lock(&g_mc_mtx);
     mc_session_t *s = find_session_locked(req.session_id, owner_conn);
-    if (s) pthread_mutex_lock(&s->mtx);
-    pthread_mutex_unlock(&g_mc_mtx);
+    if (s) ugpu_bus_mtx_lock(&s->mtx);
+    ugpu_bus_mtx_unlock(&g_mc_mtx);
 
     if (!s || s->is_encoder || !s->codec) {
-        if (s) pthread_mutex_unlock(&s->mtx);
+        if (s) ugpu_bus_mtx_unlock(&s->mtx);
         rep.status = -ENOENT;
         ugpu_host_reply(r, -ENOENT, &rep, sizeof(rep), NULL, 0);
         return;
     }
     if (!s->in_map || s->in_map == MAP_FAILED || req.in_size > s->in_size) {
-        pthread_mutex_unlock(&s->mtx);
+        ugpu_bus_mtx_unlock(&s->mtx);
         rep.status = -EINVAL;
         ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
         return;
@@ -837,7 +864,7 @@ static void handle_mc_decode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         mc_decode_poll_locked(s, to, &rep);
     }
 
-    pthread_mutex_unlock(&s->mtx);
+    ugpu_bus_mtx_unlock(&s->mtx);
     ugpu_host_reply(r, rep.status, &rep, sizeof(rep), NULL, 0);
 }
 
@@ -852,13 +879,13 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     ugpu_mc_encode_req_t req;
     memcpy(&req, payload, sizeof(req));
 
-    pthread_mutex_lock(&g_mc_mtx);
+    ugpu_bus_mtx_lock(&g_mc_mtx);
     mc_session_t *s = find_session_locked(req.session_id, owner_conn);
-    if (s) pthread_mutex_lock(&s->mtx);
-    pthread_mutex_unlock(&g_mc_mtx);
+    if (s) ugpu_bus_mtx_lock(&s->mtx);
+    ugpu_bus_mtx_unlock(&g_mc_mtx);
 
     if (!s || !s->is_encoder || !s->codec) {
-        if (s) pthread_mutex_unlock(&s->mtx);
+        if (s) ugpu_bus_mtx_unlock(&s->mtx);
         rep.status = -ENOENT;
         ugpu_host_reply(r, -ENOENT, &rep, sizeof(rep), NULL, 0);
         return;
@@ -868,7 +895,7 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
     uint32_t gw = 0, gh = 0, gstr = 0, guv = 0;
     if (!is_eos) {
         if (req.width > 16384U || req.height > 16384U) {
-            pthread_mutex_unlock(&s->mtx);
+            ugpu_bus_mtx_unlock(&s->mtx);
             rep.status = -EINVAL;
             ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
             return;
@@ -879,14 +906,14 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         if (gh > s->height) gh = s->height;
         /* NV12 4:2:0 encoding requires at least 2 rows so chroma height (gh / 2) >= 1. */
         if (gw == 0U || gh < 2U || gw > 16384U || gh > 16384U) {
-            pthread_mutex_unlock(&s->mtx);
+            ugpu_bus_mtx_unlock(&s->mtx);
             rep.status = -EINVAL;
             ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
             return;
         }
         gstr = req.stride ? req.stride : gw;
         if (gstr < gw) {
-            pthread_mutex_unlock(&s->mtx);
+            ugpu_bus_mtx_unlock(&s->mtx);
             rep.status = -EINVAL;
             ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
             return;
@@ -899,7 +926,7 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
             y_span > (uint64_t)s->in_size ||
             guv64 > (uint64_t)s->in_size ||
             uv_span > (uint64_t)s->in_size - guv64) {
-            pthread_mutex_unlock(&s->mtx);
+            ugpu_bus_mtx_unlock(&s->mtx);
             rep.status = -EINVAL;
             ugpu_host_reply(r, -EINVAL, &rep, sizeof(rep), NULL, 0);
             return;
@@ -999,7 +1026,7 @@ static void handle_mc_encode(ugpu_ring_t *r, uint64_t owner_conn, const void *pa
         mc_encode_poll_locked(s, to, &rep);
     }
 
-    pthread_mutex_unlock(&s->mtx);
+    ugpu_bus_mtx_unlock(&s->mtx);
     ugpu_host_reply(r, rep.status, &rep, sizeof(rep), NULL, 0);
 }
 
@@ -1011,13 +1038,13 @@ static void handle_mc_poll_out(ugpu_ring_t *r, uint64_t owner_conn, const void *
     ugpu_mc_poll_req_t req;
     memcpy(&req, payload, sizeof(req));
 
-    pthread_mutex_lock(&g_mc_mtx);
+    ugpu_bus_mtx_lock(&g_mc_mtx);
     mc_session_t *s = find_session_locked(req.session_id, owner_conn);
-    if (s) pthread_mutex_lock(&s->mtx);
-    pthread_mutex_unlock(&g_mc_mtx);
+    if (s) ugpu_bus_mtx_lock(&s->mtx);
+    ugpu_bus_mtx_unlock(&g_mc_mtx);
 
     if (!s || !s->codec) {
-        if (s) pthread_mutex_unlock(&s->mtx);
+        if (s) ugpu_bus_mtx_unlock(&s->mtx);
         ugpu_host_reply(r, -ENOENT, NULL, 0, NULL, 0);
         return;
     }
@@ -1026,13 +1053,13 @@ static void handle_mc_poll_out(ugpu_ring_t *r, uint64_t owner_conn, const void *
         ugpu_mc_encode_rep_t rep;
         memset(&rep, 0, sizeof(rep));
         mc_encode_poll_locked(s, req.timeout_ms ? req.timeout_ms : 15U, &rep);
-        pthread_mutex_unlock(&s->mtx);
+        ugpu_bus_mtx_unlock(&s->mtx);
         ugpu_host_reply(r, rep.status, &rep, sizeof(rep), NULL, 0);
     } else {
         ugpu_mc_decode_rep_t rep;
         memset(&rep, 0, sizeof(rep));
         mc_decode_poll_locked(s, req.timeout_ms ? req.timeout_ms : 15U, &rep);
-        pthread_mutex_unlock(&s->mtx);
+        ugpu_bus_mtx_unlock(&s->mtx);
         ugpu_host_reply(r, rep.status, &rep, sizeof(rep), NULL, 0);
     }
 }
@@ -1054,15 +1081,15 @@ void ugpu_host_mc_handle(ugpu_ring_t *r, uint64_t owner_conn, uint32_t op,
         if (plen >= 4) {
             uint32_t sid = 0;
             memcpy(&sid, payload, 4);
-            pthread_mutex_lock(&g_mc_mtx);
+            ugpu_bus_mtx_lock(&g_mc_mtx);
             mc_session_t *s = find_session_locked(sid, owner_conn);
             if (s) {
-                pthread_mutex_lock(&s->mtx);
-                pthread_mutex_unlock(&s->mtx);
+                ugpu_bus_mtx_lock(&s->mtx);
+                ugpu_bus_mtx_unlock(&s->mtx);
                 destroy_session_unlocked(s);
                 st = 0;
             }
-            pthread_mutex_unlock(&g_mc_mtx);
+            ugpu_bus_mtx_unlock(&g_mc_mtx);
         }
         ugpu_host_reply(r, st, &st, sizeof(st), NULL, 0);
         return;
@@ -1072,13 +1099,13 @@ void ugpu_host_mc_handle(ugpu_ring_t *r, uint64_t owner_conn, uint32_t op,
         if (plen >= 4) {
             uint32_t sid = 0;
             memcpy(&sid, payload, 4);
-            pthread_mutex_lock(&g_mc_mtx);
+            ugpu_bus_mtx_lock(&g_mc_mtx);
             mc_session_t *s = find_session_locked(sid, owner_conn);
-            if (s) pthread_mutex_lock(&s->mtx);
-            pthread_mutex_unlock(&g_mc_mtx);
+            if (s) ugpu_bus_mtx_lock(&s->mtx);
+            ugpu_bus_mtx_unlock(&g_mc_mtx);
             if (s) {
                 st = (s->codec && g_mc_api.flush && g_mc_api.flush(s->codec) == 0) ? 0 : -EIO;
-                pthread_mutex_unlock(&s->mtx);
+                ugpu_bus_mtx_unlock(&s->mtx);
             }
         }
         ugpu_host_reply(r, st, &st, sizeof(st), NULL, 0);
@@ -1093,6 +1120,12 @@ void ugpu_host_mc_handle(ugpu_ring_t *r, uint64_t owner_conn, uint32_t op,
     case UGPU_OP_MC_POLL_OUT:
         handle_mc_poll_out(r, owner_conn, payload, plen);
         return;
+    case UGPU_OP_MC_ALLOC_SURF:
+        ugpu_host_mc_handle_alloc_surf(r, owner_conn, payload, plen);
+        return;
+    case UGPU_OP_MC_FREE_SURF:
+        ugpu_host_mc_handle_free_surf(r, owner_conn, payload, plen);
+        return;
     default:
         ugpu_host_reply(r, -ENOSYS, NULL, 0, NULL, 0);
         return;
@@ -1101,6 +1134,7 @@ void ugpu_host_mc_handle(ugpu_ring_t *r, uint64_t owner_conn, uint32_t op,
 
 void ugpu_host_mc_gc_conn(uint64_t owner_conn) {
     if (owner_conn == 0ULL) return;
+    ugpu_host_mc_dmabuf_gc_conn(owner_conn);
     pthread_mutex_lock(&g_mc_mtx);
     for (int i = 0; i < MC_MAX_SESSIONS; i++) {
         if (g_mc_sessions[i].used && g_mc_sessions[i].owner_conn == owner_conn) {

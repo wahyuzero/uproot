@@ -25,4 +25,8 @@ void ugpu_vdrm_host_shutdown(void);
  * Called from render_thread_main after peeking UGPU_VDRM_MAGIC on the first 4 bytes. */
 void ugpu_vdrm_client_main(int cfd);
 
+/* Called from SIGBUS signal handler to recover vr_worker on truncated guest BO memfd. */
+#define UGPU_VDRM_HAS_BUS_RECOVER 1
+int ugpu_vdrm_try_bus_recover(void);
+
 #endif /* UPROOT_VDRM_HOST_H */

@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include "uproot_gpud.h"
+#include "host_sync_img.h"
 #include "soc_bypass.h"
 #include "vdrm_host.h"
 #include "mc_host.h"
@@ -49,11 +50,12 @@ typedef struct {
     void               *ctx;
 } ugpu_bus_cleanup_ent_t;
 
-static _Thread_local ugpu_bus_cleanup_ent_t g_ugpu_bus_cleanups[8];
+#define UGPU_BUS_MAX_CLEANUPS 16
+static _Thread_local ugpu_bus_cleanup_ent_t g_ugpu_bus_cleanups[UGPU_BUS_MAX_CLEANUPS];
 static _Thread_local int g_ugpu_bus_ncleanups = 0;
 
 void ugpu_bus_push_cleanup(ugpu_bus_cleanup_fn fn, void *ctx) {
-    if (g_ugpu_bus_ncleanups < 8) {
+    if (g_ugpu_bus_ncleanups < UGPU_BUS_MAX_CLEANUPS) {
         g_ugpu_bus_cleanups[g_ugpu_bus_ncleanups].fn = fn;
         g_ugpu_bus_cleanups[g_ugpu_bus_ncleanups].ctx = ctx;
         g_ugpu_bus_ncleanups++;
@@ -63,6 +65,18 @@ void ugpu_bus_push_cleanup(ugpu_bus_cleanup_fn fn, void *ctx) {
 void ugpu_bus_pop_cleanup(void) {
     if (g_ugpu_bus_ncleanups > 0) {
         g_ugpu_bus_ncleanups--;
+    }
+}
+
+void ugpu_bus_remove_cleanup(ugpu_bus_cleanup_fn fn, void *ctx) {
+    for (int i = g_ugpu_bus_ncleanups - 1; i >= 0; i--) {
+        if (g_ugpu_bus_cleanups[i].fn == fn && g_ugpu_bus_cleanups[i].ctx == ctx) {
+            for (int j = i; j + 1 < g_ugpu_bus_ncleanups; j++) {
+                g_ugpu_bus_cleanups[j] = g_ugpu_bus_cleanups[j + 1];
+            }
+            g_ugpu_bus_ncleanups--;
+            return;
+        }
     }
 }
 
@@ -85,29 +99,46 @@ static void on_sigbus(int sig) {
         g_ugpu_bus_armed = 0;
         siglongjmp(g_ugpu_bus_jmp, 1);
     }
+    ugpu_vdrm_try_bus_recover();
     signal(SIGBUS, SIG_DFL);
     raise(SIGBUS);
 }
 
 ugpu_host_api_t  g_api;
 pthread_mutex_t  g_reg_mtx = PTHREAD_MUTEX_INITIALIZER;
+_Atomic int      g_ugpu_host_stop = 0;
 ugpu_host_ctx_t  g_ctxs[UGPU_MAX_CTX];
 ugpu_host_surf_t g_surfs[UGPU_MAX_SURF];
 static pthread_mutex_t g_surf_mtx[UGPU_MAX_SURF];
-GLsync           g_gl_syncs[UGPU_MAX_SYNC];
-int32_t          g_gl_sync_pids[UGPU_MAX_SYNC];
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_vdrm_mode = 0;
 static _Atomic uint32_t g_active_threads = 0;
 static _Atomic uint32_t g_next_tid = 1;
+static uint32_t g_max_threads = UGPU_MAX_THREADS;
+static uint32_t g_max_threads_per_pid = UGPU_MAX_THREADS_PER_PID;
+
+static uint32_t ugpu_next_tid(void) {
+    uint32_t t;
+    do {
+        t = atomic_fetch_add(&g_next_tid, 1U);
+    } while (t == 0U);
+    return t;
+}
+
+static int ugpu_try_reserve_thread(void) {
+    uint32_t cur = atomic_load_explicit(&g_active_threads, memory_order_relaxed);
+    for (;;) {
+        if (cur >= g_max_threads) return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &g_active_threads, &cur, cur + 1U,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            return 1;
+        }
+    }
+}
 static uint32_t g_next_ctx_id = 1;
 static uint32_t g_next_surf_id = 1;
-static EGLSyncKHR g_egl_syncs[UGPU_MAX_SYNC];
-static int32_t    g_egl_sync_pids[UGPU_MAX_SYNC];
-static EGLImageKHR g_egl_imgs[UGPU_MAX_IMG];
-ugpu_host_dmabuf_img_t g_egl_dmabufs[UGPU_MAX_IMG];
-int32_t           g_egl_img_pids[UGPU_MAX_IMG];
 static int32_t    g_thread_pids[UGPU_MAX_THREADS];
 
 /* -------- Global host EGL fence-watcher thread (zero per-frame SCM_RIGHTS!) -------- */
@@ -291,25 +322,6 @@ static void egl_fw_cancel_efd(int ready_efd) {
     pthread_mutex_unlock(&g_fw_mtx);
 }
 
-static void free_dmabuf_img_locked(ugpu_host_dmabuf_img_t *db) {
-    if (!db || !db->active) return;
-    if (db->ext_egl_img && g_api.eglDestroyImageKHR) {
-        g_api.eglDestroyImageKHR(g_api.dpy, db->ext_egl_img);
-        db->ext_egl_img = NULL;
-    }
-    if (db->map[1] && db->map[1] != db->map[0] && db->map_sz[1] > 0) {
-        munmap(db->map[1], db->map_sz[1]);
-    }
-    if (db->map[0] && db->map_sz[0] > 0) {
-        munmap(db->map[0], db->map_sz[0]);
-    }
-    if (db->fd[1] >= 0 && db->fd[1] != db->fd[0]) close(db->fd[1]);
-    if (db->fd[0] >= 0) close(db->fd[0]);
-    memset(db, 0, sizeof(*db));
-    db->fd[0] = -1;
-    db->fd[1] = -1;
-}
-
 static void free_surface_slots(ugpu_host_surf_t *s);
 
 void ugpu_host_surf_extract_gl(ugpu_host_surf_t *s, ugpu_def_gl_t *out,
@@ -482,10 +494,7 @@ static void reap_dead_pid_locked(int32_t pid) {
     }
     for (int i = 0; i < UGPU_MAX_SURF; i++) {
         if (g_surfs[i].used && g_surfs[i].owner_pid == pid && g_surfs[i].refcnt == 0) {
-            free_surface_slots(&g_surfs[i]);
-            g_surfs[i].gl_ready = 0;
-            g_surfs[i].destroying = 0;
-            g_surfs[i].used = 0;
+            finalize_surf_locked(NULL, &g_surfs[i]);
         }
     }
     for (int i = 0; i < UGPU_MAX_CTX; i++) {
@@ -493,40 +502,24 @@ static void reap_dead_pid_locked(int32_t pid) {
             finalize_ctx_locked(&g_ctxs[i]);
         }
     }
-    for (int i = 1; i < UGPU_MAX_IMG; i++) {
-        if ((g_egl_imgs[i] || g_egl_dmabufs[i].active) && g_egl_img_pids[i] == pid) {
-            if (g_egl_imgs[i] && g_api.eglDestroyImageKHR) g_api.eglDestroyImageKHR(g_api.dpy, g_egl_imgs[i]);
-            g_egl_imgs[i] = NULL;
-            free_dmabuf_img_locked(&g_egl_dmabufs[i]);
-            g_egl_img_pids[i] = 0;
-        }
-    }
-    for (int i = 1; i < UGPU_MAX_SYNC; i++) {
-        if (g_egl_syncs[i] && g_egl_sync_pids[i] == pid) {
-            if (g_api.eglDestroySyncKHR) g_api.eglDestroySyncKHR(g_api.dpy, g_egl_syncs[i]);
-            g_egl_syncs[i] = NULL;
-            g_egl_sync_pids[i] = 0;
-        }
-        if (g_gl_syncs[i] && g_gl_sync_pids[i] == pid) {
-            /* Underlying GL contexts for pid were destroyed above; clear slot to prevent table exhaustion */
-            g_gl_syncs[i] = NULL;
-            g_gl_sync_pids[i] = 0;
-        }
-    }
+    ugpu_host_egl_img_gc_pid_locked(pid);
+    ugpu_host_egl_sync_gc_pid_locked(pid);
+    ugpu_host_gl_sync_gc_pid_locked(pid);
     ugpu_host_vk_gc_pid(pid);
 }
 
 EGLImageKHR ugpu_host_lookup_egl_image(uint32_t id, int32_t peer_pid) {
     if (id == 0 || id >= UGPU_MAX_IMG) return NULL;
-    pthread_mutex_lock(&g_reg_mtx);
-    EGLImageKHR img = ugpu_pid_owns(peer_pid, g_egl_img_pids[id]) ? g_egl_imgs[id] : NULL;
-    pthread_mutex_unlock(&g_reg_mtx);
+    ugpu_bus_mtx_lock(&g_reg_mtx);
+    EGLImageKHR img = ugpu_host_egl_img_peek_locked(id, peer_pid);
+    ugpu_bus_mtx_unlock(&g_reg_mtx);
     return img;
 }
 
 static void on_sig(int sig) {
     (void)sig;
     g_stop = 1;
+    atomic_store_explicit(&g_ugpu_host_stop, 1, memory_order_release);
 }
 
 void *ugpu_host_gl_sym(const char *name) {
@@ -582,7 +575,8 @@ static int extract_ahb_pixel_fd(void *ahb, uint32_t expected_min_bytes, uint32_t
         rn = recvmsg(sp[1], &msg, MSG_CMSG_CLOEXEC);
     } while (rn < 0 && errno == EINTR);
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+            cm->cmsg_len >= CMSG_LEN(0)) {
             int c = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
             int *src = (int *)CMSG_DATA(cm);
             for (int i = 0; i < c && nfds < 16; i++) fds[nfds++] = src[i];
@@ -1146,7 +1140,7 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         ugpu_egl_create_ctx_req_t req;
         memcpy(&req, payload, sizeof(req));
 
-        pthread_mutex_lock(&g_reg_mtx);
+        ugpu_bus_mtx_lock(&g_reg_mtx);
         int slot = -1;
         for (int i = 0; i < UGPU_MAX_CTX; i++) {
             if (!g_ctxs[i].used && g_ctxs[i].in_use == 0) { slot = i; break; }
@@ -1156,13 +1150,13 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
             ugpu_host_ctx_t *sc = find_ctx_raw_locked(req.share_ctx_id);
             if (!sc) {
                 rep.egl_err = EGL_BAD_CONTEXT;
-                pthread_mutex_unlock(&g_reg_mtx);
+                ugpu_bus_mtx_unlock(&g_reg_mtx);
                 ugpu_host_reply(r, 0, &rep, sizeof(rep), NULL, 0);
                 return;
             }
             if (!ugpu_pid_owns(th->peer_pid, sc->owner_pid)) {
                 rep.egl_err = EGL_BAD_ACCESS;
-                pthread_mutex_unlock(&g_reg_mtx);
+                ugpu_bus_mtx_unlock(&g_reg_mtx);
                 ugpu_host_reply(r, 0, &rep, sizeof(rep), NULL, 0);
                 return;
             }
@@ -1181,7 +1175,9 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
             ugpu_host_ctx_t *c = &g_ctxs[slot];
             memset(c, 0, sizeof(*c));
             c->used = 1;
-            c->id = g_next_ctx_id++;
+            uint32_t nid = g_next_ctx_id++;
+            if (nid == 0U) nid = g_next_ctx_id++;
+            c->id = nid;
             c->owner_pid = th->peer_pid;
             c->egl_ctx = ectx;
             c->client_major = major;
@@ -1198,7 +1194,7 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
             if (ectx) g_api.eglDestroyContext(g_api.dpy, ectx);
             rep.egl_err = g_api.eglGetError ? (uint32_t)g_api.eglGetError() : EGL_BAD_ALLOC;
         }
-        pthread_mutex_unlock(&g_reg_mtx);
+        ugpu_bus_mtx_unlock(&g_reg_mtx);
         ugpu_host_reply(r, 0, &rep, sizeof(rep), NULL, 0);
         return;
     }
@@ -1268,7 +1264,7 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         for (int i = 0; i < UGPU_SWAP_SLOTS * 2; i++) send_fds[i] = -1;
         int nsend = 0;
 
-        pthread_mutex_lock(&g_reg_mtx);
+        ugpu_bus_mtx_lock(&g_reg_mtx);
         int slot = -1;
         for (int i = 0; i < UGPU_MAX_SURF; i++) {
             if (!g_surfs[i].used && g_surfs[i].refcnt == 0) { slot = i; break; }
@@ -1278,7 +1274,9 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
             memset(s, 0, sizeof(*s));
             s->mtx = &g_surf_mtx[slot];
             s->used = 1;
-            s->id = g_next_surf_id++;
+            uint32_t nid = g_next_surf_id++;
+            if (nid == 0U) nid = g_next_surf_id++;
+            s->id = nid;
             s->owner_pid = th->peer_pid;
             s->depth_bits = req.depth_bits;
             s->stencil_bits = req.stencil_bits;
@@ -1313,7 +1311,7 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
                 s->used = 0;
             }
         }
-        pthread_mutex_unlock(&g_reg_mtx);
+        ugpu_bus_mtx_unlock(&g_reg_mtx);
 
         ugpu_host_reply(r, 0, &rep, sizeof(rep), nsend > 0 ? send_fds : NULL, nsend);
         for (int i = 0; i < nsend; i++) {
@@ -1655,9 +1653,9 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
                         ugpu_def_gl_t items[3 + 2 * UGPU_SWAP_SLOTS];
                         uint32_t cnt = 0, old_owner = 0;
                         ugpu_host_surf_extract_gl(s, items, &cnt, &old_owner);
-                        pthread_mutex_lock(&g_reg_mtx);
+                        ugpu_bus_mtx_lock(&g_reg_mtx);
                         ugpu_host_defer_gl_locked(old_owner, items, cnt);
-                        pthread_mutex_unlock(&g_reg_mtx);
+                        ugpu_bus_mtx_unlock(&g_reg_mtx);
                     }
                 }
                 free_surface_slots(s);
@@ -1756,18 +1754,9 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         if (g_api.eglCreateSyncKHR && th->cur_ctx_id) {
             EGLSyncKHR sync = g_api.eglCreateSyncKHR(g_api.dpy, stype, NULL);
             if (sync) {
-                pthread_mutex_lock(&g_reg_mtx);
-                for (int i = 1; i < UGPU_MAX_SYNC; i++) {
-                    if (!g_egl_syncs[i]) {
-                        g_egl_syncs[i] = sync;
-                        g_egl_sync_pids[i] = th->peer_pid;
-                        out[0] = (uint32_t)i;
-                        out[1] = EGL_SUCCESS;
-                        break;
-                    }
-                }
-                pthread_mutex_unlock(&g_reg_mtx);
-                if (out[0] == 0) g_api.eglDestroySyncKHR(g_api.dpy, sync);
+                out[0] = ugpu_host_egl_sync_add(sync, th->peer_pid);
+                if (out[0] != 0U) out[1] = EGL_SUCCESS;
+                else if (g_api.eglDestroySyncKHR) g_api.eglDestroySyncKHR(g_api.dpy, sync);
             }
         }
         ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
@@ -1777,23 +1766,9 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
     case UGPU_OP_EGL_DESTROY_SYNC: {
         uint32_t sid = 0;
         if (plen >= 4) memcpy(&sid, payload, 4);
-        int denied = 0;
-        if (sid > 0 && sid < UGPU_MAX_SYNC && g_api.eglDestroySyncKHR) {
-            pthread_mutex_lock(&g_reg_mtx);
-            EGLSyncKHR sync = NULL;
-            if (g_egl_syncs[sid]) {
-                if (!ugpu_pid_owns(th->peer_pid, g_egl_sync_pids[sid])) {
-                    denied = 1;
-                } else {
-                    sync = g_egl_syncs[sid];
-                    g_egl_syncs[sid] = NULL;
-                    g_egl_sync_pids[sid] = 0;
-                }
-            }
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (sync) g_api.eglDestroySyncKHR(g_api.dpy, sync);
-        }
-        if (denied) {
+        int rc = (sid > 0 && sid < UGPU_MAX_SYNC)
+            ? ugpu_host_egl_sync_destroy(sid, th->peer_pid) : 0;
+        if (rc == -EACCES) {
             uint32_t err = EGL_BAD_ACCESS;
             ugpu_host_reply(r, -EACCES, &err, sizeof(err), NULL, 0);
         } else {
@@ -1807,17 +1782,14 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         if (plen >= sizeof(req)) memcpy(&req, payload, sizeof(req));
         uint32_t res = EGL_CONDITION_SATISFIED_KHR;
         if (req.sid > 0 && req.sid < UGPU_MAX_SYNC && g_api.eglClientWaitSyncKHR) {
-            pthread_mutex_lock(&g_reg_mtx);
-            EGLSyncKHR sync = NULL;
-            if (g_egl_syncs[req.sid]) {
-                if (ugpu_pid_owns(th->peer_pid, g_egl_sync_pids[req.sid])) {
-                    sync = g_egl_syncs[req.sid];
-                } else {
-                    res = EGL_FALSE;
-                }
+            int denied = 0;
+            EGLSyncKHR sync = ugpu_host_egl_sync_acquire(req.sid, th->peer_pid, &denied);
+            if (denied) {
+                res = EGL_FALSE;
+            } else if (sync) {
+                res = ugpu_host_egl_client_wait_sliced(r, sync, req.flags, req.timeout);
+                ugpu_host_egl_sync_release(req.sid);
             }
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (sync) res = (uint32_t)g_api.eglClientWaitSyncKHR(g_api.dpy, sync, (EGLint)req.flags, (EGLTimeKHR)req.timeout);
         }
         ugpu_host_reply(r, 0, &res, sizeof(res), NULL, 0);
         return;
@@ -1828,17 +1800,14 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         if (plen >= 8) { memcpy(&sid, payload, 4); memcpy(&flags, payload + 4, 4); }
         uint32_t res = EGL_TRUE;
         if (sid > 0 && sid < UGPU_MAX_SYNC && g_api.eglWaitSyncKHR) {
-            pthread_mutex_lock(&g_reg_mtx);
-            EGLSyncKHR sync = NULL;
-            if (g_egl_syncs[sid]) {
-                if (ugpu_pid_owns(th->peer_pid, g_egl_sync_pids[sid])) {
-                    sync = g_egl_syncs[sid];
-                } else {
-                    res = EGL_FALSE;
-                }
+            int denied = 0;
+            EGLSyncKHR sync = ugpu_host_egl_sync_acquire(sid, th->peer_pid, &denied);
+            if (denied) {
+                res = EGL_FALSE;
+            } else if (sync) {
+                res = (uint32_t)g_api.eglWaitSyncKHR(g_api.dpy, sync, (EGLint)flags);
+                ugpu_host_egl_sync_release(sid);
             }
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (sync) res = (uint32_t)g_api.eglWaitSyncKHR(g_api.dpy, sync, (EGLint)flags);
         }
         ugpu_host_reply(r, 0, &res, sizeof(res), NULL, 0);
         return;
@@ -1850,17 +1819,11 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         if (plen >= 8) { memcpy(&sid, payload, 4); memcpy(&attr, payload + 4, 4); }
         struct { uint32_t ok; int32_t val; uint32_t egl_err; } rep = { EGL_FALSE, 0, EGL_BAD_PARAMETER };
         if (sid > 0 && sid < UGPU_MAX_SYNC) {
-            pthread_mutex_lock(&g_reg_mtx);
-            EGLSyncKHR sync = NULL;
-            if (g_egl_syncs[sid]) {
-                if (ugpu_pid_owns(th->peer_pid, g_egl_sync_pids[sid])) {
-                    sync = g_egl_syncs[sid];
-                } else {
-                    rep.egl_err = EGL_BAD_ACCESS;
-                }
-            }
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (sync) {
+            int denied = 0;
+            EGLSyncKHR sync = ugpu_host_egl_sync_acquire(sid, th->peer_pid, &denied);
+            if (denied) {
+                rep.egl_err = EGL_BAD_ACCESS;
+            } else if (sync) {
                 if (g_api.eglGetSyncAttribKHR) {
                     EGLint v = 0;
                     if (g_api.eglGetSyncAttribKHR(g_api.dpy, sync, attr, &v)) {
@@ -1884,6 +1847,7 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
                         rep.val = EGL_SYNC_FENCE_KHR;
                     }
                 }
+                ugpu_host_egl_sync_release(sid);
             }
         }
         ugpu_host_reply(r, 0, &rep, sizeof(rep), NULL, 0);
@@ -1929,7 +1893,7 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         }
         out[1] = EGL_BAD_ALLOC;
         if (g_api.eglCreateImageKHR) {
-            pthread_mutex_lock(&g_reg_mtx);
+            ugpu_bus_mtx_lock(&g_reg_mtx);
             EGLContext ectx = EGL_NO_CONTEXT;
             ugpu_host_ctx_t *c_raw = find_ctx_raw_locked(req.ctx_id);
             if (!c_raw || c_raw->egl_ctx == EGL_NO_CONTEXT) {
@@ -1950,19 +1914,12 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
                     if (ee != EGL_SUCCESS) out[1] = (uint32_t)ee;
                 }
             }
+            ugpu_bus_mtx_unlock(&g_reg_mtx);
             if (img) {
-                for (int i = 1; i < UGPU_MAX_IMG; i++) {
-                    if (!g_egl_imgs[i] && !g_egl_dmabufs[i].active) {
-                        g_egl_imgs[i] = img;
-                        g_egl_img_pids[i] = th->peer_pid;
-                        out[0] = (uint32_t)i;
-                        out[1] = EGL_SUCCESS;
-                        break;
-                    }
-                }
-                if (out[0] == 0) g_api.eglDestroyImageKHR(g_api.dpy, img);
+                out[0] = ugpu_host_egl_img_add(img, th->peer_pid);
+                if (out[0] != 0U) out[1] = EGL_SUCCESS;
+                else if (g_api.eglDestroyImageKHR) g_api.eglDestroyImageKHR(g_api.dpy, img);
             }
-            pthread_mutex_unlock(&g_reg_mtx);
         }
         ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
         return;
@@ -2068,36 +2025,28 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
         }
 
         out[1] = EGL_BAD_ALLOC;
-        pthread_mutex_lock(&g_reg_mtx);
-        for (int i = 1; i < UGPU_MAX_IMG; i++) {
-            if (!g_egl_imgs[i] && !g_egl_dmabufs[i].active) {
-                ugpu_host_dmabuf_img_t *db = &g_egl_dmabufs[i];
-                memset(db, 0, sizeof(*db));
-                db->active = 1;
-                db->width = req.width;
-                db->height = req.height;
-                db->fourcc = req.fourcc;
-                db->num_planes = req.num_planes;
-                db->offset[0] = req.offset[0];
-                db->offset[1] = req.offset[1];
-                db->pitch[0] = req.pitch[0];
-                db->pitch[1] = req.pitch[1];
-                db->color_space = req.color_space;
-                db->sample_range = req.sample_range;
-                db->fd[0] = rfds[0];
-                db->fd[1] = fd1;
-                db->map[0] = (uint8_t *)m0;
-                db->map[1] = (uint8_t *)m1;
-                db->map_sz[0] = sz0;
-                db->map_sz[1] = sz1;
-                g_egl_img_pids[i] = th->peer_pid;
-                out[0] = (uint32_t)i;
-                out[1] = EGL_SUCCESS;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&g_reg_mtx);
+        ugpu_host_dmabuf_img_t db_init;
+        memset(&db_init, 0, sizeof(db_init));
+        db_init.active = 1;
+        db_init.width = req.width;
+        db_init.height = req.height;
+        db_init.fourcc = req.fourcc;
+        db_init.num_planes = req.num_planes;
+        db_init.offset[0] = req.offset[0];
+        db_init.offset[1] = req.offset[1];
+        db_init.pitch[0] = req.pitch[0];
+        db_init.pitch[1] = req.pitch[1];
+        db_init.color_space = req.color_space;
+        db_init.sample_range = req.sample_range;
+        db_init.fd[0] = rfds[0];
+        db_init.fd[1] = fd1;
+        db_init.map[0] = (uint8_t *)m0;
+        db_init.map[1] = (uint8_t *)m1;
+        db_init.map_sz[0] = sz0;
+        db_init.map_sz[1] = sz1;
+        out[0] = ugpu_host_egl_dmabuf_add(&db_init, th->peer_pid);
         if (out[0] == 0) goto dmabuf_fail;
+        out[1] = EGL_SUCCESS;
         ugpu_host_reply(r, 0, out, sizeof(out), NULL, 0);
         return;
 
@@ -2112,24 +2061,9 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
     case UGPU_OP_EGL_DESTROY_IMAGE: {
         uint32_t iid = 0;
         if (plen >= 4) memcpy(&iid, payload, 4);
-        int denied = 0;
-        if (iid > 0 && iid < UGPU_MAX_IMG) {
-            pthread_mutex_lock(&g_reg_mtx);
-            EGLImageKHR img = NULL;
-            if (g_egl_imgs[iid] || g_egl_dmabufs[iid].active) {
-                if (!ugpu_pid_owns(th->peer_pid, g_egl_img_pids[iid])) {
-                    denied = 1;
-                } else {
-                    img = g_egl_imgs[iid];
-                    g_egl_imgs[iid] = NULL;
-                    free_dmabuf_img_locked(&g_egl_dmabufs[iid]);
-                    g_egl_img_pids[iid] = 0;
-                }
-            }
-            pthread_mutex_unlock(&g_reg_mtx);
-            if (img && g_api.eglDestroyImageKHR) g_api.eglDestroyImageKHR(g_api.dpy, img);
-        }
-        if (denied) {
+        int rc = (iid > 0 && iid < UGPU_MAX_IMG)
+            ? ugpu_host_egl_img_destroy(iid, th->peer_pid) : 0;
+        if (rc == -EACCES) {
             uint32_t err = EGL_BAD_ACCESS;
             ugpu_host_reply(r, -EACCES, &err, sizeof(err), NULL, 0);
         } else {
@@ -2144,19 +2078,61 @@ static void handle_egl_op(ugpu_host_thread_t *th, uint32_t op, const uint8_t *pa
     }
 }
 
+static int ugpu_pid_slot_acquire(int client_fd, uint32_t tid, int32_t *out_pid) {
+    int32_t peer_pid = 0;
+    struct ucred cred;
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 && cred.pid > 0) {
+        peer_pid = (int32_t)cred.pid;
+    }
+    if (out_pid) *out_pid = peer_pid;
+    int th_slot = -1;
+    uint32_t pid_cnt = 0;
+    pthread_mutex_lock(&g_reg_mtx);
+    if (peer_pid > 0) {
+        for (int i = 0; i < UGPU_MAX_THREADS; i++) {
+            if (g_thread_pids[i] == peer_pid) pid_cnt++;
+        }
+    }
+    if (pid_cnt < g_max_threads_per_pid) {
+        for (int i = 0; i < UGPU_MAX_THREADS; i++) {
+            if (g_thread_pids[i] == 0) {
+                g_thread_pids[i] = peer_pid > 0 ? peer_pid : -(int32_t)tid;
+                th_slot = i;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_reg_mtx);
+    return th_slot;
+}
+
+static void ugpu_pid_slot_release(int slot) {
+    if (slot < 0) return;
+    pthread_mutex_lock(&g_reg_mtx);
+    g_thread_pids[slot] = 0;
+    pthread_mutex_unlock(&g_reg_mtx);
+}
+
 static void *mc_only_thread_main(void *arg) {
     int client_fd = (int)(intptr_t)arg;
-    uint32_t tid = atomic_fetch_add(&g_next_tid, 1U);
-    atomic_fetch_add(&g_active_threads, 1U);
-
-    ugpu_ring_t ring;
-    if (ugpu_ring_create_host(&ring, client_fd, 0U, tid) != 0) {
+    uint32_t tid = ugpu_next_tid();
+    int th_slot = ugpu_pid_slot_acquire(client_fd, tid, NULL);
+    if (th_slot < 0) {
         close(client_fd);
         atomic_fetch_sub(&g_active_threads, 1U);
         return NULL;
     }
 
-    _Alignas(8) uint8_t small_bounce[4096];
+    ugpu_ring_t ring;
+    if (ugpu_ring_create_host(&ring, client_fd, 0U, tid) != 0) {
+        ugpu_pid_slot_release(th_slot);
+        close(client_fd);
+        atomic_fetch_sub(&g_active_threads, 1U);
+        return NULL;
+    }
+
+    _Alignas(16) uint8_t small_bounce[4096];
     uint8_t *volatile big_bounce = NULL;
     size_t big_bounce_cap = 0;
 
@@ -2217,51 +2193,40 @@ mc_disconnect:
     free(big_bounce);
     ugpu_ring_close(&ring);
     ugpu_host_mc_gc_conn((uint64_t)tid);
+    ugpu_pid_slot_release(th_slot);
     atomic_fetch_sub(&g_active_threads, 1U);
     return NULL;
 }
 
 static void *render_thread_main(void *arg) {
     int client_fd = (int)(intptr_t)arg;
-    if (g_vdrm_mode) {
-        atomic_fetch_add(&g_active_threads, 1U);
-        ugpu_vdrm_client_main(client_fd);
+    uint32_t tid = ugpu_next_tid();
+    int32_t peer_pid = 0;
+    int th_slot = ugpu_pid_slot_acquire(client_fd, tid, &peer_pid);
+    if (th_slot < 0) {
+        close(client_fd);
         atomic_fetch_sub(&g_active_threads, 1U);
         return NULL;
     }
-    uint32_t tid = atomic_fetch_add(&g_next_tid, 1U);
-    atomic_fetch_add(&g_active_threads, 1U);
+    if (g_vdrm_mode) {
+        ugpu_vdrm_client_main(client_fd);
+        ugpu_pid_slot_release(th_slot);
+        atomic_fetch_sub(&g_active_threads, 1U);
+        return NULL;
+    }
 
     ugpu_host_thread_t *th = (ugpu_host_thread_t *)calloc(1, sizeof(*th));
     if (!th) {
+        ugpu_pid_slot_release(th_slot);
         close(client_fd);
         atomic_fetch_sub(&g_active_threads, 1U);
         return NULL;
     }
     th->thread_id = tid;
-    struct ucred cred;
-    socklen_t clen = sizeof(cred);
-    if (getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 && cred.pid > 0) {
-        th->peer_pid = (int32_t)cred.pid;
-    }
-
-    int th_slot = -1;
-    pthread_mutex_lock(&g_reg_mtx);
-    for (int i = 0; i < UGPU_MAX_THREADS; i++) {
-        if (g_thread_pids[i] == 0) {
-            g_thread_pids[i] = th->peer_pid > 0 ? th->peer_pid : -(int32_t)tid;
-            th_slot = i;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_reg_mtx);
+    th->peer_pid = peer_pid;
 
     if (ugpu_ring_create_host(&th->ring, client_fd, g_api.caps, tid) != 0) {
-        if (th_slot >= 0) {
-            pthread_mutex_lock(&g_reg_mtx);
-            g_thread_pids[th_slot] = 0;
-            pthread_mutex_unlock(&g_reg_mtx);
-        }
+        ugpu_pid_slot_release(th_slot);
         free(th);
         close(client_fd);
         atomic_fetch_sub(&g_active_threads, 1U);
@@ -2270,7 +2235,7 @@ static void *render_thread_main(void *arg) {
 
     if (g_api.eglBindAPI) g_api.eglBindAPI(EGL_OPENGL_ES_API);
 
-    _Alignas(8) uint8_t small_bounce[4096];
+    _Alignas(16) uint8_t small_bounce[4096];
     uint8_t *volatile big_bounce = NULL;
     size_t big_bounce_cap = 0;
 
@@ -2351,6 +2316,10 @@ static void *render_thread_main(void *arg) {
     g_ugpu_bus_armed = 0;
 disconnect:
     free(big_bounce);
+    ugpu_host_vk_thread_cleanup(th);
+    free(th->bulk_bounce);
+    th->bulk_bounce = NULL;
+    th->bulk_bounce_cap = 0;
     if (th->cur_ctx != NULL) flush_cur_ctx_deferred(th);
     g_api.eglMakeCurrent(g_api.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (g_api.eglReleaseThread) g_api.eglReleaseThread();
@@ -2436,11 +2405,22 @@ int main(int argc, char **argv) {
         else if (strncmp(argv[i], "--ready-fd=", 11) == 0) ready_fd = atoi(argv[i] + 11);
         else if (strncmp(argv[i], "--idle-exit=", 12) == 0) idle_exit_s = atoi(argv[i] + 12);
         else if (strncmp(argv[i], "--watch-pid=", 12) == 0) watch_pid = (pid_t)atoi(argv[i] + 12);
+        else if (strncmp(argv[i], "--max-threads=", 14) == 0) {
+            int v = atoi(argv[i] + 14);
+            if (v >= 1 && v <= UGPU_MAX_THREADS) g_max_threads = (uint32_t)v;
+        }
+        else if (strncmp(argv[i], "--max-threads-per-pid=", 22) == 0) {
+            int v = atoi(argv[i] + 22);
+            if (v >= 1 && v <= UGPU_MAX_THREADS) g_max_threads_per_pid = (uint32_t)v;
+        }
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("Usage: uproot-gpud --socket=<path> [--force-memfd] [--check-vk-zink] [--check-bypass=off|auto|turnip|panvk] [--rootfs=<dir>] [--upper=<dir>] [--guest-libc=glibc|musl] [--idle-exit=<sec>] [--watch-pid=<pid>] [--ready-fd=<fd>] [-v]\n");
             printf("       uproot-gpud --probe-soc [--rootfs=<dir>] [--upper=<dir>] [--guest-libc=glibc|musl] [--json]\n");
             printf("       uproot-gpud --probe-codecs [--json]\n");
             return 0;
+        } else {
+            fprintf(stderr, "uproot-gpud: unknown option: %s\n", argv[i]);
+            return 2;
         }
     }
 
@@ -2478,6 +2458,8 @@ int main(int argc, char **argv) {
         pthread_mutex_init(&g_surf_mtx[i], NULL);
     }
 
+    g_api.force_memfd = force_memfd;
+    g_api.verbose = verbose;
     uint32_t vdrm_active_caps = 0;
     if (vdrm_caps_req != 0U) {
         g_vdrm_mode = 1;
@@ -2507,10 +2489,15 @@ int main(int argc, char **argv) {
     }
     memcpy(addr.sun_path, sock_path, sp_len + 1U);
     unlink(sock_path);
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        perror("uproot-gpud: bind");
-        close(srv);
-        return 1;
+    {
+        mode_t old_um = umask(0077);
+        int brc = bind(srv, (struct sockaddr *)&addr, sizeof(addr));
+        umask(old_um);
+        if (brc != 0) {
+            perror("uproot-gpud: bind");
+            close(srv);
+            return 1;
+        }
     }
     chmod(sock_path, 0600);
     if (listen(srv, 64) != 0) {
@@ -2535,10 +2522,14 @@ int main(int argc, char **argv) {
             memset(&ma, 0, sizeof(ma));
             ma.sun_family = AF_UNIX;
             memcpy(ma.sun_path, mc_sock_path, mc_len + 1U);
-            if (bind(sm, (struct sockaddr *)&ma, sizeof(ma)) == 0 && listen(sm, 16) == 0) {
+            mode_t old_um = umask(0077);
+            int mbrc = bind(sm, (struct sockaddr *)&ma, sizeof(ma));
+            umask(old_um);
+            if (mbrc == 0 && listen(sm, 16) == 0) {
                 chmod(mc_sock_path, 0600);
                 srv_mc = sm;
             } else {
+                if (mbrc == 0) unlink(mc_sock_path);
                 close(sm);
                 mc_sock_path[0] = '\0';
             }
@@ -2597,14 +2588,19 @@ int main(int argc, char **argv) {
             if (cfd >= 0) {
                 had_client = 1;
                 last_active_ns = ugpu_now_ns();
-                pthread_t pth;
-                pthread_attr_t attr;
-                pthread_attr_init(&attr);
-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                if (pthread_create(&pth, &attr, render_thread_main, (void *)(intptr_t)cfd) != 0) {
+                if (!ugpu_try_reserve_thread()) {
                     close(cfd);
+                } else {
+                    pthread_t pth;
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    if (pthread_create(&pth, &attr, render_thread_main, (void *)(intptr_t)cfd) != 0) {
+                        atomic_fetch_sub(&g_active_threads, 1U);
+                        close(cfd);
+                    }
+                    pthread_attr_destroy(&attr);
                 }
-                pthread_attr_destroy(&attr);
             }
         }
         if (pr > 0 && srv_mc >= 0 && (pfds[1].revents & POLLIN)) {
@@ -2612,14 +2608,19 @@ int main(int argc, char **argv) {
             if (cfd >= 0) {
                 had_client = 1;
                 last_active_ns = ugpu_now_ns();
-                pthread_t pth;
-                pthread_attr_t attr;
-                pthread_attr_init(&attr);
-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                if (pthread_create(&pth, &attr, mc_only_thread_main, (void *)(intptr_t)cfd) != 0) {
+                if (!ugpu_try_reserve_thread()) {
                     close(cfd);
+                } else {
+                    pthread_t pth;
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    if (pthread_create(&pth, &attr, mc_only_thread_main, (void *)(intptr_t)cfd) != 0) {
+                        atomic_fetch_sub(&g_active_threads, 1U);
+                        close(cfd);
+                    }
+                    pthread_attr_destroy(&attr);
                 }
-                pthread_attr_destroy(&attr);
             }
         }
         if (watch_pid > 0 && kill(watch_pid, 0) != 0 && errno == ESRCH) {

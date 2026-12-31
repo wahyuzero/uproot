@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #include "../common/uproot_gpu_ring.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -55,14 +56,14 @@ static void *host_thread_fn(void *arg) {
     }
 
     for (;;) {
-        const uproot_gpu_pkt_t *pkt = NULL;
+        uproot_gpu_pkt_t pkt_hdr;
         const uint8_t *payload = NULL;
         uint32_t next_head = 0;
-        int rc = ugpu_host_next_pkt(&ring, &pkt, &payload, &next_head);
+        int rc = ugpu_host_next_pkt_snap(&ring, &pkt_hdr, &payload, &next_head);
         if (rc <= 0) break;
 
-        uint32_t op = pkt->opcode_flags & UGPU_OP_MASK;
-        uint32_t plen = pkt->payload_len;
+        uint32_t op = pkt_hdr.opcode_flags & UGPU_OP_MASK;
+        uint32_t plen = pkt_hdr.payload_len;
         wa->cmds_seen++;
 
         if (op == UGPU_OP_NOP) {
@@ -83,7 +84,7 @@ static void *host_thread_fn(void *arg) {
             break;
         } else {
             ugpu_host_consume(&ring, next_head, 1);
-            if (pkt->opcode_flags & UGPU_FLAG_SYNC) {
+            if (pkt_hdr.opcode_flags & UGPU_FLAG_SYNC) {
                 ugpu_host_reply(&ring, -ENOSYS, NULL, 0, NULL, 0);
             }
         }
@@ -93,16 +94,31 @@ static void *host_thread_fn(void *arg) {
     return NULL;
 }
 
-static int test_ahb_1080p_export(void) {
+static int test_ahb_1080p_export(int *out_used_fallback) {
+    if (out_used_fallback) *out_used_fallback = 0;
     void *liband = dlopen("/system/lib64/libandroid.so", RTLD_LAZY);
     if (!liband) liband = dlopen("libandroid.so", RTLD_LAZY);
     if (!liband) {
-        printf("  [T5 AHB 1080p] Non-Android host -> memfd 1080p fallback check\n");
+        if (out_used_fallback) *out_used_fallback = 1;
+        printf("  [T5 AHB 1080p] FALLBACK: non-Android host (libandroid.so absent) -> memfd 1080p check\n");
         size_t sz = 1920UL * 1080UL * 4UL;
         int mfd = ugpu_create_memfd("ahb_fb", sz);
-        if (mfd < 0 || ugpu_fd_size(mfd) != sz) return -1;
+        if (mfd < 0 || ugpu_fd_size(mfd) != sz) {
+            if (mfd >= 0) close(mfd);
+            return -1;
+        }
+        void *mm = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        if (mm == MAP_FAILED) {
+            close(mfd);
+            return -1;
+        }
+        ((uint32_t *)mm)[0] = 0x11223344U;
+        ((uint32_t *)mm)[(sz / 4UL) - 1UL] = 0xAABBCCDDU;
+        int ok = (((uint32_t *)mm)[0] == 0x11223344U &&
+                  ((uint32_t *)mm)[(sz / 4UL) - 1UL] == 0xAABBCCDDU);
+        munmap(mm, sz);
         close(mfd);
-        return 0;
+        return ok ? 0 : -1;
     }
 
     int (*ahb_alloc)(const ahb_desc_t *, void **) = dlsym(liband, "AHardwareBuffer_allocate");
@@ -150,17 +166,30 @@ static int test_ahb_1080p_export(void) {
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf;
     msg.msg_controllen = sizeof(cbuf);
-    ssize_t rn = recvmsg(sp[1], &msg, MSG_CMSG_CLOEXEC);
-    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-            int c = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-            int *src = (int *)CMSG_DATA(cm);
-            for (int i = 0; i < c && nfds < 16; i++) fds[nfds++] = src[i];
+    ssize_t rn;
+    do {
+        rn = recvmsg(sp[1], &msg, MSG_CMSG_CLOEXEC);
+    } while (rn < 0 && errno == EINTR);
+    if (rn > 0) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                int c = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                int *src = (int *)CMSG_DATA(cm);
+                for (int i = 0; i < c; i++) {
+                    if (nfds < 16) fds[nfds++] = src[i];
+                    else close(src[i]);
+                }
+            }
         }
     }
     close(sp[0]);
     close(sp[1]);
-    if (rn <= 0 || nfds == 0) { ahb_rel(ahb); dlclose(liband); return -1; }
+    if (rn <= 0 || nfds == 0) {
+        for (int i = 0; i < nfds; i++) close(fds[i]);
+        ahb_rel(ahb);
+        dlclose(liband);
+        return -1;
+    }
 
     /* Universal cross-device pixel FD selection: largest lseek(SEEK_END) >= stride*h*4 */
     int best_fd = -1;
@@ -226,11 +255,21 @@ static void *mt_guest_fn(void *arg) {
 
     worker_arg_t wa = { sp[0], (uint32_t)g->idx, 0, 0 };
     pthread_t hth;
-    if (pthread_create(&hth, NULL, host_thread_fn, &wa) != 0) { g->rc = -2; return NULL; }
+    if (pthread_create(&hth, NULL, host_thread_fn, &wa) != 0) {
+        close(sp[0]);
+        close(sp[1]);
+        g->rc = -2;
+        return NULL;
+    }
 
     ugpu_ring_t ring;
     ugpu_handshake_t hs;
-    if (ugpu_ring_connect_guest(&ring, sp[1], &hs) != 0) { g->rc = -3; return NULL; }
+    if (ugpu_ring_connect_guest(&ring, sp[1], &hs) != 0) {
+        /* ugpu_ring_connect_guest() already closed sp[1] on failure via ugpu_ring_close(). */
+        pthread_join(hth, NULL);
+        g->rc = -3;
+        return NULL;
+    }
 
     /* T1: 200,000 async commands through 1:1 lock-free memfd ringbuffer (tests wrap-around multiple times!) */
     const uint32_t N = 200000;
@@ -292,6 +331,129 @@ static void *mt_guest_fn(void *arg) {
     return NULL;
 }
 
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int cnt = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        cnt++;
+    }
+    closedir(d);
+    return cnt;
+}
+
+static int run_adversarial_case(const char *label, int mode) {
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) return -1;
+
+    ugpu_ring_t host_r, guest_r;
+    ugpu_handshake_t hs;
+    if (ugpu_ring_create_host(&host_r, sp[0], 0U, 99U) != 0) {
+        /* ugpu_ring_create_host() already closed sp[0] on failure via ugpu_ring_close(). */
+        close(sp[1]);
+        return -1;
+    }
+    if (ugpu_ring_connect_guest(&guest_r, sp[1], &hs) != 0) {
+        /* ugpu_ring_connect_guest() already closed sp[1] on failure via ugpu_ring_close(). */
+        ugpu_ring_close(&host_r);
+        return -1;
+    }
+
+    uint32_t cap = guest_r.c2h_cap;
+    uproot_gpu_pkt_t *p0 = (uproot_gpu_pkt_t *)(guest_r.c2h_buf);
+    switch (mode) {
+    case 0:
+        /* uint32_t overflow in (payload_len + 7) & ~7 */
+        p0->opcode_flags = UGPU_OP_NOP;
+        p0->payload_len  = 0xFFFFFFFFU;
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, 64U, memory_order_release);
+        break;
+    case 1:
+        /* payload_len > c2h_cap / 2 (and > unread span) */
+        p0->opcode_flags = UGPU_OP_NOP;
+        p0->payload_len  = (cap / 2U) + 64U;
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, 64U, memory_order_release);
+        break;
+    case 2:
+        /* payload_len >= c2h_cap */
+        p0->opcode_flags = UGPU_OP_NOP;
+        p0->payload_len  = cap;
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, 64U, memory_order_release);
+        break;
+    case 3:
+        /* Packet crossing end of c2h buffer without UGPU_OP_WRAP */
+        host_r.local_head = cap - 16U;
+        atomic_store_explicit(&guest_r.hdr->c2h_head, cap - 16U, memory_order_release);
+        p0 = (uproot_gpu_pkt_t *)(guest_r.c2h_buf + (cap - 16U));
+        p0->opcode_flags = UGPU_OP_NOP;
+        p0->payload_len  = 32U;
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, cap + 64U, memory_order_release);
+        break;
+    case 4:
+        /* UGPU_OP_WRAP with wrong length (pos + step != c2h_cap) */
+        p0->opcode_flags = UGPU_OP_WRAP;
+        p0->payload_len  = 0U;
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, 64U, memory_order_release);
+        break;
+    case 5:
+        /* c2h_tail - c2h_head > c2h_cap */
+        p0->opcode_flags = UGPU_OP_NOP;
+        p0->payload_len  = 8U;
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, cap + 16U, memory_order_release);
+        break;
+    case 6:
+        /* Truncated header (avail < sizeof(uproot_gpu_pkt_t)) */
+        atomic_store_explicit(&guest_r.hdr->c2h_tail, 4U, memory_order_release);
+        break;
+    default:
+        break;
+    }
+
+    uproot_gpu_pkt_t snap;
+    memset(&snap, 0, sizeof(snap));
+    const uint8_t *payload = NULL;
+    uint32_t next_head = 0;
+    int rc = ugpu_host_next_pkt_snap(&host_r, &snap, &payload, &next_head);
+
+    ugpu_ring_close(&guest_r);
+    ugpu_ring_close(&host_r);
+
+    if (rc != -EPROTO) {
+        fprintf(stderr, "  [T6 Adversarial %s] FAILED: expected -EPROTO (%d), got %d\n",
+                label, -EPROTO, rc);
+        return -1;
+    }
+    return 0;
+}
+
+static int test_adversarial_ring_framing(void) {
+    int fds_before = count_open_fds();
+    static const struct { const char *name; int mode; } cases[] = {
+        { "plen=0xFFFFFFFF",        0 },
+        { "plen>c2h_cap/2",         1 },
+        { "plen>=c2h_cap",          2 },
+        { "oob_tail_cross",         3 },
+        { "bad_wrap_len",           4 },
+        { "tail_minus_head>cap",    5 },
+        { "truncated_hdr",          6 },
+    };
+    const int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < ncases; i++) {
+        if (run_adversarial_case(cases[i].name, cases[i].mode) != 0) return -1;
+    }
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0 && fds_before != fds_after) {
+        fprintf(stderr, "  [T6 Adversarial Ring] FD leak detected: before=%d after=%d\n",
+                fds_before, fds_after);
+        return -1;
+    }
+    printf("  [T6 Adversarial Ring] OK: %d/%d corrupt-packet cases rejected with -EPROTO (0 OOB, 0 crash, fds=%d->%d)\n",
+           ncases, ncases, fds_before, fds_after);
+    return 0;
+}
+
 int main(void) {
     printf("=== UPROOT GPU TAHAP 1 TRANSPORT TEST & BENCHMARK ===\n");
 
@@ -315,8 +477,14 @@ int main(void) {
         if (g[i].rc != 0) fail = 1;
     }
 
-    if (test_ahb_1080p_export() != 0) {
+    int ahb_fallback = 0;
+    if (test_ahb_1080p_export(&ahb_fallback) != 0) {
         fprintf(stderr, "  [T5 AHB 1080p] FAILED\n");
+        fail = 1;
+    }
+
+    if (test_adversarial_ring_framing() != 0) {
+        fprintf(stderr, "  [T6 Adversarial Ring] FAILED\n");
         fail = 1;
     }
 
@@ -324,6 +492,10 @@ int main(void) {
         printf("TAHAP1_TRANSPORT_FAIL\n");
         return 1;
     }
-    printf("TAHAP1_TRANSPORT_PASS\n");
+    if (ahb_fallback) {
+        printf("TAHAP1_TRANSPORT_PASS (FALLBACK: non-Android memfd)\n");
+    } else {
+        printf("TAHAP1_TRANSPORT_PASS\n");
+    }
     return 0;
 }

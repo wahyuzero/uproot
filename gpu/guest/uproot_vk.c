@@ -203,6 +203,14 @@ static VkResult uvk_rpc_create_id(uint32_t op, const void *req, uint32_t req_len
     return (VkResult)ir.vk_res;
 }
 
+static inline int32_t uvk_rpc_wr_res(uint32_t op, uvk_wr_t *wr) {
+    return wr->err ? VK_ERROR_OUT_OF_HOST_MEMORY : uvk_rpc_res(op, wr->buf, (uint32_t)wr->len);
+}
+
+static inline VkResult uvk_rpc_wr_create_id(uint32_t op, uvk_wr_t *wr, uint32_t *out_id) {
+    return wr->err ? VK_ERROR_OUT_OF_HOST_MEMORY : uvk_rpc_create_id(op, wr->buf, (uint32_t)wr->len, out_id);
+}
+
 /* -------- Dispatchable & Non-Dispatchable Guest Objects -------- */
 typedef struct uvk_instance uvk_instance_t;
 typedef struct uvk_phys_dev uvk_phys_dev_t;
@@ -461,6 +469,10 @@ static int32_t uvk_dev_cmd_rpc_res(uvk_device_t *d, uint32_t op, const void *req
     return vr;
 }
 
+static inline int32_t uvk_dev_cmd_rpc_wr_res(uvk_device_t *d, uint32_t op, uvk_wr_t *wr) {
+    return wr->err ? VK_ERROR_OUT_OF_HOST_MEMORY : uvk_dev_cmd_rpc_res(d, op, wr->buf, (uint32_t)wr->len);
+}
+
 static void uvk_dev_destroy_obj_async(uvk_device_t *d, uint32_t op, uint32_t obj_id) {
     if (!d || obj_id == 0) return;
     uvk_dev_obj_req_t req = { d->host_id, obj_id };
@@ -661,7 +673,7 @@ static uint32_t uvk_collect_mapped_coherent(uvk_device_t *d, uvk_mem_range_t **o
         if (m->is_mapped && ((m->is_coherent && !m->zero_copy_coherent) || (include_noncoh_memfd && !m->is_zero_copy))) n++;
     }
     if (n > 0) {
-        uvk_mem_range_t *arr = (uvk_mem_range_t *)malloc((size_t)n * sizeof(*arr));
+        uvk_mem_range_t *arr = (uvk_mem_range_t *)calloc(n, sizeof(*arr));
         if (arr) {
             uint32_t idx = 0;
             for (uvk_mem_t *m = d->mapped_list; m && idx < n; m = m->next_mapped) {
@@ -1334,6 +1346,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateDevice(
         uvk_wr_bytes(&wr, &ef, sizeof(ef));
     }
 
+    if (wr.err) { uvk_wr_free(&wr); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     const void *rep_p = NULL;
     uint32_t rlen = 0;
     int rc = uvk_rpc(UGPU_OP_VK_CREATE_DEVICE, wr.buf, (uint32_t)wr.len, &rep_p, &rlen, NULL, 0, NULL);
@@ -1429,7 +1442,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_DeviceWaitIdle(VkDevice device) {
     uvk_wr_u32(&wr, d->host_id);
     uvk_wr_u32(&wr, n);
     if (n > 0) uvk_wr_bytes(&wr, rng, (size_t)n * sizeof(*rng));
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_DEVICE_WAIT_IDLE, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_DEVICE_WAIT_IDLE, &wr);
     if (vr == VK_SUCCESS && need_h2g) {
         pthread_mutex_lock(&d->mem_mtx);
         if (d->last_write_epoch == w_ep && d->synced_write_epoch < w_ep) d->synced_write_epoch = w_ep;
@@ -1458,7 +1471,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueWaitIdle(VkQueue queue) {
     uvk_wr_u32(&wr, q->host_id);
     uvk_wr_u32(&wr, n);
     if (n > 0) uvk_wr_bytes(&wr, rng, (size_t)n * sizeof(*rng));
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_QUEUE_WAIT_IDLE, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_QUEUE_WAIT_IDLE, &wr);
     if (vr == VK_SUCCESS && need_h2g && d->num_queues <= 1) {
         pthread_mutex_lock(&d->mem_mtx);
         if (d->last_write_epoch == w_ep && d->synced_write_epoch < w_ep) d->synced_write_epoch = w_ep;
@@ -1546,6 +1559,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit(
         }
     }
 
+    if (wr.err) { uvk_wr_free(&wr); free(frng); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     /* Enqueue deferred primary CB recordings + QUEUE_SUBMIT asynchronously on d->cmd_ring!
      * Strictly FIFO-ordered across threads & zero mutex stall while host executes! */
     pthread_mutex_lock(&d->cmd_ring_mtx);
@@ -1614,6 +1628,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_AllocateMemory(
         if (rfd >= 0) close(rfd);
         return (VkResult)rep.vk_res;
     }
+    if (rep.has_fd && (nfds <= 0 || rfd < 0)) {
+        if (rfd >= 0) close(rfd);
+        uvk_dev_destroy_obj_sync(d, UGPU_OP_VK_FREE_MEMORY, rep.mem_id);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (!rep.has_fd && rfd >= 0) { close(rfd); rfd = -1; }
 
     uvk_mem_t *m = (uvk_mem_t *)calloc(1, sizeof(*m));
     if (!m) {
@@ -1668,13 +1688,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_MapMemory(
     uvk_device_t *d = (uvk_device_t *)device;
     uvk_mem_t *m = (uvk_mem_t *)(uintptr_t)memory;
     if (!d || !m || !ppData || m->shm_fd < 0) return VK_ERROR_MEMORY_MAP_FAILED;
+    if (offset >= m->size || (size != VK_WHOLE_SIZE && size > m->size - offset)) {
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
 
     if (!m->base_map) {
         void *p = mmap(NULL, (size_t)m->size, PROT_READ | PROT_WRITE, MAP_SHARED, m->shm_fd, 0);
         if (p == MAP_FAILED) return VK_ERROR_MEMORY_MAP_FAILED;
         m->base_map = p;
     }
-    uint64_t rsz = (size == VK_WHOLE_SIZE || offset + size > m->size) ? (m->size - offset) : size;
+    uint64_t rsz = (size == VK_WHOLE_SIZE) ? (m->size - offset) : size;
 
     int need_h2g = 0;
     pthread_mutex_lock(&d->mem_mtx);
@@ -1762,7 +1785,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_FlushMappedMemoryRanges(
         uvk_mem_range_t r = { m->host_id, 0, pRanges[i].offset, pRanges[i].size };
         uvk_wr_bytes(&wr, &r, sizeof(r));
     }
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_FLUSH_MEMORY, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_FLUSH_MEMORY, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -1788,7 +1811,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_InvalidateMappedMemoryRanges(
         uvk_mem_range_t r = { m->host_id, 0, pRanges[i].offset, pRanges[i].size };
         uvk_wr_bytes(&wr, &r, sizeof(r));
     }
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_INVALIDATE_MEMORY, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_INVALIDATE_MEMORY, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -1841,6 +1864,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_ResetFences(VkDevice dev, uint32_t cnt
     uvk_wr_t wr; uvk_wr_init(&wr, 8 + (size_t)cnt * 4U);
     uvk_wr_u32(&wr, d->host_id); uvk_wr_u32(&wr, cnt);
     for (uint32_t i = 0; i < cnt; i++) uvk_wr_u32(&wr, (uint32_t)(uintptr_t)fs[i]);
+    if (wr.err) { uvk_wr_free(&wr); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     pthread_mutex_lock(&d->cmd_ring_mtx);
     int rc = uvk_dev_cmd_send_async_locked(d, UGPU_OP_VK_RESET_FENCES, wr.buf, (uint32_t)wr.len);
     if (rc == 0) {
@@ -1864,7 +1888,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_GetFenceStatus(VkDevice dev, VkFence f
     uvk_wr_t wr; uvk_wr_init(&wr, 12 + (size_t)n * sizeof(*rng));
     uvk_wr_u32(&wr, d->host_id); uvk_wr_u32(&wr, (uint32_t)(uintptr_t)f); uvk_wr_u32(&wr, n);
     if (n > 0) uvk_wr_bytes(&wr, rng, (size_t)n * sizeof(*rng));
-    VkResult vr = (VkResult)uvk_dev_cmd_rpc_res(d, UGPU_OP_VK_GET_FENCE_STATUS, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_dev_cmd_rpc_wr_res(d, UGPU_OP_VK_GET_FENCE_STATUS, &wr);
     uvk_wr_free(&wr); free(rng);
     return vr;
 }
@@ -1886,7 +1910,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_WaitForFences(
     uvk_wr_u64(&wr, timeout);
     for (uint32_t i = 0; i < cnt; i++) uvk_wr_u32(&wr, (uint32_t)(uintptr_t)fs[i]);
     if (n > 0) uvk_wr_bytes(&wr, rng, (size_t)n * sizeof(*rng));
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_WAIT_FENCES, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_WAIT_FENCES, &wr);
     if (vr == VK_SUCCESS && need_h2g && d->num_queues <= 1 && (waitAll || cnt == 1)) {
         pthread_mutex_lock(&d->mem_mtx);
         uint64_t max_ep = 0;
@@ -1926,7 +1950,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateSemaphore(
     uvk_wr_u32(&wr, stype);
     uvk_wr_u64(&wr, ival);
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_SEMAPHORE, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_SEMAPHORE, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkSemaphore)(uintptr_t)id;
     return vr;
@@ -1948,6 +1972,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_GetSemaphoreCounterValue(
     uvk_wr_u32(&wr, (uint32_t)(uintptr_t)semaphore);
     uvk_wr_u32(&wr, n);
     if (n > 0) uvk_wr_bytes(&wr, rng, (size_t)n * sizeof(*rng));
+    if (wr.err) { uvk_wr_free(&wr); free(rng); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     uint32_t rlen = 0;
     struct { int32_t vk_res; uint32_t _pad; uint64_t value; } rep;
     int rpc_rc = uvk_dev_cmd_rpc(d, UGPU_OP_VK_GET_SEM_COUNTER, wr.buf, (uint32_t)wr.len, &rep, sizeof(rep), &rlen);
@@ -1980,7 +2005,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_WaitSemaphores(
     if (pWaitInfo->semaphoreCount > 0)
         uvk_wr_bytes(&wr, pWaitInfo->pValues, (size_t)pWaitInfo->semaphoreCount * sizeof(uint64_t));
     if (n > 0) uvk_wr_bytes(&wr, rng, (size_t)n * sizeof(*rng));
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_WAIT_SEMAPHORES, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_WAIT_SEMAPHORES, &wr);
     uvk_wr_free(&wr); free(rng);
     return vr;
 }
@@ -1992,7 +2017,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_SignalSemaphore(
     uvk_wr_u32(&wr, d->host_id);
     uvk_wr_u32(&wr, (uint32_t)(uintptr_t)pSignalInfo->semaphore);
     uvk_wr_u64(&wr, pSignalInfo->value);
-    VkResult vr = (VkResult)uvk_dev_cmd_rpc_res(d, UGPU_OP_VK_SIGNAL_SEMAPHORE, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_dev_cmd_rpc_wr_res(d, UGPU_OP_VK_SIGNAL_SEMAPHORE, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -2051,7 +2076,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateBuffer(
     if (req.qf_count && ci->pQueueFamilyIndices)
         uvk_wr_bytes(&wr, ci->pQueueFamilyIndices, (size_t)req.qf_count * 4U);
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_BUFFER, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_BUFFER, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkBuffer)(uintptr_t)id;
     return vr;
@@ -2104,7 +2129,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_BindBufferMemory2(
         uvk_bind_mem_item_t it = { (uint32_t)(uintptr_t)infos[i].buffer, m ? m->host_id : 0, infos[i].memoryOffset };
         uvk_wr_bytes(&wr, &it, sizeof(it));
     }
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_BIND_BUFFER_MEM, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_BIND_BUFFER_MEM, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -2162,7 +2187,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateImage(
         uvk_wr_bytes(&wr, flci->pViewFormats, (size_t)fc * sizeof(VkFormat));
     }
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_IMAGE, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_IMAGE, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkImage)(uintptr_t)id;
     return vr;
@@ -2243,7 +2268,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_BindImageMemory2(
         uvk_bind_mem_item_t it = { (uint32_t)(uintptr_t)infos[i].image, m ? m->host_id : 0, infos[i].memoryOffset };
         uvk_wr_bytes(&wr, &it, sizeof(it));
     }
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_BIND_IMAGE_MEM, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_BIND_IMAGE_MEM, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -2330,7 +2355,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateShaderModule(
     uvk_wr_u32(&wr, 0);
     uvk_wr_bytes(&wr, ci->pCode, ci->codeSize);
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_SHADER_MODULE, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_SHADER_MODULE, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkShaderModule)(uintptr_t)id;
     return vr;
@@ -2360,7 +2385,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateDescriptorSetLayout(
         }
     }
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_DESC_SET_LAYOUT, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_DESC_SET_LAYOUT, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkDescriptorSetLayout)(uintptr_t)id;
     return vr;
@@ -2387,7 +2412,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreatePipelineLayout(
     if (ci->pushConstantRangeCount)
         uvk_wr_bytes(&wr, ci->pPushConstantRanges, (size_t)ci->pushConstantRangeCount * sizeof(VkPushConstantRange));
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_PIPELINE_LAYOUT, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_PIPELINE_LAYOUT, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkPipelineLayout)(uintptr_t)id;
     return vr;
@@ -2407,7 +2432,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreatePipelineCache(
     if (ci && ci->initialDataSize && ci->pInitialData)
         uvk_wr_bytes(&wr, ci->pInitialData, ci->initialDataSize);
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_PIPELINE_CACHE, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_PIPELINE_CACHE, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkPipelineCache)(uintptr_t)id;
     return vr;
@@ -2439,7 +2464,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_MergePipelineCaches(
     uvk_wr_u32(&wr, (uint32_t)(uintptr_t)dst);
     uvk_wr_u32(&wr, cnt);
     for (uint32_t i = 0; i < cnt; i++) uvk_wr_u32(&wr, (uint32_t)(uintptr_t)srcs[i]);
-    VkResult vr = (VkResult)uvk_rpc_res(UGPU_OP_VK_MERGE_PIPELINE_CACHES, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_rpc_wr_res(UGPU_OP_VK_MERGE_PIPELINE_CACHES, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -2480,7 +2505,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateRenderPass(
     if (ci->dependencyCount)
         uvk_wr_bytes(&wr, ci->pDependencies, (size_t)ci->dependencyCount * sizeof(VkSubpassDependency));
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_RENDER_PASS, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_RENDER_PASS, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkRenderPass)(uintptr_t)id;
     return vr;
@@ -2588,7 +2613,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateRenderPass2(
     if (ci->correlatedViewMaskCount && ci->pCorrelatedViewMasks)
         uvk_wr_bytes(&wr, ci->pCorrelatedViewMasks, (size_t)ci->correlatedViewMaskCount * 4U);
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_RENDER_PASS2, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_RENDER_PASS2, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkRenderPass)(uintptr_t)id;
     return vr;
@@ -2636,7 +2661,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateFramebuffer(
         uvk_wr_u32(&wr, 0);
     }
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_FRAMEBUFFER, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_FRAMEBUFFER, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkFramebuffer)(uintptr_t)id;
     return vr;
@@ -2885,7 +2910,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateGraphicsPipelines(
         }
 
         uint32_t id = 0;
-        VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_GRAPHICS_PIPE, wr.buf, (uint32_t)wr.len, &id);
+        VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_GRAPHICS_PIPE, &wr, &id);
         uvk_wr_free(&wr);
         for (uint32_t tm = 0; tm < n_tmp_mods; tm++) uvk_DestroyShaderModule(dev, tmp_mods[tm], NULL);
         outs[i] = (vr == VK_SUCCESS) ? (VkPipeline)(uintptr_t)id : VK_NULL_HANDLE;
@@ -2920,7 +2945,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateComputePipelines(
         VkShaderModule tmp_mod = VK_NULL_HANDLE;
         write_shader_stage(dev, &wr, &ci->stage, &tmp_mod);
         uint32_t id = 0;
-        VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_COMPUTE_PIPE, wr.buf, (uint32_t)wr.len, &id);
+        VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_COMPUTE_PIPE, &wr, &id);
         uvk_wr_free(&wr);
         if (tmp_mod != VK_NULL_HANDLE) uvk_DestroyShaderModule(dev, tmp_mod, NULL);
         outs[i] = (vr == VK_SUCCESS) ? (VkPipeline)(uintptr_t)id : VK_NULL_HANDLE;
@@ -2944,7 +2969,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateDescriptorPool(
     if (ci->poolSizeCount)
         uvk_wr_bytes(&wr, ci->pPoolSizes, (size_t)ci->poolSizeCount * sizeof(VkDescriptorPoolSize));
     uint32_t id = 0;
-    VkResult vr = uvk_rpc_create_id(UGPU_OP_VK_CREATE_DESC_POOL, wr.buf, (uint32_t)wr.len, &id);
+    VkResult vr = uvk_rpc_wr_create_id(UGPU_OP_VK_CREATE_DESC_POOL, &wr, &id);
     uvk_wr_free(&wr);
     if (vr == VK_SUCCESS) *out = (VkDescriptorPool)(uintptr_t)id;
     return vr;
@@ -2965,6 +2990,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_AllocateDescriptorSets(
     uvk_wr_u32(&wr, ai->descriptorSetCount);
     for (uint32_t i = 0; i < ai->descriptorSetCount; i++)
         uvk_wr_u32(&wr, (uint32_t)(uintptr_t)ai->pSetLayouts[i]);
+    if (wr.err) { uvk_wr_free(&wr); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     const void *rep = NULL; uint32_t rlen = 0;
     int rc = uvk_rpc(UGPU_OP_VK_ALLOC_DESC_SETS, wr.buf, (uint32_t)wr.len, &rep, &rlen, NULL, 0, NULL);
     uvk_wr_free(&wr);
@@ -2986,7 +3012,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_FreeDescriptorSets(
     uvk_wr_u32(&wr, (uint32_t)(uintptr_t)dp);
     uvk_wr_u32(&wr, cnt);
     for (uint32_t i = 0; i < cnt; i++) uvk_wr_u32(&wr, (uint32_t)(uintptr_t)sets[i]);
-    VkResult vr = (VkResult)uvk_dev_cmd_rpc_res(d, UGPU_OP_VK_FREE_DESC_SETS, wr.buf, (uint32_t)wr.len);
+    VkResult vr = (VkResult)uvk_dev_cmd_rpc_wr_res(d, UGPU_OP_VK_FREE_DESC_SETS, &wr);
     uvk_wr_free(&wr);
     return vr;
 }
@@ -3055,7 +3081,7 @@ static VKAPI_ATTR void VKAPI_CALL uvk_UpdateDescriptorSets(
         uvk_wr_u32(&wr, cs[i].dstArrayElement);
         uvk_wr_u32(&wr, cs[i].descriptorCount);
     }
-    (void)uvk_dev_cmd_async((uvk_device_t *)dev, UGPU_OP_VK_UPDATE_DESC_SETS, wr.buf, (uint32_t)wr.len);
+    if (!wr.err) (void)uvk_dev_cmd_async((uvk_device_t *)dev, UGPU_OP_VK_UPDATE_DESC_SETS, wr.buf, (uint32_t)wr.len);
     uvk_wr_free(&wr);
 }
 
@@ -3071,7 +3097,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateDescriptorUpdateTemplate(
     (void)dev; (void)a;
     if (!ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t ec = ci->descriptorUpdateEntryCount;
-    uvk_desc_tmpl_t *t = (uvk_desc_tmpl_t *)malloc(sizeof(*t) + (size_t)ec * sizeof(VkDescriptorUpdateTemplateEntry));
+    size_t bytes = 0, total = 0;
+    if (__builtin_mul_overflow((size_t)ec, sizeof(VkDescriptorUpdateTemplateEntry), &bytes) ||
+        __builtin_add_overflow(sizeof(uvk_desc_tmpl_t), bytes, &total))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uvk_desc_tmpl_t *t = (uvk_desc_tmpl_t *)malloc(total);
     if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
     t->entry_count = ec;
     if (ec > 0 && ci->pDescriptorUpdateEntries)
@@ -3093,7 +3123,7 @@ static VKAPI_ATTR void VKAPI_CALL uvk_UpdateDescriptorSetWithTemplate(
     uint32_t ec = t->entry_count;
     VkWriteDescriptorSet *ws = (VkWriteDescriptorSet *)calloc(ec, sizeof(*ws));
     if (!ws) return;
-    size_t n_img = 0, n_buf = 0, n_tbv = 0;
+    uint64_t n_img = 0, n_buf = 0, n_tbv = 0;
     for (uint32_t i = 0; i < ec; i++) {
         switch (t->entries[i].descriptorType) {
         case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -3113,9 +3143,19 @@ static VKAPI_ATTR void VKAPI_CALL uvk_UpdateDescriptorSetWithTemplate(
         default: break;
         }
     }
-    VkDescriptorImageInfo  *imgs = n_img ? (VkDescriptorImageInfo  *)malloc(n_img * sizeof(*imgs)) : NULL;
-    VkDescriptorBufferInfo *bufs = n_buf ? (VkDescriptorBufferInfo *)malloc(n_buf * sizeof(*bufs)) : NULL;
-    VkBufferView           *tbvs = n_tbv ? (VkBufferView           *)malloc(n_tbv * sizeof(*tbvs)) : NULL;
+    if (n_img > SIZE_MAX / sizeof(VkDescriptorImageInfo) ||
+        n_buf > SIZE_MAX / sizeof(VkDescriptorBufferInfo) ||
+        n_tbv > SIZE_MAX / sizeof(VkBufferView)) {
+        free(ws);
+        return;
+    }
+    VkDescriptorImageInfo  *imgs = n_img ? (VkDescriptorImageInfo  *)malloc((size_t)n_img * sizeof(*imgs)) : NULL;
+    VkDescriptorBufferInfo *bufs = n_buf ? (VkDescriptorBufferInfo *)malloc((size_t)n_buf * sizeof(*bufs)) : NULL;
+    VkBufferView           *tbvs = n_tbv ? (VkBufferView           *)malloc((size_t)n_tbv * sizeof(*tbvs)) : NULL;
+    if ((n_img && !imgs) || (n_buf && !bufs) || (n_tbv && !tbvs)) {
+        free(tbvs); free(bufs); free(imgs); free(ws);
+        return;
+    }
     size_t oi = 0, ob = 0, ot = 0;
     uint32_t nw = 0;
     const uint8_t *base = (const uint8_t *)pData;
@@ -3238,8 +3278,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_AllocateCommandBuffers(
     int32_t vr = uvk_rd_i32(&rd);
     uint32_t cnt = uvk_rd_u32(&rd);
     if (vr != VK_SUCCESS) return (VkResult)vr;
-    for (uint32_t i = 0; i < cnt && i < ai->commandBufferCount; i++) {
+    uint32_t n = (cnt < ai->commandBufferCount) ? cnt : ai->commandBufferCount;
+    if (ai->commandBufferCount > 0) {
+        memset(outs, 0, (size_t)ai->commandBufferCount * sizeof(*outs));
+    }
+    for (uint32_t i = 0; i < n; i++) {
         uvk_cmd_buf_t *cb = (uvk_cmd_buf_t *)calloc(1, sizeof(*cb));
+        if (!cb) {
+            uvk_wr_t fwr; uvk_wr_init(&fwr, 12 + (size_t)cnt * 4U);
+            uvk_wr_u32(&fwr, d->host_id);
+            uvk_wr_u32(&fwr, (uint32_t)(uintptr_t)ai->commandPool);
+            uvk_wr_u32(&fwr, cnt);
+            for (uint32_t j = 0; j < i; j++) {
+                uvk_cmd_buf_t *prev = (uvk_cmd_buf_t *)outs[j];
+                uvk_wr_u32(&fwr, prev->host_id);
+                free(prev);
+                outs[j] = VK_NULL_HANDLE;
+            }
+            for (uint32_t j = i; j < cnt; j++) uvk_wr_u32(&fwr, uvk_rd_u32(&rd));
+            if (!fwr.err) {
+                (void)uvk_dev_cmd_rpc(d, UGPU_OP_VK_FREE_CMD_BUFS, fwr.buf, (uint32_t)fwr.len, NULL, 0, NULL);
+            }
+            uvk_wr_free(&fwr);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         set_loader_magic_value(cb);
         cb->dev = d;
         cb->host_id = uvk_rd_u32(&rd);
@@ -3262,7 +3324,7 @@ static VKAPI_ATTR void VKAPI_CALL uvk_FreeCommandBuffers(
         uvk_wr_u32(&wr, cb ? cb->host_id : 0);
         if (cb) { uvk_wr_free(&cb->stream); free(cb); }
     }
-    (void)uvk_dev_cmd_rpc(d, UGPU_OP_VK_FREE_CMD_BUFS, wr.buf, (uint32_t)wr.len, NULL, 0, NULL);
+    if (!wr.err) (void)uvk_dev_cmd_rpc(d, UGPU_OP_VK_FREE_CMD_BUFS, wr.buf, (uint32_t)wr.len, NULL, 0, NULL);
     uvk_wr_free(&wr);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL uvk_ResetCommandBuffer(VkCommandBuffer commandBuffer, VkCommandBufferResetFlags fl) {
@@ -3548,7 +3610,8 @@ static void emit_barriers(uvk_cmd_buf_t *cb, uint32_t op, uint32_t evc, const Vk
         uvk_wr_u32(&tmp, (uint32_t)(uintptr_t)ibs[i].image);
         uvk_wr_bytes(&tmp, &ibs[i].subresourceRange, sizeof(VkImageSubresourceRange));
     }
-    uvk_cmd_emit(cb, op, tmp.buf, (uint32_t)tmp.len);
+    if (tmp.err) cb->stream.err = 1;
+    else uvk_cmd_emit(cb, op, tmp.buf, (uint32_t)tmp.len);
     uvk_wr_free(&tmp);
 }
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdWaitEvents(
@@ -3873,6 +3936,11 @@ static VKAPI_ATTR void VKAPI_CALL uvk_CmdPipelineBarrier2(
     VkMemoryBarrier *mbs = mc ? (VkMemoryBarrier *)calloc(mc, sizeof(*mbs)) : NULL;
     VkBufferMemoryBarrier *bbs = bc ? (VkBufferMemoryBarrier *)calloc(bc, sizeof(*bbs)) : NULL;
     VkImageMemoryBarrier *ibs = ic ? (VkImageMemoryBarrier *)calloc(ic, sizeof(*ibs)) : NULL;
+    if ((mc && !mbs) || (bc && !bbs) || (ic && !ibs)) {
+        ((uvk_cmd_buf_t *)c)->stream.err = 1;
+        free(mbs); free(bbs); free(ibs);
+        return;
+    }
     for (uint32_t i = 0; i < mc && mbs; i++) {
         const VkMemoryBarrier2 *m = &pDep->pMemoryBarriers[i];
         src_sm |= uvk_sync2_stage(m->srcStageMask, 1);
@@ -3963,6 +4031,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit2(
         free(sis); free(tls); free(wsems); free(wstages); free(wvals); free(cbs); free(ssems); free(svals);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+    VkResult vr = VK_SUCCESS;
     for (uint32_t i = 0; i < submitCount; i++) {
         const VkSubmitInfo2 *s2 = &pSubmits[i];
         sis[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -3972,6 +4041,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit2(
             wsems[i] = (VkSemaphore *)calloc(n, sizeof(VkSemaphore));
             wstages[i] = (VkPipelineStageFlags *)calloc(n, sizeof(VkPipelineStageFlags));
             wvals[i] = (uint64_t *)calloc(n, sizeof(uint64_t));
+            if (!wsems[i] || !wstages[i] || !wvals[i]) { vr = VK_ERROR_OUT_OF_HOST_MEMORY; goto cleanup; }
             for (uint32_t j = 0; j < n; j++) {
                 wsems[i][j] = s2->pWaitSemaphoreInfos[j].semaphore;
                 wstages[i][j] = uvk_sync2_stage(s2->pWaitSemaphoreInfos[j].stageMask, 0);
@@ -3985,6 +4055,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit2(
         if (s2->commandBufferInfoCount > 0) {
             uint32_t n = s2->commandBufferInfoCount;
             cbs[i] = (VkCommandBuffer *)calloc(n, sizeof(VkCommandBuffer));
+            if (!cbs[i]) { vr = VK_ERROR_OUT_OF_HOST_MEMORY; goto cleanup; }
             for (uint32_t j = 0; j < n; j++) cbs[i][j] = s2->pCommandBufferInfos[j].commandBuffer;
             sis[i].commandBufferCount = n;
             sis[i].pCommandBuffers = cbs[i];
@@ -3993,6 +4064,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit2(
             uint32_t n = s2->signalSemaphoreInfoCount;
             ssems[i] = (VkSemaphore *)calloc(n, sizeof(VkSemaphore));
             svals[i] = (uint64_t *)calloc(n, sizeof(uint64_t));
+            if (!ssems[i] || !svals[i]) { vr = VK_ERROR_OUT_OF_HOST_MEMORY; goto cleanup; }
             for (uint32_t j = 0; j < n; j++) {
                 ssems[i][j] = s2->pSignalSemaphoreInfos[j].semaphore;
                 svals[i][j] = s2->pSignalSemaphoreInfos[j].value;
@@ -4010,7 +4082,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit2(
             sis[i].pNext = &tls[i];
         }
     }
-    VkResult vr = uvk_QueueSubmit(queue, submitCount, sis, fence);
+    vr = uvk_QueueSubmit(queue, submitCount, sis, fence);
+cleanup:
     for (uint32_t i = 0; i < submitCount; i++) {
         free(wsems[i]); free(wstages[i]); free(wvals[i]);
         free(cbs[i]); free(ssems[i]); free(svals[i]);
@@ -4022,8 +4095,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueueSubmit2(
 /* VK_KHR_copy_commands2 -> lossless Vulkan 1.1 lowering */
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyBuffer2(VkCommandBuffer c, const VkCopyBufferInfo2 *info) {
     if (!info || !info->regionCount) return;
-    VkBufferCopy *rs = (VkBufferCopy *)malloc((size_t)info->regionCount * sizeof(*rs));
-    if (!rs) return;
+    VkBufferCopy *rs = (VkBufferCopy *)calloc(info->regionCount, sizeof(*rs));
+    if (!rs) { ((uvk_cmd_buf_t *)c)->stream.err = 1; return; }
     for (uint32_t i = 0; i < info->regionCount; i++) {
         rs[i].srcOffset = info->pRegions[i].srcOffset;
         rs[i].dstOffset = info->pRegions[i].dstOffset;
@@ -4035,8 +4108,8 @@ static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyBuffer2(VkCommandBuffer c, const Vk
 
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyImage2(VkCommandBuffer c, const VkCopyImageInfo2 *info) {
     if (!info || !info->regionCount) return;
-    VkImageCopy *rs = (VkImageCopy *)malloc((size_t)info->regionCount * sizeof(*rs));
-    if (!rs) return;
+    VkImageCopy *rs = (VkImageCopy *)calloc(info->regionCount, sizeof(*rs));
+    if (!rs) { ((uvk_cmd_buf_t *)c)->stream.err = 1; return; }
     for (uint32_t i = 0; i < info->regionCount; i++) {
         rs[i].srcSubresource = info->pRegions[i].srcSubresource;
         rs[i].srcOffset      = info->pRegions[i].srcOffset;
@@ -4050,8 +4123,8 @@ static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyImage2(VkCommandBuffer c, const VkC
 
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyBufferToImage2(VkCommandBuffer c, const VkCopyBufferToImageInfo2 *info) {
     if (!info || !info->regionCount) return;
-    VkBufferImageCopy *rs = (VkBufferImageCopy *)malloc((size_t)info->regionCount * sizeof(*rs));
-    if (!rs) return;
+    VkBufferImageCopy *rs = (VkBufferImageCopy *)calloc(info->regionCount, sizeof(*rs));
+    if (!rs) { ((uvk_cmd_buf_t *)c)->stream.err = 1; return; }
     for (uint32_t i = 0; i < info->regionCount; i++) {
         rs[i].bufferOffset      = info->pRegions[i].bufferOffset;
         rs[i].bufferRowLength   = info->pRegions[i].bufferRowLength;
@@ -4066,8 +4139,8 @@ static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyBufferToImage2(VkCommandBuffer c, c
 
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyImageToBuffer2(VkCommandBuffer c, const VkCopyImageToBufferInfo2 *info) {
     if (!info || !info->regionCount) return;
-    VkBufferImageCopy *rs = (VkBufferImageCopy *)malloc((size_t)info->regionCount * sizeof(*rs));
-    if (!rs) return;
+    VkBufferImageCopy *rs = (VkBufferImageCopy *)calloc(info->regionCount, sizeof(*rs));
+    if (!rs) { ((uvk_cmd_buf_t *)c)->stream.err = 1; return; }
     for (uint32_t i = 0; i < info->regionCount; i++) {
         rs[i].bufferOffset      = info->pRegions[i].bufferOffset;
         rs[i].bufferRowLength   = info->pRegions[i].bufferRowLength;
@@ -4082,8 +4155,8 @@ static VKAPI_ATTR void VKAPI_CALL uvk_CmdCopyImageToBuffer2(VkCommandBuffer c, c
 
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdBlitImage2(VkCommandBuffer c, const VkBlitImageInfo2 *info) {
     if (!info || !info->regionCount) return;
-    VkImageBlit *rs = (VkImageBlit *)malloc((size_t)info->regionCount * sizeof(*rs));
-    if (!rs) return;
+    VkImageBlit *rs = (VkImageBlit *)calloc(info->regionCount, sizeof(*rs));
+    if (!rs) { ((uvk_cmd_buf_t *)c)->stream.err = 1; return; }
     for (uint32_t i = 0; i < info->regionCount; i++) {
         rs[i].srcSubresource = info->pRegions[i].srcSubresource;
         rs[i].srcOffsets[0]  = info->pRegions[i].srcOffsets[0];
@@ -4099,8 +4172,8 @@ static VKAPI_ATTR void VKAPI_CALL uvk_CmdBlitImage2(VkCommandBuffer c, const VkB
 
 static VKAPI_ATTR void VKAPI_CALL uvk_CmdResolveImage2(VkCommandBuffer c, const VkResolveImageInfo2 *info) {
     if (!info || !info->regionCount) return;
-    VkImageResolve *rs = (VkImageResolve *)malloc((size_t)info->regionCount * sizeof(*rs));
-    if (!rs) return;
+    VkImageResolve *rs = (VkImageResolve *)calloc(info->regionCount, sizeof(*rs));
+    if (!rs) { ((uvk_cmd_buf_t *)c)->stream.err = 1; return; }
     for (uint32_t i = 0; i < info->regionCount; i++) {
         rs[i].srcSubresource = info->pRegions[i].srcSubresource;
         rs[i].srcOffset      = info->pRegions[i].srcOffset;
@@ -4498,6 +4571,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_CreateSwapchainKHR(
     int nfds = 0;
     for (uint32_t i = 0; i < UGPU_VK_MAX_SWAP_IMAGES * 2; i++) fds[i] = -1;
 
+    if (sc_wr.err) { uvk_wr_free(&sc_wr); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     int sc_rc = uvk_rpc(UGPU_OP_VK_CREATE_SWAPCHAIN, sc_wr.buf, (uint32_t)sc_wr.len, &rep_p, &rlen,
                         fds, UGPU_VK_MAX_SWAP_IMAGES * 2, &nfds);
     uvk_wr_free(&sc_wr);
@@ -4692,7 +4766,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL uvk_QueuePresentKHR(
                 uvk_wr_u32(&wr, (uint32_t)(uintptr_t)pi->pWaitSemaphores[s]);
 
             int fence_arg = -1;
-            if (use_async_present) {
+            if (wr.err) {
+                vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else if (use_async_present) {
                 int dead = wsi_x11_is_peer_dead(sc->surf->ws);
                 if (!dead && (sc->present_count & 15U) == 0ULL) {
                     pthread_mutex_lock(&q->dev->cmd_ring_mtx);

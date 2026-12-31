@@ -25,7 +25,14 @@
 #define UGPU_OP_MC_DECODE        0x6005U
 #define UGPU_OP_MC_ENCODE        0x6006U
 #define UGPU_OP_MC_POLL_OUT      0x6007U
+#define UGPU_OP_MC_ALLOC_SURF    0x6008U
+#define UGPU_OP_MC_FREE_SURF     0x6009U
 #define UGPU_OP_MC_MAX           0x60FFU
+
+/* VA-API surface backing tier reported in ugpu_mc_alloc_surf_rep_t */
+#define UGPU_MC_SURF_BACKING_MEMFD      0U
+#define UGPU_MC_SURF_BACKING_AHB_DMABUF 1U
+#define UGPU_MC_SURF_BACKING_DMA_HEAP   2U
 
 /* Codec IDs */
 #define UGPU_MC_CODEC_H264       1U  /* video/avc */
@@ -142,5 +149,27 @@ typedef struct {
     uint32_t session_id;
     uint32_t timeout_ms;
 } ugpu_mc_poll_req_t;
+
+/* Allocate host-backed DMA-BUF surface (AHardwareBuffer BLOB) for VA-API DRM_PRIME_2 export */
+typedef struct {
+    uint32_t size;               /* Required linear byte size (page-aligned by host) */
+    uint32_t width;              /* Surface display width */
+    uint32_t height;             /* Surface display height */
+    uint32_t flags;              /* Reserved (must be 0) */
+} ugpu_mc_alloc_surf_req_t;
+
+/* Reply + 1 SCM_RIGHTS FD (real AHardwareBuffer DMA-BUF FD) on status == 0 */
+typedef struct {
+    int32_t  status;             /* 0 = OK, negative errno (-ENOTSUP if unavailable/--force-memfd) */
+    uint32_t surf_id;            /* Host surface handle for UGPU_OP_MC_FREE_SURF */
+    uint32_t buf_size;           /* Actual backing DMA-BUF size in bytes (>= requested size) */
+    uint32_t backing_kind;       /* UGPU_MC_SURF_BACKING_* */
+} ugpu_mc_alloc_surf_rep_t;
+
+/* Release host-backed DMA-BUF surface */
+typedef struct {
+    uint32_t surf_id;
+    uint32_t reserved;
+} ugpu_mc_free_surf_req_t;
 
 #endif /* UPROOT_GPU_MC_PROTO_H */

@@ -11,7 +11,8 @@
 #include <sys/types.h>
 #include "uproot_gpu_proto.h"
 
-#define UGPU_SPIN_NS_DEFAULT 40000ULL /* 40 us hybrid spin before eventfd sleep */
+#define UGPU_SPIN_NS_DEFAULT     40000ULL /* 40 us hybrid spin before eventfd sleep */
+#define UGPU_RING_MAX_TOTAL_SIZE (64U * 1024U * 1024U)
 
 typedef struct {
     int                   sock_fd;
@@ -27,9 +28,10 @@ typedef struct {
     uint32_t              h2c_cap;
     uint8_t              *bulk_buf;
     uint32_t              bulk_cap;
-    uint32_t              local_tail; /* Guest shadow of c2h_tail */
-    uint32_t              local_head; /* Host shadow of c2h_head */
-    uint32_t              last_seq;   /* Guest last observed h2c_seq */
+    uint32_t              local_tail;   /* Guest shadow of c2h_tail */
+    uint32_t              local_head;   /* Host shadow of c2h_head */
+    uint32_t              last_seq;     /* Guest last observed h2c_seq */
+    uint32_t              host_h2c_seq; /* Host private monotonic h2c_seq */
     uint32_t              pending_async; /* Batched async count since last wake check */
     int                   is_host;
     int                   peer_dead;

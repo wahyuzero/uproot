@@ -296,18 +296,23 @@ UMC_API int umc_encode(umc_session_t *s, const void *y_plane, const void *uv_pla
     uint32_t w = width ? width : s->width;
     uint32_t h = height ? height : s->height;
     uint32_t str = stride ? stride : w;
-    uint32_t uv_off = str * h;
-    if (!(flags & UGPU_MC_FLAG_EOS) && (size_t)uv_off + (size_t)str * (h / 2U) > s->in_size) {
+    if (w == 0U || h == 0U || str < w) return -EINVAL;
+    uint64_t y_bytes = (uint64_t)str * (uint64_t)h;
+    uint64_t uv_bytes = (uint64_t)str * (uint64_t)(h / 2U);
+    if (y_bytes > (uint64_t)UINT32_MAX ||
+        (!(flags & UGPU_MC_FLAG_EOS) &&
+         (uv_bytes > (uint64_t)s->in_size || y_bytes > (uint64_t)s->in_size - uv_bytes))) {
         return -ENOSPC;
     }
+    uint32_t uv_off = (uint32_t)y_bytes;
     pthread_mutex_lock(&s->mtx);
     if (!(flags & UGPU_MC_FLAG_EOS) && y_plane) {
-        memcpy(s->in_map, y_plane, (size_t)str * h);
+        memcpy(s->in_map, y_plane, (size_t)y_bytes);
         if (uv_plane) {
-            memcpy((uint8_t *)s->in_map + uv_off, uv_plane, (size_t)str * (h / 2U));
+            memcpy((uint8_t *)s->in_map + uv_off, uv_plane, (size_t)uv_bytes);
         } else {
             /* Caller passed contiguous NV12 buffer starting at y_plane */
-            memcpy((uint8_t *)s->in_map + uv_off, (const uint8_t *)y_plane + uv_off, (size_t)str * (h / 2U));
+            memcpy((uint8_t *)s->in_map + uv_off, (const uint8_t *)y_plane + uv_off, (size_t)uv_bytes);
         }
     }
     ugpu_mc_encode_req_t req;
@@ -353,5 +358,89 @@ UMC_API int umc_poll_encode(umc_session_t *s, uint32_t timeout_ms, ugpu_mc_encod
         rc = -EIO;
     }
     pthread_mutex_unlock(&s->mtx);
+    return rc;
+}
+
+struct umc_surf_client {
+    ugpu_ring_t     ring;
+    int             connected;
+    pid_t           owner_pid;
+    pthread_mutex_t mtx;
+};
+
+UMC_API umc_surf_client_t *umc_surf_client_open(void) {
+    int fd = connect_mc_socket();
+    if (fd < 0) return NULL;
+    umc_surf_client_t *c = (umc_surf_client_t *)calloc(1, sizeof(*c));
+    if (!c) { close(fd); return NULL; }
+    c->owner_pid = getpid();
+    pthread_mutex_init(&c->mtx, NULL);
+    ugpu_handshake_t hs;
+    if (ugpu_ring_connect_guest(&c->ring, fd, &hs) != 0) {
+        pthread_mutex_destroy(&c->mtx);
+        free(c);
+        return NULL;
+    }
+    c->connected = 1;
+    return c;
+}
+
+UMC_API void umc_surf_client_close(umc_surf_client_t *c) {
+    if (!c) return;
+    if (c->connected) ugpu_ring_close(&c->ring);
+    pthread_mutex_destroy(&c->mtx);
+    free(c);
+}
+
+UMC_API int umc_surf_alloc_dmabuf(umc_surf_client_t *c, uint32_t size,
+                                  uint32_t width, uint32_t height,
+                                  int *out_fd, uint32_t *out_surf_id,
+                                  uint32_t *out_buf_size) {
+    if (!c || !c->connected || c->owner_pid != getpid() || !out_fd || !out_surf_id || !out_buf_size) {
+        return -EINVAL;
+    }
+    *out_fd = -1;
+    *out_surf_id = 0U;
+    *out_buf_size = 0U;
+    if (c->ring.peer_dead) return -EPIPE;
+
+    pthread_mutex_lock(&c->mtx);
+    ugpu_mc_alloc_surf_req_t req = { size, width, height, 0U };
+    const void *rep_p = NULL;
+    uint32_t rep_len = 0U;
+    int fd = -1;
+    int nfds = 0;
+    int rc = ugpu_guest_call_sync(&c->ring, UGPU_OP_MC_ALLOC_SURF, UGPU_FLAG_EXPECT_FDS,
+                                  &req, sizeof(req), NULL, 0,
+                                  &rep_p, &rep_len, &fd, 1, &nfds);
+    if (rc == 0 && rep_len >= sizeof(ugpu_mc_alloc_surf_rep_t)) {
+        ugpu_mc_alloc_surf_rep_t rep;
+        memcpy(&rep, rep_p, sizeof(rep));
+        if (rep.status == 0 && rep.surf_id != 0U && nfds >= 1 && fd >= 0) {
+            *out_fd = fd;
+            *out_surf_id = rep.surf_id;
+            *out_buf_size = rep.buf_size;
+            rc = 0;
+        } else {
+            if (fd >= 0) close(fd);
+            rc = (rep.status < 0) ? rep.status : -EIO;
+        }
+    } else {
+        if (fd >= 0) close(fd);
+        if (rc == 0) rc = -EIO;
+    }
+    pthread_mutex_unlock(&c->mtx);
+    return rc;
+}
+
+UMC_API int umc_surf_free_dmabuf(umc_surf_client_t *c, uint32_t surf_id) {
+    if (!c || !c->connected || c->owner_pid != getpid() || surf_id == 0U) return -EINVAL;
+    if (c->ring.peer_dead) return 0;
+    pthread_mutex_lock(&c->mtx);
+    ugpu_mc_free_surf_req_t req = { surf_id, 0U };
+    int rc = ugpu_guest_call_sync(&c->ring, UGPU_OP_MC_FREE_SURF, 0,
+                                  &req, sizeof(req), NULL, 0,
+                                  NULL, NULL, NULL, 0, NULL);
+    pthread_mutex_unlock(&c->mtx);
     return rc;
 }

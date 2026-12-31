@@ -27,6 +27,7 @@
 #define UGPU_MAX_SYNC   2048
 #define UGPU_MAX_IMG    2048
 #define UGPU_MAX_THREADS 512
+#define UGPU_MAX_THREADS_PER_PID 64
 #define UGPU_SWAP_SLOTS 3
 
 typedef struct {
@@ -209,14 +210,16 @@ struct ugpu_host_thread {
     GLuint               guest_vao;
     int                  gl_major;
     ugpu_surf_op_guard_t surf_guard; /* Heap-resident SIGBUS cleanup state (never stack-allocated) */
+    uint8_t             *bulk_bounce;     /* Private aligned snapshot buffer for UGPU_FLAG_BULK */
+    size_t               bulk_bounce_cap;
+    void                *vk_align;        /* Per-thread uvk_align_pool_t* (owned by vk_host_exec.c) */
 };
 
 extern ugpu_host_api_t g_api;
 extern pthread_mutex_t g_reg_mtx;
+extern _Atomic int     g_ugpu_host_stop;
 extern ugpu_host_ctx_t g_ctxs[UGPU_MAX_CTX];
 extern ugpu_host_surf_t g_surfs[UGPU_MAX_SURF];
-extern GLsync g_gl_syncs[UGPU_MAX_SYNC];
-extern int32_t g_gl_sync_pids[UGPU_MAX_SYNC];
 
 void *ugpu_host_gl_sym(const char *name);
 void  ugpu_host_gles_init_procs(void);
@@ -252,9 +255,6 @@ typedef struct {
     EGLImageKHR ext_egl_img;
 } ugpu_host_dmabuf_img_t;
 
-extern ugpu_host_dmabuf_img_t g_egl_dmabufs[UGPU_MAX_IMG];
-extern int32_t g_egl_img_pids[UGPU_MAX_IMG];
-
 static inline int ugpu_pid_owns(int32_t peer_pid, int32_t owner_pid) {
     if (peer_pid > 0 && owner_pid > 0 && owner_pid != peer_pid) return 0;
     return 1;
@@ -268,12 +268,24 @@ extern _Thread_local sigjmp_buf g_ugpu_bus_jmp;
 extern _Thread_local volatile sig_atomic_t g_ugpu_bus_armed;
 void ugpu_bus_push_cleanup(ugpu_bus_cleanup_fn fn, void *ctx);
 void ugpu_bus_pop_cleanup(void);
+void ugpu_bus_remove_cleanup(ugpu_bus_cleanup_fn fn, void *ctx);
 void ugpu_bus_run_cleanups(void);
 void ugpu_bus_unlock_mtx_cb(void *mtx);
+
+static inline void ugpu_bus_mtx_lock(pthread_mutex_t *mtx) {
+    pthread_mutex_lock(mtx);
+    ugpu_bus_push_cleanup(ugpu_bus_unlock_mtx_cb, mtx);
+}
+
+static inline void ugpu_bus_mtx_unlock(pthread_mutex_t *mtx) {
+    ugpu_bus_remove_cleanup(ugpu_bus_unlock_mtx_cb, mtx);
+    pthread_mutex_unlock(mtx);
+}
 
 /* Phase 6 Tahap 3A/3B — Core Vulkan 1.1 + Zink host executor (lazy dlopen, isolated 0x4000..0x40FF) */
 int  ugpu_host_vk_dispatch(ugpu_host_thread_t *th, uint32_t op, uint32_t flags,
                            const uint8_t *payload, uint32_t plen);
+void ugpu_host_vk_thread_cleanup(ugpu_host_thread_t *th);
 void ugpu_host_vk_gc_pid(int32_t pid);
 int  ugpu_host_vk_zink_ready(void);
 

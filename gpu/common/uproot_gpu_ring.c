@@ -109,7 +109,7 @@ int ugpu_create_memfd(const char *name, size_t size) {
     }
 #endif
     if (fd < 0 && (errno == ENOSYS || errno == EPERM || errno == EINVAL)) {
-        /* Fallback for Linux < 3.17 or restricted memfd */
+        /* VERIFY-ON-DEVICE(linux-<3.17): unsealed unlink-tmp fallback when memfd_create/MFD_ALLOW_SEALING unsupported */
         const char *tmp = getenv("TMPDIR");
         if (!tmp || !tmp[0]) tmp = "/tmp";
         char path[256];
@@ -127,7 +127,10 @@ int ugpu_create_memfd(const char *name, size_t size) {
             return -1;
         }
         if (allow_seal) {
-            (void)ugpu_seal_memfd(fd);
+            if (ugpu_seal_memfd(fd) != 0) {
+                close(fd);
+                return -1;
+            }
         }
     }
     return fd;
@@ -249,7 +252,8 @@ int ugpu_recv_fds(int sock_fd, void *data, size_t len, int *fds, int max_fds, in
 
     int got_fds = 0;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+            cm->cmsg_len >= CMSG_LEN(0)) {
             size_t dlen = cm->cmsg_len - CMSG_LEN(0);
             int cnt = (int)(dlen / sizeof(int));
             int *src = (int *)CMSG_DATA(cm);
@@ -377,6 +381,12 @@ fail:
     return -1;
 }
 
+static inline int ugpu_ranges_overlap(uint64_t a0, uint64_t asz,
+                                      uint64_t b0, uint64_t bsz) {
+    if (asz == 0ULL || bsz == 0ULL) return 0;
+    return (a0 < b0 + bsz) && (b0 < a0 + asz);
+}
+
 int ugpu_ring_connect_guest(ugpu_ring_t *r, int sock_fd, ugpu_handshake_t *out_hs) {
     memset(r, 0, sizeof(*r));
     r->sock_fd = sock_fd;
@@ -391,7 +401,7 @@ int ugpu_ring_connect_guest(ugpu_ring_t *r, int sock_fd, ugpu_handshake_t *out_h
     int nfds = 0;
     if (ugpu_recv_fds(sock_fd, &hs, sizeof(hs), fds, 4, &nfds) != 0) goto fail;
     if (nfds < 3 || hs.magic != UPROOT_GPU_MAGIC || hs.version != UPROOT_GPU_PROTO_VER ||
-        hs.total_size < UGPU_RING_HDR_SIZE) {
+        hs.total_size < UGPU_RING_HDR_SIZE || hs.total_size > UGPU_RING_MAX_TOTAL_SIZE) {
         for (int i = 0; i < nfds; i++) close(fds[i]);
         goto fail;
     }
@@ -400,22 +410,52 @@ int ugpu_ring_connect_guest(ugpu_ring_t *r, int sock_fd, ugpu_handshake_t *out_h
     r->done_efd = fds[2];
     for (int i = 3; i < nfds; i++) close(fds[i]);
 
+    /* Enforce F_SEAL_SHRINK when memfd sealing is supported by the kernel */
+    {
+        int seals = fcntl(r->ring_fd, F_GET_SEALS);
+        if (seals >= 0 && !(seals & F_SEAL_SHRINK)) goto fail;
+    }
+    if (ugpu_fd_size(r->ring_fd) < (size_t)hs.total_size) goto fail;
+
     if (ugpu_ring_map(r, hs.total_size) != 0) goto fail;
     atomic_thread_fence(memory_order_acquire);
-    if (r->hdr->magic != UPROOT_GPU_MAGIC ||
-        r->hdr->c2h_off + r->hdr->c2h_cap > hs.total_size ||
-        r->hdr->h2c_off + r->hdr->h2c_cap > hs.total_size ||
-        r->hdr->bulk_off + r->hdr->bulk_cap > hs.total_size) {
+
+    /* Snapshot shared ring header geometry once and validate in 64-bit arithmetic */
+    uint32_t h_magic  = r->hdr->magic;
+    uint32_t c2h_off  = r->hdr->c2h_off;
+    uint32_t c2h_cap  = r->hdr->c2h_cap;
+    uint32_t h2c_off  = r->hdr->h2c_off;
+    uint32_t h2c_cap  = r->hdr->h2c_cap;
+    uint32_t bulk_off = r->hdr->bulk_off;
+    uint32_t bulk_cap = r->hdr->bulk_cap;
+    if (h_magic != UPROOT_GPU_MAGIC ||
+        c2h_off < UGPU_RING_HDR_SIZE || (c2h_off & 7U) != 0U ||
+        c2h_cap < (uint32_t)sizeof(uproot_gpu_pkt_t) * 2U || (c2h_cap & (c2h_cap - 1U)) != 0U ||
+        (uint64_t)c2h_off + (uint64_t)c2h_cap > (uint64_t)hs.total_size ||
+        h2c_off < UGPU_RING_HDR_SIZE || (h2c_off & 7U) != 0U ||
+        h2c_cap == 0U || (uint64_t)h2c_off + (uint64_t)h2c_cap > (uint64_t)hs.total_size ||
+        (bulk_cap > 0U && (bulk_off < UGPU_RING_HDR_SIZE || (bulk_off & 7U) != 0U ||
+         (uint64_t)bulk_off + (uint64_t)bulk_cap > (uint64_t)hs.total_size)) ||
+        ugpu_ranges_overlap(c2h_off, c2h_cap, h2c_off, h2c_cap) ||
+        ugpu_ranges_overlap(c2h_off, c2h_cap, bulk_off, bulk_cap) ||
+        ugpu_ranges_overlap(h2c_off, h2c_cap, bulk_off, bulk_cap)) {
         goto fail;
     }
 
-    r->c2h_buf = r->base + r->hdr->c2h_off;
-    r->c2h_cap = r->hdr->c2h_cap;
-    r->h2c_buf = r->base + r->hdr->h2c_off;
-    r->h2c_cap = r->hdr->h2c_cap;
-    r->bulk_buf = r->base + r->hdr->bulk_off;
-    r->bulk_cap = r->hdr->bulk_cap;
-    r->local_tail = atomic_load_explicit(&r->hdr->c2h_tail, memory_order_acquire);
+    uint32_t init_head = atomic_load_explicit(&r->hdr->c2h_head, memory_order_acquire);
+    uint32_t init_tail = atomic_load_explicit(&r->hdr->c2h_tail, memory_order_acquire);
+    if ((init_head & 7U) != 0U || (init_tail & 7U) != 0U ||
+        (uint32_t)(init_tail - init_head) > c2h_cap) {
+        goto fail;
+    }
+
+    r->c2h_buf = r->base + c2h_off;
+    r->c2h_cap = c2h_cap;
+    r->h2c_buf = r->base + h2c_off;
+    r->h2c_cap = h2c_cap;
+    r->bulk_buf = (bulk_cap > 0U) ? (r->base + bulk_off) : NULL;
+    r->bulk_cap = bulk_cap;
+    r->local_tail = init_tail;
     r->last_seq = atomic_load_explicit(&r->hdr->h2c_seq, memory_order_acquire);
 
     if (out_hs) *out_hs = hs;
@@ -450,6 +490,10 @@ static int ugpu_guest_wait_space(ugpu_ring_t *r, uint32_t need) {
     for (;;) {
         uint32_t head = atomic_load_explicit(&r->hdr->c2h_head, memory_order_acquire);
         uint32_t used = r->local_tail - head;
+        if ((head & 7U) != 0U || used > cap) {
+            r->peer_dead = 1;
+            return -1;
+        }
         if (cap - used >= need) return 0;
 
         /* Ensure host is awake to drain the ring */
@@ -480,14 +524,20 @@ static int ugpu_guest_wait_space(ugpu_ring_t *r, uint32_t need) {
 
 void *ugpu_c2h_begin(ugpu_ring_t *r, uint32_t opcode, uint32_t payload_len,
                      uint32_t flags, uint32_t *out_new_tail) {
-    if (!r || !r->hdr || r->peer_dead) return NULL;
-    uint32_t aligned = UGPU_ALIGN8(payload_len);
-    uint32_t pkt_bytes = (uint32_t)sizeof(uproot_gpu_pkt_t) + aligned;
+    if (!r || !r->hdr || !r->c2h_buf || r->peer_dead) return NULL;
     uint32_t cap = r->c2h_cap;
-    if (pkt_bytes > cap / 2U) return NULL;
+    if (cap < (uint32_t)sizeof(uproot_gpu_pkt_t) * 2U || (cap & (cap - 1U)) != 0U) return NULL;
+    uint64_t aligned64 = ((uint64_t)payload_len + 7ULL) & ~7ULL;
+    uint64_t pkt_bytes64 = (uint64_t)sizeof(uproot_gpu_pkt_t) + aligned64;
+    if (pkt_bytes64 > (uint64_t)(cap / 2U)) return NULL;
+    uint32_t pkt_bytes = (uint32_t)pkt_bytes64;
 
     uint32_t pos = r->local_tail & (cap - 1U);
     uint32_t rem = cap - pos;
+    if ((pos & 7U) != 0U || rem < (uint32_t)sizeof(uproot_gpu_pkt_t)) {
+        r->peer_dead = 1;
+        return NULL;
+    }
     uint32_t need = pkt_bytes;
     int need_wrap = 0;
     if (rem < pkt_bytes) {
@@ -774,30 +824,35 @@ void ugpu_host_consume(ugpu_ring_t *r, uint32_t next_head, int publish_now) {
 
 int ugpu_host_reply(ugpu_ring_t *r, int32_t status, const void *data, uint32_t len,
                     const int *fds, int nfds) {
-    if (len > r->h2c_cap) return -1;
+    if (!r || !r->hdr || len > r->h2c_cap) return -1;
+    if (nfds < 0 || nfds > 16 || (nfds > 0 && !fds)) return -1;
     if (data && len > 0 && data != r->h2c_buf) {
         memcpy(r->h2c_buf, data, len);
     }
+
+    /* Enqueue SCM_RIGHTS FDs on the Unix socket BEFORE publishing h2c_seq / kicking
+     * done_efd so a spinning guest never races ahead of ugpu_send_fds(). */
+    if (nfds > 0) {
+        uint8_t tag = 0xA5U;
+        if (ugpu_send_fds(r->sock_fd, &tag, 1, fds, nfds) != 0) {
+            return -1;
+        }
+    }
+
     atomic_store_explicit(&r->hdr->h2c_status, status, memory_order_relaxed);
     atomic_store_explicit(&r->hdr->h2c_len, len, memory_order_relaxed);
-    atomic_store_explicit(&r->hdr->h2c_nfds, (uint32_t)(nfds > 0 ? nfds : 0), memory_order_relaxed);
+    atomic_store_explicit(&r->hdr->h2c_nfds, (uint32_t)nfds, memory_order_relaxed);
 
     /* Ensure c2h_head is visible before publishing reply */
     atomic_store_explicit(&r->hdr->c2h_head, r->local_head, memory_order_release);
 
-    uint32_t next_seq = atomic_load_explicit(&r->hdr->h2c_seq, memory_order_relaxed) + 1U;
+    /* Advance host-private sequence counter (never read untrusted SHM h2c_seq!) */
+    uint32_t next_seq = ++r->host_h2c_seq;
     atomic_store_explicit(&r->hdr->h2c_seq, next_seq, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
 
     if (atomic_load_explicit(&r->hdr->guest_waiting, memory_order_acquire) != 0U) {
         ugpu_kick_efd(r->done_efd);
-    }
-
-    if (nfds > 0 && fds) {
-        uint8_t tag = 0xA5U;
-        if (ugpu_send_fds(r->sock_fd, &tag, 1, fds, nfds) != 0) {
-            return -1;
-        }
     }
     return 0;
 }
