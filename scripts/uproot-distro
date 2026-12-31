@@ -254,7 +254,7 @@ ensure_safe_rootfs_dir() {
                 mkdir -- "$next_p" || return 1
                 cur="$next_p"
             else
-                return 1
+                return 2
             fi
         fi
     done
@@ -291,14 +291,22 @@ ensure_safe_rootfs_path() {
     return 0
 }
 
+mktemp_same_dir() {
+    local target="$1"
+    local dir base
+    dir="$(dirname -- "$target")"
+    base="$(basename -- "$target")"
+    mktemp "${dir}/.${base}.tmp.XXXXXX"
+}
+
 write_rootfs_file_atomic() {
     local dest="$1"
     local rel_path="$2"
     local mode="${3:-0644}"
     ensure_safe_rootfs_path "$dest" "$rel_path" 1 || return 1
     local target="${dest}/${rel_path}"
-    local tmp="${target}.tmp.$$"
-    rm -f -- "$tmp"
+    local tmp
+    tmp="$(mktemp_same_dir "$target")" || return 1
     cat > "$tmp" || { rm -f -- "$tmp"; return 1; }
     chmod "$mode" "$tmp" 2>/dev/null || true
     mv -f -- "$tmp" "$target"
@@ -311,8 +319,8 @@ append_rootfs_line_atomic() {
     local mode="${4:-0644}"
     ensure_safe_rootfs_path "$dest" "$rel_path" 1 || return 1
     local target="${dest}/${rel_path}"
-    local tmp="${target}.tmp.$$"
-    rm -f -- "$tmp"
+    local tmp
+    tmp="$(mktemp_same_dir "$target")" || return 1
     if [ -f "$target" ] && [ ! -L "$target" ]; then
         cat -- "$target" > "$tmp" || { rm -f -- "$tmp"; return 1; }
         if [ -s "$tmp" ] && [ "$(tail -c 1 "$tmp" | wc -l)" -eq 0 ]; then
@@ -421,6 +429,7 @@ ${C_BOLD}Install Options:${C_RESET}
   --minimal                     Keep upstream minimal repos (default)
   --complete, --full            Enable full distro repos (non-free/backports/universe/community)
   --profile <minimal|complete>  Select repository profile (default: minimal)
+  --allow-unverified            Allow install if upstream SHA-256 manifest is absent
   --force, -f                   Reinstall even if already installed
 
 ${C_BOLD}Login / Run Options:${C_RESET}
@@ -431,10 +440,11 @@ ${C_BOLD}Login / Run Options:${C_RESET}
   --hostname <name>             Set guest hostname (default: <distro>)
   --kernel <release|uts>        Spoof kernel release (-k)
   --upper <dir>                 Writable OverlayFS upperdir over rootfs
-  --ephemeral                   Disposable OverlayFS sandbox (auto-cleaned on exit!)
+  --ephemeral                   Disposable OverlayFS sandbox (auto-cleaned; skips /sdcard by default)
   --shared-tmp                  Bind host TMPDIR into guest /tmp
   --gpu[=<mode>]                Enable GPU acceleration (auto/gles/memfd/drm/venus/turnip/panvk/off)
   --isolated                    Do not bind host storage (/sdcard) automatically
+  --bind-sdcard                 Explicitly bind /sdcard:/sdcard (opt-in for --ephemeral)
   --no-kill-on-exit             Keep background processes alive after exit
   --from-proot-distro           Boot an existing Termux proot-distro rootfs directly
 
@@ -445,6 +455,12 @@ ${C_BOLD}Quick Start (Debian-family demo):${C_RESET}
   uproot-distro login debian
   uproot-distro login debian --ephemeral -- bash -c 'cat /etc/os-release && id'
 EOF
+}
+
+can_unpack_hardlinks_without_python() {
+    case "$(tar --version 2>&1 || true)" in *[Gg][Nn][Uu]*[Tt][Aa][Rr]*) ;; *) return 1 ;; esac
+    case "$(tar --help 2>&1 || true)" in *--no-wildcards*--anchored*|*--anchored*--no-wildcards*) return 0 ;; esac
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -576,25 +592,31 @@ with tarfile.open(archive, "r:*") as tf:
                 elif not os.path.isdir(safe_target):
                     remove_existing_target(dest_real, safe_target, parent_real)
                     os.mkdir(safe_target, 0o755)
-                    deferred_dirs.append((safe_target, m.mode & 0o7777))
+                    deferred_dirs.append((safe_target, m.mode & 0o0777))
                 else:
-                    deferred_dirs.append((safe_target, m.mode & 0o7777))
+                    deferred_dirs.append((safe_target, m.mode & 0o0777))
             else:
                 os.mkdir(safe_target, 0o755)
-                deferred_dirs.append((safe_target, m.mode & 0o7777))
+                deferred_dirs.append((safe_target, m.mode & 0o0777))
         elif m.issym():
+            if "\x00" in m.linkname:
+                raise RuntimeError(f"invalid NUL in symlink target: {m.name}")
+            if not m.linkname.startswith("/"):
+                cand = os.path.normpath(os.path.join(parent_real, m.linkname))
+                if not is_within(cand, dest_real):
+                    raise RuntimeError(f"relative symlink escapes rootfs: {m.name} -> {m.linkname}")
             remove_existing_target(dest_real, safe_target, parent_real)
             os.symlink(m.linkname, safe_target)
         elif m.islnk():
             src_join = safe_join(dest_real, m.linkname)
             if src_join == dest_real:
                 raise RuntimeError(f"invalid hardlink target: {m.linkname}")
-            deferred_links.append((src_join, target, m.mode & 0o7777, m.name, m.linkname))
+            deferred_links.append((src_join, target, m.mode & 0o0777, m.name, m.linkname))
         elif m.isfile():
             remove_existing_target(dest_real, safe_target, parent_real)
             src = tf.extractfile(m)
             if src is not None:
-                mode = (m.mode & 0o7777) or 0o644
+                mode = (m.mode & 0o0777) or 0o644
                 fd = os.open(safe_target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 with src, os.fdopen(fd, "wb") as out:
                     shutil.copyfileobj(src, out, 65536)
@@ -602,10 +624,7 @@ with tarfile.open(archive, "r:*") as tf:
                     try:
                         os.fchmod(out.fileno(), mode)
                     except OSError:
-                        try:
-                            os.fchmod(out.fileno(), mode & 0o777)
-                        except OSError:
-                            pass
+                        pass
 
 # Materialize hardlinks safely (Android/Termux lacks or denies os.link())
 for src_p, dst_p, mode, m_name, l_name in deferred_links:
@@ -620,7 +639,7 @@ for src_p, dst_p, mode, m_name, l_name in deferred_links:
     if not is_within(safe_dst, dest_real) or safe_dst == dest_real:
         raise RuntimeError(f"hardlink target escapes rootfs: {m_name}")
 
-    if not os.path.lexists(safe_src):
+    if not os.path.lexists(safe_src) or safe_src == safe_dst:
         continue
     if os.path.islink(safe_src):
         remove_existing_target(dest_real, safe_dst, dst_parent_real)
@@ -630,6 +649,8 @@ for src_p, dst_p, mode, m_name, l_name in deferred_links:
         if not is_within(src_real, dest_real) or os.path.islink(src_real):
             raise RuntimeError(f"hardlink source escapes rootfs: {l_name}")
         if not os.path.isfile(src_real):
+            continue
+        if src_real == safe_dst or (os.path.lexists(safe_dst) and not os.path.islink(safe_dst) and os.path.samefile(src_real, safe_dst)):
             continue
         remove_existing_target(dest_real, safe_dst, dst_parent_real)
         linked = False
@@ -664,18 +685,22 @@ for dpath, dmode in sorted(deferred_dirs, key=lambda x: len(x[0]), reverse=True)
 os.chmod(dest_real, 0o755)
 PYEOF
     else
-        if is_termux; then
+        local is_gnu_tar=0 has_hl_fb=0
+        case "$(tar --version 2>&1 || true)" in *[Gg][Nn][Uu]*[Tt][Aa][Rr]*) is_gnu_tar=1 ;; esac
+        can_unpack_hardlinks_without_python && has_hl_fb=1 || true
+        if is_termux && [ "$has_hl_fb" -eq 1 ]; then
+            info "python3 not found; using GNU tar with safe Android hardlink fallback."
+        elif is_termux; then
             warn "python3 not found; falling back to tar. If hardlink unpack fails on Android, run: pkg install python"
         else
             warn "python3 not found; falling back to tar."
         fi
-        # Pre-flight tarball listing scan to block path traversal and symlink-escape members
-        local is_gnu_tar=0 tar_ver=""
-        tar_ver="$(tar --version 2>&1 || true)"
-        case "$tar_ver" in
-            *[Gg][Nn][Uu]*[Tt][Aa][Rr]*) is_gnu_tar=1 ;;
-        esac
-        if ! tar -tvf "$archive" | UPROOT_TAR_GNU="$is_gnu_tar" awk '
+        local td="${TMPDIR:-${TERMUX_EFFECTIVE_PREFIX:+${TERMUX_EFFECTIVE_PREFIX}/tmp}}" hl_excl="" hl_pairs=""
+        hl_excl="$(mktemp "${td:-/tmp}/.uproot_hl_excl.XXXXXX")" || return 1
+        hl_pairs="$(mktemp "${td:-/tmp}/.uproot_hl_pairs.XXXXXX")" || { rm -f -- "$hl_excl"; return 1; }
+        local -a tvf_args=(-tvf)
+        [ "$is_gnu_tar" -eq 1 ] && tvf_args=(-P -tvf)
+        if ! tar "${tvf_args[@]}" "$archive" | UPROOT_TAR_GNU="$is_gnu_tar" UPROOT_HL_EXCL="$hl_excl" UPROOT_HL_PAIRS="$hl_pairs" awk '
             function norm_rel(p,   n, a, i, out) {
                 sub(/^\/+/, "", p)
                 sub(/\/+$/, "", p)
@@ -750,6 +775,8 @@ PYEOF
                 bad = 0
                 max_ts = 16
                 gnu_tar = ("UPROOT_TAR_GNU" in ENVIRON ? (ENVIRON["UPROOT_TAR_GNU"] == "1") : 1)
+                hl_excl = ("UPROOT_HL_EXCL" in ENVIRON ? ENVIRON["UPROOT_HL_EXCL"] : "")
+                hl_pairs = ("UPROOT_HL_PAIRS" in ENVIRON ? ENVIRON["UPROOT_HL_PAIRS"] : "")
             }
             {
                 line = $0
@@ -789,7 +816,9 @@ PYEOF
                     mpath = substr(rest, 1, idx - 1)
                     np = norm_rel(mpath)
                     if (np == "__ESCAPE__") { bad = 1; exit 1 }
+                    if (np != "" && (np in hl_dst)) { bad = 1; exit 1 }
                     if (check_path_symlinks(np, 0)) { bad = 1; exit 1 }
+                    if (substr(mtgt, 1, 1) != "/" && resolve_rel(parent_of(np), mtgt) == "__ESCAPE__") { bad = 1; exit 1 }
                     if (np != "") {
                         if (!(np in sym) || resolve_rel(parent_of(np), sym[np]) != "__ESCAPE__") {
                             sym[np] = mtgt
@@ -801,33 +830,88 @@ PYEOF
                     mtgt = (idx + 9 <= length(rest)) ? substr(rest, idx + 9) : ""
                     if (index(mtgt, " link to ") > 0) { bad = 1; exit 1 }
                     mpath = substr(rest, 1, idx - 1)
-                    if (substr(mtgt, 1, 1) == "/") { bad = 1; exit 1 }
+                    if (substr(mpath, 1, 1) == "/" || substr(mtgt, 1, 1) == "/") { bad = 1; exit 1 }
+                    if (index(mpath, "\t") > 0 || index(mtgt, "\t") > 0 || index(mpath, "\\") > 0 || index(mtgt, "\\") > 0) { bad = 1; exit 1 }
                     np = norm_rel(mpath)
                     nt = norm_rel(mtgt)
-                    if (np == "__ESCAPE__" || nt == "__ESCAPE__" || nt == "") { bad = 1; exit 1 }
+                    if (np == "__ESCAPE__" || nt == "__ESCAPE__" || np == "" || nt == "") { bad = 1; exit 1 }
                     if (check_path_symlinks(np, 0) || check_path_symlinks(nt, 1)) { bad = 1; exit 1 }
+                    hl_dst[np] = 1
+                    if (hl_excl != "") print mpath > hl_excl
+                    if (!(np ~ /^dev(\/|$)/ || nt ~ /^dev(\/|$)/) && hl_pairs != "") print nt "\t" np > hl_pairs
                 } else if (mtype == "d") {
                     np = norm_rel(rest)
                     if (np == "__ESCAPE__") { bad = 1; exit 1 }
+                    if (np != "" && (np in hl_dst)) { bad = 1; exit 1 }
                     if (check_path_symlinks(np, 1)) { bad = 1; exit 1 }
                 } else {
                     np = norm_rel(rest)
                     if (np == "__ESCAPE__") { bad = 1; exit 1 }
+                    if (np != "" && (np in hl_dst)) { bad = 1; exit 1 }
                     if (check_path_symlinks(np, 0)) { bad = 1; exit 1 }
                 }
             }
-            END { exit bad }
+            END { if (hl_excl != "") close(hl_excl); if (hl_pairs != "") close(hl_pairs); exit bad }
         '; then
+            rm -f -- "$hl_excl" "$hl_pairs"
             warn "Refusing unsafe archive with path traversal, ambiguous link entry, unparseable listing, or escaping symlink member: ${archive}"
             return 1
         fi
-        local -a tar_args=(--no-same-owner)
-        if tar --help 2>&1 | grep -q -- '--delay-directory-restore'; then
-            tar_args+=(--delay-directory-restore)
+        local -a tar_args=(--no-same-owner) dev_excl=(--exclude='./dev/*' --exclude='dev/*')
+        tar --help 2>&1 | grep -q -- '--no-same-permissions' && tar_args+=(--no-same-permissions)
+        tar --help 2>&1 | grep -q -- '--delay-directory-restore' && tar_args+=(--delay-directory-restore)
+        [ "$has_hl_fb" -eq 1 ] && dev_excl=(--anchored --wildcards "${dev_excl[@]}")
+        local tar_rc=0
+        if [ -s "$hl_excl" ] && [ "$has_hl_fb" -eq 1 ]; then
+            (umask 0022 && tar "${tar_args[@]}" "${dev_excl[@]}" --no-wildcards --exclude-from="$hl_excl" -xf "$archive" -C "$dest") || tar_rc=$?
+        else
+            (umask 0022 && tar "${tar_args[@]}" "${dev_excl[@]}" -xf "$archive" -C "$dest") || tar_rc=$?
         fi
-        tar "${tar_args[@]}" -xf "$archive" -C "$dest" \
-            --exclude='./dev/*' --exclude='dev/*' || return 1
-        [ ! -L "$dest" ] || return 1
+        if [ "$tar_rc" -ne 0 ] || [ -L "$dest" ]; then rm -f -- "$hl_excl" "$hl_pairs"; return 1; fi
+        if [ -s "$hl_pairs" ] && [ "$has_hl_fb" -eq 1 ]; then
+            local dest_real hl_can_link=1 hl_rc=0 s_rc src_rel dst_rel src_dir dst_dir sreal dreal safe_src safe_dst ltgt
+            dest_real="$(canonical_dir_path "$dest")" || { rm -f -- "$hl_excl" "$hl_pairs"; return 1; }
+            local -A _vdir=()
+            while IFS=$'\t' read -r src_rel dst_rel; do
+                [ -n "$src_rel" ] && [ -n "$dst_rel" ] || continue
+                src_dir="${src_rel%/*}"; [ "$src_dir" = "$src_rel" ] && src_dir="."
+                dst_dir="${dst_rel%/*}"; [ "$dst_dir" = "$dst_rel" ] && dst_dir="."
+                if [ "$src_dir" = "." ]; then sreal="$dest_real"
+                elif [[ "$src_dir" != *[\[\]\`\$\(\)\'\"]* ]] && [ -n "${_vdir["$src_dir"]+x}" ]; then sreal="${_vdir["$src_dir"]}"
+                else
+                    s_rc=0; ensure_safe_rootfs_dir "$dest_real" "$src_dir" 0 || s_rc=$?
+                    [ "$s_rc" -eq 2 ] && continue
+                    [ "$s_rc" -eq 0 ] && sreal="$(canonical_dir_path "${dest_real}/${src_dir}")" && is_path_within_dir "$sreal" "$dest_real" || { hl_rc=1; break; }
+                    [[ "$src_dir" != *[\[\]\`\$\(\)\'\"]* ]] && _vdir["$src_dir"]="$sreal"
+                fi
+                safe_src="${sreal}/${src_rel##*/}"
+                [ -e "$safe_src" ] || [ -L "$safe_src" ] || continue
+                if [ "$dst_dir" = "." ]; then dreal="$dest_real"
+                elif [[ "$dst_dir" != *[\[\]\`\$\(\)\'\"]* ]] && [ -n "${_vdir["$dst_dir"]+x}" ]; then dreal="${_vdir["$dst_dir"]}"
+                else
+                    ensure_safe_rootfs_dir "$dest_real" "$dst_dir" 1 && dreal="$(canonical_dir_path "${dest_real}/${dst_dir}")" && is_path_within_dir "$dreal" "$dest_real" || { hl_rc=1; break; }
+                    [ -w "$dreal" ] || chmod u+rwx -- "$dreal" 2>/dev/null || { hl_rc=1; break; }
+                    [[ "$dst_dir" != *[\[\]\`\$\(\)\'\"]* ]] && _vdir["$dst_dir"]="$dreal"
+                fi
+                safe_dst="${dreal}/${dst_rel##*/}"
+                [ ! -d "$safe_dst" ] || [ -L "$safe_dst" ] || { hl_rc=1; break; }
+                if [ "$safe_src" = "$safe_dst" ] || { [ ! -L "$safe_src" ] && [ ! -L "$safe_dst" ] && [ "$safe_src" -ef "$safe_dst" ]; }; then continue; fi
+                rm -f -- "$safe_dst"
+                if [ -L "$safe_src" ]; then
+                    ltgt="$(readlink -- "$safe_src")" && ln -s -- "$ltgt" "$safe_dst" || { hl_rc=1; break; }
+                elif [ -f "$safe_src" ]; then
+                    if [ "$hl_can_link" -eq 1 ]; then
+                        ln -- "$safe_src" "$safe_dst" 2>/dev/null || { hl_can_link=0; (umask 0022 && cp -Pp -- "$safe_src" "$safe_dst") || { hl_rc=1; break; }; }
+                    else
+                        (umask 0022 && cp -Pp -- "$safe_src" "$safe_dst") || { hl_rc=1; break; }
+                    fi
+                fi
+            done < "$hl_pairs"
+            rm -f -- "$hl_excl" "$hl_pairs"
+            [ "$hl_rc" -eq 0 ] || return 1
+        else
+            rm -f -- "$hl_excl" "$hl_pairs"
+        fi
         chmod 0755 "$dest"
     fi
 
@@ -910,8 +994,8 @@ DNS
     if ensure_safe_rootfs_path "$dest" "etc/hosts" 1; then
         local hosts="${dest}/etc/hosts"
         if [ -f "$hosts" ] && [ ! -L "$hosts" ] && grep -Fq 'LXC_NAME' "$hosts" 2>/dev/null; then
-            local hosts_tmp="${hosts}.tmp.$$"
-            rm -f -- "$hosts_tmp"
+            local hosts_tmp
+            hosts_tmp="$(mktemp_same_dir "$hosts")" || return 1
             if awk -v repl="${alias_name}" '{
                 out = ""
                 s = $0
@@ -1479,8 +1563,8 @@ PYEOF
                     "$ver_clean" "$ver_clean" | write_rootfs_file_atomic "$dest" "etc/apk/repositories" 0644
                 return 0
             fi
-            local tmp_apk="${apk_repos}.tmp.$$"
-            rm -f -- "$tmp_apk"
+            local tmp_apk
+            tmp_apk="$(mktemp_same_dir "$apk_repos")" || return 1
             if awk -v default_base="https://dl-cdn.alpinelinux.org/alpine/v${ver_clean}" \
                    -v ver_suffix="/v${ver_clean}/community" '
                 BEGIN {
@@ -1567,8 +1651,8 @@ PYEOF
                 rm -f -- "$sl"
             fi
             if [ -f "$sl" ] && [ ! -L "$sl" ] && ensure_safe_rootfs_dir "$dest" "etc/apt" 0; then
-                local tmp_sl="${sl}.tmp.$$"
-                rm -f -- "$tmp_sl"
+                local tmp_sl
+                tmp_sl="$(mktemp_same_dir "$sl")" || return 1
                 if awk -v comps="$target_comps" '
                     BEGIN {
                         nc = split(comps, need, " ")
@@ -1657,8 +1741,8 @@ PYEOF
             if ensure_safe_rootfs_dir "$dest" "etc/apt/sources.list.d" 0; then
                 for sf in "${dest}/etc/apt/sources.list.d"/*.sources; do
                     [ ! -L "$sf" ] && [ -f "$sf" ] || continue
-                    local tmp_sf="${sf}.tmp.$$"
-                    rm -f -- "$tmp_sf"
+                    local tmp_sf
+                    tmp_sf="$(mktemp_same_dir "$sf")" || return 1
                     if awk -v comps="$target_comps" '
                         function flush_stanza(   i, w, s, cp, k, tok_str, cur_key, nt, t, j, has_deb, disabled, en_seen, v, comp_last, comp_seen, add, c, had_cr) {
                             cur_key = ""
@@ -1894,8 +1978,8 @@ PYEOF
                         if ensure_safe_rootfs_dir "$dest" "etc/apt/sources.list.d" 0; then
                             for sf in "${dest}/etc/apt/sources.list.d"/*.sources; do
                                 [ ! -L "$sf" ] && [ -f "$sf" ] || continue
-                                local tmp_sf="${sf}.tmp.$$"
-                                rm -f -- "$tmp_sf"
+                                local tmp_sf
+                                tmp_sf="$(mktemp_same_dir "$sf")" || return 1
                                 local bp_rc=0
                                 awk -v st="$suite" -v bp="$bp" '
                                     function flush_p1() {
@@ -2503,38 +2587,76 @@ cmd_list() {
 # ---------------------------------------------------------------------------
 # Subcommand: install
 # ---------------------------------------------------------------------------
-resolve_download_url() {
-    local provider="$1"
-    local spec="$2"
-    local arch="$3"
+fetch_https() {
+    local url="$1" out="${2:-}" progress="${3:-0}"
+    case "$url" in https://*) ;; *) die "Refusing non-HTTPS image URL: ${url}" ;; esac
+    local -a cargs=(-fL --proto '=https' --proto-redir '=https' --retry 2)
+    [ "$progress" -eq 1 ] && cargs+=(--progress-bar) || cargs+=(-sS)
+    [ -n "$out" ] && curl "${cargs[@]}" -o "$out" "$url" || curl "${cargs[@]}" "$url"
+}
 
+verify_archive_sha256() {
+    local file="$1" expected="$2" allow_unverified="$3" label="$4" actual=""
+    expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || expected=""
+    if [ -z "$expected" ]; then
+        [ "$allow_unverified" -eq 1 ] && { warn "SHA-256 unavailable for ${label}; continuing (--allow-unverified)."; return 0; }
+        rm -f -- "$file"
+        die "Refusing unverified image for ${label}: SHA-256 checksum unavailable (pass --allow-unverified to override)."
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then actual="$(shasum -a 256 "$file" | awk '{print tolower($1)}')"
+    elif command -v openssl >/dev/null 2>&1; then actual="$(openssl dgst -sha256 "$file" | awk '{print tolower($NF)}')"
+    elif command -v python3 >/dev/null 2>&1; then actual="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$file")"
+    elif [ "$allow_unverified" -eq 1 ]; then warn "No SHA-256 tool found; skipping verification (--allow-unverified)."; return 0
+    else rm -f -- "$file"; die "No SHA-256 tool found to verify ${label} (pass --allow-unverified to override)."; fi
+    if [ "$actual" != "$expected" ]; then
+        rm -f -- "$file"
+        die "SHA-256 mismatch for ${label} (expected ${expected}, got ${actual})"
+    fi
+    ok "Verified SHA-256 for ${label}."
+}
+
+resolve_download_spec() {
+    local provider="$1" spec="$2" arch="$3" url="" sha=""
     if [ "$provider" = "lxc" ]; then
-        local lxc_arch base_url html build
+        local lxc_arch base_url html build sums
         lxc_arch="$(arch_to_lxc "$arch")"
         base_url="https://images.linuxcontainers.org/images/${spec}/${lxc_arch}/default/"
-        html="$(curl -fsSL "$base_url")" || die "Failed to query image index: ${base_url}"
+        html="$(fetch_https "$base_url")" || die "Failed to query image index: ${base_url}"
         build="$(printf '%s\n' "$html" | grep -oE '[0-9]{8}_[0-9]{2}:[0-9]{2}' | sort | tail -n 1)"
         [ -n "$build" ] || die "Could not find latest build timestamp at ${base_url}"
-        printf '%s%s/rootfs.tar.xz\n' "$base_url" "$build"
+        url="${base_url}${build}/rootfs.tar.xz"
+        sums="$(fetch_https "${base_url}${build}/SHA256SUMS" 2>/dev/null || true)"
+        sha="$(printf '%s\n' "$sums" | awk '{f=$2; sub(/^\*/,"",f); sub(/^\.\//,"",f); if(f=="rootfs.tar.xz"){print tolower($1); exit}}')"
     elif [ "$provider" = "alpine" ]; then
         local base_url yaml fname
         base_url="https://dl-cdn.alpinelinux.org/alpine/v${spec}/releases/${arch}/"
-        yaml="$(curl -fsSL "${base_url}latest-releases.yaml")" || die "Failed to query Alpine releases: ${base_url}"
+        yaml="$(fetch_https "${base_url}latest-releases.yaml")" || die "Failed to query Alpine releases: ${base_url}"
         fname="$(printf '%s\n' "$yaml" | grep -oE "alpine-minirootfs-[0-9.]+-${arch}\.tar\.gz" | head -n 1)"
         [ -n "$fname" ] || die "Could not find alpine-minirootfs tarball at ${base_url}"
-        printf '%s%s\n' "$base_url" "$fname"
+        url="${base_url}${fname}"
+        sha="$(printf '%s\n' "$yaml" | awk -v fn="$fname" '
+            /^[ \t]*-[ \t]/ { f=""; s="" }
+            /(^|[ \t-])file:[ \t]*/ { v=$0; sub(/^.*file:[ \t]*/,"",v); sub(/[ \t\r]*$/,"",v); gsub(/["\047]/,"",v); f=v }
+            /(^|[ \t-])sha256:[ \t]*/ { v=$0; sub(/^.*sha256:[ \t]*/,"",v); sub(/[ \t\r]*$/,"",v); gsub(/["\047]/,"",v); s=tolower(v) }
+            f == fn && s != "" { print s; exit }
+        ')"
+        [ -n "$sha" ] || sha="$(fetch_https "${url}.sha256" 2>/dev/null | awk '{print tolower($1); exit}' || true)"
     else
         die "Unknown image provider: ${provider}"
     fi
+    printf '%s\t%s\n' "$url" "$sha"
 }
 
 cmd_install() {
-    local alias="" force=0 profile="minimal"
+    local alias="" force=0 profile="minimal" allow_unverified=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --force|-f) force=1; shift ;;
             --minimal)  profile="minimal"; shift ;;
             --complete|--full) profile="complete"; shift ;;
+            --allow-unverified) allow_unverified=1; shift ;;
             --profile)
                 [ $# -ge 2 ] || die "Missing argument for $1 (expected: minimal or complete)"
                 profile="$2"; shift 2 ;;
@@ -2548,6 +2670,7 @@ Options:
   --minimal                     Keep upstream minimal repos (default)
   --complete, --full            Enable full distro repos (non-free/backports/universe/community)
   --profile <minimal|complete>  Select repository profile (minimal, complete, or full)
+  --allow-unverified            Allow install if upstream SHA-256 manifest is absent
   --force, -f                   Reinstall even if already installed
   -h, --help                    Show this help text
 EOF
@@ -2580,6 +2703,9 @@ EOF
     IFS='|' read -r _ name provider spec note <<< "$entry"
 
     command -v curl >/dev/null 2>&1 || die "curl is required to download images."
+    if is_termux && ! command -v python3 >/dev/null 2>&1 && [ "$provider" != "alpine" ] && ! can_unpack_hardlinks_without_python; then
+        die "Installing ${name} on Android/Termux requires python3 ('pkg install python') or GNU tar (hardlink fallback unavailable)."
+    fi
 
     local dest="${ROOTFS_BASE}/${alias}"
     if [ -L "$dest" ] || [ -d "$dest" ]; then
@@ -2606,12 +2732,13 @@ EOF
         fi
     fi
 
-    local arch url ext cache_file tmp_dest
+    local arch url expected_sha ext cache_file tmp_dest dl_spec
     arch="$(detect_arch)"
     mkdir -p "$ROOTFS_BASE" "$CACHE_DIR"
 
     step "[1/3] Resolving latest ${name} (${arch}) image..."
-    url="$(resolve_download_url "$provider" "$spec" "$arch")"
+    dl_spec="$(resolve_download_spec "$provider" "$spec" "$arch")"
+    IFS=$'\t' read -r url expected_sha <<< "$dl_spec"
     case "$url" in
         *.tar.xz) ext="tar.xz" ;;
         *.tar.gz) ext="tar.gz" ;;
@@ -2620,19 +2747,17 @@ EOF
     cache_file="${CACHE_DIR}/${alias}-${arch}.${ext}"
 
     step "[2/3] Downloading ${url}"
-    if ! curl -fL --retry 2 --progress-bar -o "${cache_file}.part" "$url"; then
-        rm -f "${cache_file}.part"
+    local cache_part
+    cache_part="$(mktemp_same_dir "$cache_file")" || die "Failed to create staging download file in ${CACHE_DIR}"
+    if ! fetch_https "$url" "$cache_part" 1; then
+        rm -f -- "$cache_part"
         die "Download failed for ${url}"
     fi
-    mv -f "${cache_file}.part" "$cache_file"
+    verify_archive_sha256 "$cache_part" "$expected_sha" "$allow_unverified" "${alias}-${arch}.${ext}"
+    mv -f -- "$cache_part" "$cache_file"
 
-    tmp_dest="${dest}.tmp.$$"
-    if [ -L "$tmp_dest" ]; then
-        rm -f -- "$tmp_dest"
-    elif [ -e "$tmp_dest" ]; then
-        safe_make_tree_writable "$tmp_dest"
-        rm -rf -- "$tmp_dest"
-    fi
+    tmp_dest="$(mktemp -d "${dest}.tmp.XXXXXX")" || die "Failed to create staging directory for ${alias}"
+    chmod 0755 "$tmp_dest" 2>/dev/null || true
     step "[3/3] Unpacking rootfs safely (Android/Termux hardlink, hygiene & '${profile}' repo setup)..."
     if ! unpack_rootfs_safe "$cache_file" "$tmp_dest" "$alias"; then
         safe_make_tree_writable "$tmp_dest"
@@ -2674,6 +2799,7 @@ cmd_login() {
     local ephemeral=0
     local shared_tmp=0
     local isolated=0
+    local bind_sdcard=-1
     local kill_on_exit=1
     local from_pd=0
     local -a binds=()
@@ -2732,6 +2858,8 @@ cmd_login() {
                 gpu_arg="$1"; shift ;;
             --isolated)
                 isolated=1; shift ;;
+            --bind-sdcard)
+                bind_sdcard=1; shift ;;
             --no-kill-on-exit)
                 kill_on_exit=0; shift ;;
             --kill-on-exit)
@@ -2827,7 +2955,14 @@ cmd_login() {
         local htmp="${TMPDIR:-/tmp}"
         [ -d "$htmp" ] && args+=("-b" "${htmp}:/tmp")
     fi
-    if [ "$isolated" -eq 0 ] && is_termux && [ -d "/sdcard" ] && [ -r "/sdcard" ]; then
+    [ "$isolated" -eq 1 ] && [ "$bind_sdcard" -eq 1 ] && die "Cannot combine --isolated with --bind-sdcard"
+    if [ "$bind_sdcard" -eq 1 ]; then
+        if [ -d "/sdcard" ] && [ -r "/sdcard" ]; then
+            args+=("-b" "/sdcard:/sdcard")
+        else
+            warn "--bind-sdcard requested, but /sdcard is not accessible on this host."
+        fi
+    elif [ "$isolated" -eq 0 ] && [ "$ephemeral" -eq 0 ] && is_termux && [ -d "/sdcard" ] && [ -r "/sdcard" ]; then
         args+=("-b" "/sdcard:/sdcard")
     fi
 

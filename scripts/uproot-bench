@@ -15,9 +15,6 @@ HOST_TRUE=""
 HOST_SH=""
 
 cleanup() {
-    if [ -n "$ROOTFS" ] && [ -d "$ROOTFS/tmp" ]; then
-        rm -rf "$ROOTFS/tmp/.ub_"* 2>/dev/null || true
-    fi
     if [ -n "$WORK" ] && [ -d "$WORK" ]; then
         rm -rf "$WORK" 2>/dev/null || true
     fi
@@ -88,7 +85,7 @@ find_uproot() {
         UPROOT_BIN="$(command -v uproot)"
         return 0
     fi
-    for p in "./uproot" "${PREFIX:-}/bin/uproot" "$HOME/.local/bin/uproot"; do
+    for p in "./uproot" "${PREFIX:+${PREFIX}/bin/uproot}" "${HOME:+${HOME}/.local/bin/uproot}"; do
         if [ -n "$p" ] && [ -x "$p" ]; then
             UPROOT_BIN="$p"
             return 0
@@ -98,7 +95,7 @@ find_uproot() {
 }
 
 find_host_bins() {
-    for p in "${PREFIX:-}/bin/sh" "/bin/sh" "/system/bin/sh"; do
+    for p in "${PREFIX:+${PREFIX}/bin/sh}" "/bin/sh" "/system/bin/sh"; do
         if [ -n "$p" ] && [ -x "$p" ]; then
             HOST_SH="$p"
             break
@@ -106,7 +103,7 @@ find_host_bins() {
     done
     [ -n "$HOST_SH" ] || HOST_SH="/bin/sh"
 
-    for p in "/usr/bin/true" "/bin/true" "${PREFIX:-}/bin/true" "/system/bin/true"; do
+    for p in "/usr/bin/true" "/bin/true" "${PREFIX:+${PREFIX}/bin/true}" "/system/bin/true"; do
         if [ -n "$p" ] && [ -x "$p" ]; then
             HOST_TRUE="$p"
             return 0
@@ -161,19 +158,110 @@ fmt_val() {
     fi
 }
 
+# Component-by-component rootfs-confined path resolver (handles absolute & relative
+# directory/leaf symlinks such as usrmerge /bin -> /usr/bin + sh -> /bin/busybox,
+# while rejecting broken links, symlink loops > 8 hops, host escapes, and non-exec).
+rootfs_resolve_path() {
+    rdir="$1"
+    vpath="$2"
+    req_exec="$3"
+    [ -d "$rdir" ] || return 1
+    case "$vpath" in
+        ""|*/) return 1 ;;
+    esac
+    rdir_real="$(cd "$rdir" 2>/dev/null && pwd -P)" || return 1
+    cur_v=""
+    rem="$vpath"
+    hops=0
+    while [ -n "$rem" ]; do
+        while :; do
+            case "$rem" in
+                /*) rem="${rem#/}" ;;
+                *)  break ;;
+            esac
+        done
+        [ -n "$rem" ] || break
+        case "$rem" in
+            */*) comp="${rem%%/*}"; rem="${rem#*/}" ;;
+            *)   comp="$rem"; rem="" ;;
+        esac
+        if [ "$comp" = "." ]; then
+            continue
+        fi
+        if [ "$comp" = ".." ]; then
+            [ -n "$cur_v" ] || return 1
+            cur_v="${cur_v%/*}"
+            continue
+        fi
+        cand_v="$cur_v/$comp"
+        cand_host="$rdir_real$cand_v"
+        if [ -L "$cand_host" ]; then
+            [ "$hops" -lt 8 ] || return 1
+            hops=$((hops + 1))
+            tgt="$(readlink "$cand_host" 2>/dev/null || true)"
+            [ -n "$tgt" ] || return 1
+            case "$tgt" in
+                */) [ -n "$rem" ] || return 1 ;;
+            esac
+            case "$tgt" in
+                /*)
+                    cur_v=""
+                    tgt_rel="${tgt#/}"
+                    if [ -n "$rem" ]; then
+                        rem="$tgt_rel/$rem"
+                    else
+                        rem="$tgt_rel"
+                    fi
+                    ;;
+                *)
+                    if [ -n "$rem" ]; then
+                        rem="$tgt/$rem"
+                    else
+                        rem="$tgt"
+                    fi
+                    ;;
+            esac
+            continue
+        fi
+        if [ -n "$rem" ]; then
+            [ -d "$cand_host" ] || return 1
+        fi
+        cur_v="$cand_v"
+    done
+    [ -n "$cur_v" ] || return 1
+    final_host="$rdir_real$cur_v"
+    [ ! -L "$final_host" ] && [ -f "$final_host" ] || return 1
+    if [ "$req_exec" = "1" ]; then
+        [ -x "$final_host" ] || return 1
+    fi
+    tdir="$(cd "${final_host%/*}" 2>/dev/null && pwd -P)" || return 1
+    case "$tdir" in
+        "$rdir_real"|"$rdir_real"/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+rootfs_has_bin_sh() {
+    rootfs_resolve_path "$1" "/bin/sh" 1
+}
+
 find_or_fetch_rootfs() {
     if [ -n "$ROOTFS" ]; then
-        [ -x "$ROOTFS/bin/sh" ] || { printf 'error: %s lacks /bin/sh\n' "$ROOTFS" >&2; exit 1; }
+        rootfs_has_bin_sh "$ROOTFS" || { printf 'error: %s lacks /bin/sh\n' "$ROOTFS" >&2; exit 1; }
         ROOTFS="$(cd "$ROOTFS" && pwd)"
         return 0
     fi
+    xdg_data="${XDG_DATA_HOME:-}"
+    if [ -z "$xdg_data" ] && [ -n "${HOME:-}" ]; then
+        xdg_data="${HOME}/.local/share"
+    fi
     for cand in \
-        "${UPROOT_DISTRO_DIR:-}/installed-rootfs/alpine" \
-        "${PREFIX:-}/var/lib/uproot-distro/installed-rootfs/alpine" \
-        "${XDG_DATA_HOME:-$HOME/.local/share}/uproot-distro/installed-rootfs/alpine" \
+        "${UPROOT_DISTRO_DIR:+${UPROOT_DISTRO_DIR}/installed-rootfs/alpine}" \
+        "${PREFIX:+${PREFIX}/var/lib/uproot-distro/installed-rootfs/alpine}" \
+        "${xdg_data:+${xdg_data}/uproot-distro/installed-rootfs/alpine}" \
         "/data/data/com.termux/files/usr/var/lib/uproot-distro/installed-rootfs/alpine"
     do
-        if [ -n "$cand" ] && [ -x "$cand/bin/sh" ] && [ -e "$cand/bin/busybox" ]; then
+        if [ -n "$cand" ] && rootfs_has_bin_sh "$cand" && rootfs_resolve_path "$cand" "/bin/busybox" 1; then
             ROOTFS="$(cd "$cand" && pwd)"
             return 0
         fi
@@ -218,32 +306,48 @@ find_or_fetch_rootfs() {
 ARCH="$(detect_arch)"
 CC_BIN=""
 LD_FLAG=""
+find_compiler() {
+    CC_BIN=""
+    LD_FLAG=""
+    if command -v clang >/dev/null 2>&1; then
+        if command -v lld >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1; then
+            CC_BIN="clang"
+            LD_FLAG="-fuse-ld=lld"
+            return 0
+        elif command -v ld >/dev/null 2>&1; then
+            CC_BIN="clang"
+            return 0
+        fi
+        return 2
+    elif command -v gcc >/dev/null 2>&1; then
+        CC_BIN="gcc"
+        return 0
+    fi
+    return 1
+}
+
 if [ "$OPT_SYSCALL" -eq 1 ]; then
     case "$ARCH" in
         aarch64|x86_64) ;;
         *) printf 'error: --syscall currently supports aarch64 and x86_64 (use default sh mode on %s)\n' "$ARCH" >&2; exit 1 ;;
     esac
-    if command -v clang >/dev/null 2>&1; then
-        CC_BIN="clang"
-        if command -v lld >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1; then
-            LD_FLAG="-fuse-ld=lld"
-        elif ! command -v ld >/dev/null 2>&1; then
-            printf 'error: --syscall requires a linker (lld or ld) alongside clang.\nInstall first:\n' >&2
-            printf '  Termux:        pkg install clang lld\n' >&2
-            printf '  Debian/Ubuntu: sudo apt install clang lld\n' >&2
-            printf '  Alpine:        apk add clang lld\n' >&2
-            exit 1
-        fi
-    elif command -v gcc >/dev/null 2>&1; then
-        CC_BIN="gcc"
-    fi
-    if [ -z "$CC_BIN" ]; then
+    cc_rc=0
+    find_compiler || cc_rc=$?
+    if [ "$cc_rc" -eq 2 ]; then
+        printf 'error: --syscall requires a linker (lld or ld) alongside clang.\nInstall first:\n' >&2
+        printf '  Termux:        pkg install clang lld\n' >&2
+        printf '  Debian/Ubuntu: sudo apt install clang lld\n' >&2
+        printf '  Alpine:        apk add clang lld\n' >&2
+        exit 1
+    elif [ "$cc_rc" -ne 0 ]; then
         printf 'error: --syscall requires a C compiler (not installed).\nInstall first:\n' >&2
         printf '  Termux:        pkg install clang lld\n' >&2
         printf '  Debian/Ubuntu: sudo apt install clang lld\n' >&2
         printf '  Alpine:        apk add clang lld\n' >&2
         exit 1
     fi
+else
+    find_compiler || true
 fi
 
 if ! find_uproot; then
@@ -269,37 +373,36 @@ TMP_BASE="${UPROOT_TMP_DIR:-${TMPDIR:-/tmp}}"
 [ -d "$TMP_BASE" ] || TMP_BASE="/tmp"
 WORK="$(mktemp -d "$TMP_BASE/uproot_bench_XXXXXX")"
 UPPER="$WORK/upper"
-mkdir -p "$UPPER"
+GUEST_TMP="$WORK/gtmp"
+SP_DIR="$WORK/sp"
+mkdir -p "$UPPER" "$GUEST_TMP" "$SP_DIR"
+chmod 1777 "$GUEST_TMP" 2>/dev/null || true
+GUEST_SP_VPATH="/tmp/.ub_${WORK##*/}"
 
 init_timer
 find_or_fetch_rootfs
 find_host_bins || true
-mkdir -p "$ROOTFS/tmp" 2>/dev/null || true
-chmod 1777 "$ROOTFS/tmp" 2>/dev/null || true
 
 HOST_TMP_DIR="$WORK"
-if [ -d "$ROOTFS/tmp" ] && (mkdir -p "$ROOTFS/tmp/.ub_probe" 2>/dev/null); then
-    rmdir "$ROOTFS/tmp/.ub_probe" 2>/dev/null || true
-    HOST_TMP_DIR="$ROOTFS/tmp"
-fi
 
 run_uproot() {
-    "$UPROOT_BIN" -r "$ROOTFS" -0 "$@"
+    "$UPROOT_BIN" -r "$ROOTFS" -0 -b "$GUEST_TMP:/tmp" "$@"
 }
 
 run_upper() {
     rm -rf "$UPPER"
-    mkdir -p "$UPPER"
+    mkdir -p "$UPPER/tmp"
+    chmod 1777 "$UPPER/tmp" 2>/dev/null || true
     "$UPROOT_BIN" -r "$ROOTFS" -0 --upper="$UPPER" "$@"
 }
 
 run_proot() {
     if [ -d /dev ]; then
         env -u LD_PRELOAD PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            "$PROOT_BIN" -w / -b /dev -r "$ROOTFS" -0 "$@"
+            "$PROOT_BIN" -w / -b /dev -b "$GUEST_TMP:/tmp" -r "$ROOTFS" -0 "$@"
     else
         env -u LD_PRELOAD PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            "$PROOT_BIN" -w / -r "$ROOTFS" -0 "$@"
+            "$PROOT_BIN" -w / -b "$GUEST_TMP:/tmp" -r "$ROOTFS" -0 "$@"
     fi
 }
 
@@ -348,9 +451,109 @@ time_boot_proot() {
     fmt_ms "$t0" "$t1"
 }
 
+build_static_spawn_bins() {
+    [ -n "$CC_BIN" ] || return 1
+    case "$ARCH" in
+        aarch64|x86_64) ;;
+        *) return 1 ;;
+    esac
+    sp_nop_c="$WORK/ub_nop.c"
+    sp_drv_c="$WORK/ub_spawn.c"
+    if [ "$ARCH" = "aarch64" ]; then
+        cat <<'EOF' > "$sp_nop_c"
+void _start(void) {
+    register long x8 __asm__("x8") = 94L;
+    register long x0 __asm__("x0") = 0L;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+    for (;;);
+}
+EOF
+        cat <<'EOF' > "$sp_drv_c"
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+void _start(void) {
+    const char *tgt = "./ub_nop";
+    const char *av[2]; const char *ev[1];
+    av[0] = tgt; av[1] = (const char *)0; ev[0] = (const char *)0;
+    for (int i = 0; i < 80; i++) {
+        long pid = sc6(220L, 17L, 0L, 0L, 0L, 0L, 0L);
+        if (pid == 0L) {
+            sc6(221L, (long)tgt, (long)av, (long)ev, 0L, 0L, 0L);
+            sc6(94L, 127L, 0L, 0L, 0L, 0L, 0L);
+            for (;;);
+        }
+        if (pid < 0L) { sc6(94L, 2L, 0L, 0L, 0L, 0L, 0L); for (;;); }
+        int st = 0; long wr;
+        do { wr = sc6(260L, pid, (long)&st, 0L, 0L, 0L, 0L); } while (wr == -4L);
+        if (wr != pid || st != 0) { sc6(94L, 3L, 0L, 0L, 0L, 0L, 0L); for (;;); }
+    }
+    sc6(94L, 0L, 0L, 0L, 0L, 0L, 0L);
+    for (;;);
+}
+EOF
+    else
+        cat <<'EOF' > "$sp_nop_c"
+void _start(void) {
+    __asm__ volatile("mov $231, %%eax; xor %%edi, %%edi; syscall" ::: "rcx", "r11", "memory");
+    for (;;);
+}
+EOF
+        cat <<'EOF' > "$sp_drv_c"
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    long ret;
+    register long r10 __asm__("r10") = a3;
+    register long r8  __asm__("r8")  = a4;
+    register long r9  __asm__("r9")  = a5;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return ret;
+}
+void run_spawn(void) {
+    const char *tgt = "./ub_nop";
+    const char *av[2]; const char *ev[1];
+    av[0] = tgt; av[1] = (const char *)0; ev[0] = (const char *)0;
+    for (int i = 0; i < 80; i++) {
+        long pid = sc6(56L, 17L, 0L, 0L, 0L, 0L, 0L);
+        if (pid == 0L) {
+            sc6(59L, (long)tgt, (long)av, (long)ev, 0L, 0L, 0L);
+            sc6(231L, 127L, 0L, 0L, 0L, 0L, 0L);
+            for (;;);
+        }
+        if (pid < 0L) { sc6(231L, 2L, 0L, 0L, 0L, 0L, 0L); for (;;); }
+        int st = 0; long wr;
+        do { wr = sc6(61L, pid, (long)&st, 0L, 0L, 0L, 0L); } while (wr == -4L);
+        if (wr != pid || st != 0) { sc6(231L, 3L, 0L, 0L, 0L, 0L, 0L); for (;;); }
+    }
+    sc6(231L, 0L, 0L, 0L, 0L, 0L, 0L);
+    for (;;);
+}
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile("andq $-16, %rsp\n\tcall run_spawn\n\t");
+}
+EOF
+    fi
+    "$CC_BIN" -O2 -nostdlib -ffreestanding -fno-builtin -static -mgeneral-regs-only $LD_FLAG "$sp_nop_c" -o "$SP_DIR/ub_nop" 2>/dev/null || return 1
+    "$CC_BIN" -O2 -nostdlib -ffreestanding -fno-builtin -static -mgeneral-regs-only $LD_FLAG "$sp_drv_c" -o "$SP_DIR/ub_spawn" 2>/dev/null || return 1
+    chmod 0755 "$SP_DIR/ub_nop" "$SP_DIR/ub_spawn"
+    (cd "$SP_DIR" && ./ub_nop) >/dev/null 2>&1 || return 1
+    return 0
+}
+
 host_spawn_80() {
     [ -n "$HOST_TRUE" ] || return 1
     "$HOST_SH" -c 'i=0; while [ $i -lt 80 ]; do "$1"; i=$((i+1)); done' _ "$HOST_TRUE"
+}
+
+host_spawn_static_80() {
+    (cd "$SP_DIR" && ./ub_spawn)
 }
 
 host_vfs_1k() {
@@ -388,14 +591,24 @@ if [ "$OPT_SYSCALL" -eq 0 ]; then
     b_upper="$(time_boot_upper)"
     [ "$OPT_PROOT" -eq 1 ] && b_proot="$(time_boot_proot)"
 
-    if [ -n "$HOST_TRUE" ]; then
-        s_host="$(time_cmd host_spawn_80)"
+    SPAWN_NOTE=""
+    if build_static_spawn_bins; then
+        s_host="$(time_cmd host_spawn_static_80)"
+        s_uproot="$(time_cmd run_uproot -b "$SP_DIR:$GUEST_SP_VPATH" -w "$GUEST_SP_VPATH" -- "$GUEST_SP_VPATH/ub_spawn")"
+        s_upper="$(time_cmd run_upper -b "$SP_DIR:$GUEST_SP_VPATH" -w "$GUEST_SP_VPATH" -- "$GUEST_SP_VPATH/ub_spawn")"
+        [ "$OPT_PROOT" -eq 1 ] && s_proot="$(time_cmd run_proot -b "$SP_DIR:$GUEST_SP_VPATH" -w "$GUEST_SP_VPATH" "$GUEST_SP_VPATH/ub_spawn")"
+        SPAWN_NOTE="Note: Spawn x80 used identical static binary on Host & Guest (apples-to-apples)."
     else
-        s_host="-"
+        if [ -n "$HOST_TRUE" ]; then
+            s_host="$(time_cmd host_spawn_80)"
+            SPAWN_NOTE="Note: Spawn x80 Host uses ${HOST_SH} + ${HOST_TRUE} (not apples-to-apples with guest /bin/sh; install clang+lld for identical static Spawn x80)."
+        else
+            s_host="-"
+        fi
+        s_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_spawn_cmd")"
+        s_upper="$(time_cmd run_upper -- /bin/sh -c "$guest_spawn_cmd")"
+        [ "$OPT_PROOT" -eq 1 ] && s_proot="$(time_cmd run_proot /bin/sh -c "$guest_spawn_cmd")"
     fi
-    s_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_spawn_cmd")"
-    s_upper="$(time_cmd run_upper -- /bin/sh -c "$guest_spawn_cmd")"
-    [ "$OPT_PROOT" -eq 1 ] && s_proot="$(time_cmd run_proot /bin/sh -c "$guest_spawn_cmd")"
 
     v_host="$(time_cmd host_vfs_1k)"
     v_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_vfs_cmd")"
@@ -428,6 +641,10 @@ if [ "$OPT_SYSCALL" -eq 0 ]; then
         printf '%-13s %-9s %-9s %-9s\n' "VFS 1K" "$v_host" "$v_uproot" "$v_upper"
         printf '%-13s %-9s %-9s %-9s\n' "Tree x3" "$t_host" "$t_uproot" "$t_upper"
         printf '%-13s %-9s %-9s %-9s\n' "I/O 16MB" "$i_host" "$i_uproot" "$i_upper"
+    fi
+
+    if [ -n "$SPAWN_NOTE" ]; then
+        printf '\n%s\n' "$SPAWN_NOTE"
     fi
 
     if command -v clang >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then

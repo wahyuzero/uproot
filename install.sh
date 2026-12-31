@@ -44,6 +44,7 @@ RELEASE_TAG="${UPROOT_VERSION:-latest}"
 FORCE_BUILD=0
 WITH_GPU=0
 UNINSTALL=0
+ALLOW_UNVERIFIED=0
 
 usage() {
     cat <<EOF
@@ -55,13 +56,14 @@ Usage:
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh -s -- --with-gpu
 
 Options:
-  --prefix <dir>    Install prefix (default: ${INSTALL_PREFIX})
-  --repo <owner/r>  GitHub repo for prebuilt releases (default: ${REPO})
-  --version <tag>   Release tag to download (default: latest)
-  --with-gpu        Also install the optional modular GPU sidecar (Android aarch64)
-  --build           Compile from source instead of downloading prebuilt release
-  --uninstall       Remove installed 'uproot', 'uproot-distro' (and GPU sidecar if present)
-  -h, --help        Show this help text
+  --prefix <dir>      Install prefix (default: ${INSTALL_PREFIX})
+  --repo <owner/r>    GitHub repo for prebuilt releases (default: ${REPO})
+  --version <tag>     Release tag to download (default: latest)
+  --with-gpu          Also install the optional modular GPU sidecar (Android aarch64)
+  --build             Compile from source instead of downloading prebuilt release
+  --allow-unverified  Allow install if SHA256SUMS or a SHA-256 tool is unavailable (mismatch still fails)
+  --uninstall         Remove installed 'uproot', 'uproot-distro' (and GPU sidecar if present)
+  -h, --help          Show this help text
 EOF
 }
 
@@ -86,6 +88,8 @@ while [ $# -gt 0 ]; do
             FORCE_BUILD=1; shift ;;
         --with-gpu)
             WITH_GPU=1; shift ;;
+        --allow-unverified)
+            ALLOW_UNVERIFIED=1; shift ;;
         --uninstall)
             UNINSTALL=1; shift ;;
         -h|--help)
@@ -128,40 +132,145 @@ fi
 fetch_url() {
     url="$1"
     out="$2"
+    case "$url" in
+        https://*|file://*) ;;
+        *)
+            if [ "$ALLOW_UNVERIFIED" -ne 1 ]; then
+                die "Refusing insecure download URL (require https://): ${url}"
+            fi
+            warn "Allowing non-HTTPS download URL due to --allow-unverified: ${url}"
+            ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 "$url" -o "$out"
+        case "$url" in
+            https://*) curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$url" -o "$out" ;;
+            *)         curl -fsSL --retry 2 "$url" -o "$out" ;;
+        esac
         return $?
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$out" "$url"
+        case "$url" in
+            https://*)
+                if wget --help 2>&1 | grep -Fq -- '--https-only'; then
+                    wget -q --https-only -O "$out" "$url"
+                elif [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+                    warn "wget lacks --https-only; continuing due to --allow-unverified: ${url}"
+                    wget -qO "$out" "$url"
+                else
+                    die "wget lacks --https-only to prevent HTTPS->HTTP redirect downgrade; install curl or GNU wget (or pass --allow-unverified)."
+                fi
+                ;;
+            *)
+                wget -qO "$out" "$url"
+                ;;
+        esac
         return $?
     fi
     return 127
+}
+
+compute_sha256() {
+    target_file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$target_file" | awk '{ print tolower($1) }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$target_file" | awk '{ print tolower($1) }'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$target_file" | awk '{ print tolower($NF) }'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$target_file"
+    else
+        return 1
+    fi
 }
 
 verify_sha256() {
     sums_file="$1"
     asset_name="$2"
     target_file="$3"
-    [ -f "$sums_file" ] || return 0
-    expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("./" name) { print $1; exit }' "$sums_file")"
-    [ -n "$expected" ] || return 0
+    if [ ! -f "$sums_file" ] || [ ! -s "$sums_file" ]; then
+        if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+            warn "SHA256SUMS unavailable; skipping verification for ${asset_name} (--allow-unverified)."
+            return 0
+        fi
+        die "SHA256SUMS missing; refusing unverified install of ${asset_name} (pass --allow-unverified to override)."
+    fi
+
+    expected="$(awk -v name="$asset_name" '
+        {
+            f = $2
+            sub(/^\*/, "", f)
+            sub(/^\.\//, "", f)
+            if (f == name) { print tolower($1); exit }
+        }
+    ' "$sums_file")"
+    case "$expected" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) expected="" ;;
+    esac
+    if [ -z "$expected" ]; then
+        if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+            warn "No valid SHA-256 entry for ${asset_name}; continuing (--allow-unverified)."
+            return 0
+        fi
+        die "No valid SHA-256 entry for ${asset_name} in SHA256SUMS (pass --allow-unverified to override)."
+    fi
 
     actual=""
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$target_file" | awk '{ print $1 }')"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$target_file" | awk '{ print $1 }')"
-    elif command -v python3 >/dev/null 2>&1; then
-        actual="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$target_file")"
-    else
-        warn "No sha256sum tool found; skipping checksum verification for ${asset_name}."
-        return 0
+    if ! actual="$(compute_sha256 "$target_file")" || [ -z "$actual" ]; then
+        if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+            warn "No SHA-256 tool found; skipping verification for ${asset_name} (--allow-unverified)."
+            return 0
+        fi
+        die "No SHA-256 tool (sha256sum/shasum/openssl/python3) found to verify ${asset_name} (pass --allow-unverified to override)."
     fi
 
     if [ "$actual" != "$expected" ]; then
         die "SHA-256 mismatch for ${asset_name} (expected ${expected}, got ${actual})"
     fi
     ok "Verified SHA-256 for ${asset_name}."
+}
+
+install_file_atomic() {
+    src="$1"
+    dst="$2"
+    mode="$3"
+    dst_dir="$(dirname -- "$dst")"
+    dst_base="$(basename -- "$dst")"
+    mkdir -p "$dst_dir"
+    tmp="$(mktemp "${dst_dir}/.${dst_base}.tmp.XXXXXX")" || die "Failed to create staging file in ${dst_dir}"
+    if ! cat -- "$src" > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f -- "$tmp" "$dst"; then
+        rm -f -- "$tmp"
+        die "Failed to atomically install ${dst}"
+    fi
+}
+
+validate_gpu_tarball() {
+    tb="$1"
+    _tv="$(tar -tvzf "$tb" 2>/dev/null)" || die "Failed to inspect GPU bundle archive: ${tb}"
+    [ -n "$_tv" ] || die "GPU bundle archive is empty: ${tb}"
+    printf '%s\n' "$_tv" | awk '
+        NF == 0 { next }
+        {
+            t = substr($1, 1, 1)
+            if (t != "-" && t != "d") exit 1
+        }
+    ' || die "Refusing GPU bundle with non-regular/non-directory member (symlink, hardlink, or special file)."
+    _tz="$(tar -tzf "$tb" 2>/dev/null)" || die "Failed to list GPU bundle archive: ${tb}"
+    printf '%s\n' "$_tz" | awk '
+        NF == 0 { next }
+        {
+            p = $0
+            if (p ~ /^\//) exit 1
+            sub(/^\.\//, "", p)
+            if (p ~ /^\//) exit 1
+            sub(/\/+$/, "", p)
+            if (p == "" || p == ".") next
+            if (p == ".." || p ~ /(^|\/)\.\.?($|\/)/) exit 1
+            if (p == "bin" || p == "bin/uproot-gpud" || p == "lib" || p == "lib/uproot") next
+            if (p ~ /^lib\/uproot\/[^\/]+$/) next
+            exit 1
+        }
+    ' || die "Refusing GPU bundle with unsafe or unexpected member path."
 }
 
 build_from_source() {
@@ -252,7 +361,9 @@ else
         BIN_ASSET="uproot-linux-${ARCH}"
         info "Downloading prebuilt ${BIN_ASSET} (${RELEASE_TAG}) from ${REPO}..."
         if fetch_url "${REL_BASE}/${BIN_ASSET}" "${TMP_STAGE}/uproot"; then
-            (fetch_url "${REL_BASE}/SHA256SUMS" "${TMP_STAGE}/SHA256SUMS" >/dev/null 2>&1 || true)
+            if ! fetch_url "${REL_BASE}/SHA256SUMS" "${TMP_STAGE}/SHA256SUMS" >/dev/null 2>&1; then
+                rm -f -- "${TMP_STAGE}/SHA256SUMS"
+            fi
             verify_sha256 "${TMP_STAGE}/SHA256SUMS" "$BIN_ASSET" "${TMP_STAGE}/uproot"
             chmod 0755 "${TMP_STAGE}/uproot"
             SRC_UPROOT="${TMP_STAGE}/uproot"
@@ -269,6 +380,7 @@ else
                 RAW_URL="https://raw.githubusercontent.com/${REPO}/${RAW_REF}/scripts/uproot-distro"
                 fetch_url "$RAW_URL" "${TMP_STAGE}/uproot-distro" || \
                     die "Failed to download uproot-distro from ${REL_BASE} or ${RAW_URL}"
+                verify_sha256 "${TMP_STAGE}/SHA256SUMS" "uproot-distro" "${TMP_STAGE}/uproot-distro"
                 chmod 0755 "${TMP_STAGE}/uproot-distro"
                 SRC_DISTRO="${TMP_STAGE}/uproot-distro"
             fi
@@ -285,9 +397,8 @@ fi
 
 mkdir -p "$BIN_DIR"
 info "Installing binaries to ${BIN_DIR}..."
-cp -f "$SRC_UPROOT" "${BIN_DIR}/uproot"
-cp -f "$SRC_DISTRO" "${BIN_DIR}/uproot-distro"
-chmod 0755 "${BIN_DIR}/uproot" "${BIN_DIR}/uproot-distro"
+install_file_atomic "$SRC_UPROOT" "${BIN_DIR}/uproot" 0755
+install_file_atomic "$SRC_DISTRO" "${BIN_DIR}/uproot-distro" 0755
 
 VER="$("${BIN_DIR}/uproot" --version 2>/dev/null || printf 'uproot')"
 ok "Installed: ${VER}"
@@ -313,16 +424,33 @@ if [ "$WITH_GPU" -eq 1 ]; then
         fetch_url "${REL_BASE}/${GPU_ASSET}" "${TMP_STAGE}/${GPU_ASSET}" || \
             die "Failed to download ${REL_BASE}/${GPU_ASSET}"
         if [ ! -f "${TMP_STAGE}/SHA256SUMS" ]; then
-            (fetch_url "${REL_BASE}/SHA256SUMS" "${TMP_STAGE}/SHA256SUMS" >/dev/null 2>&1 || true)
+            if ! fetch_url "${REL_BASE}/SHA256SUMS" "${TMP_STAGE}/SHA256SUMS" >/dev/null 2>&1; then
+                rm -f -- "${TMP_STAGE}/SHA256SUMS"
+            fi
         fi
         verify_sha256 "${TMP_STAGE}/SHA256SUMS" "$GPU_ASSET" "${TMP_STAGE}/${GPU_ASSET}"
-        mkdir -p "${INSTALL_PREFIX}/bin" "${INSTALL_PREFIX}/lib/uproot"
-        tar -xzf "${TMP_STAGE}/${GPU_ASSET}" -C "${INSTALL_PREFIX}" --no-same-owner 2>/dev/null || \
-            tar -xzf "${TMP_STAGE}/${GPU_ASSET}" -C "${INSTALL_PREFIX}"
-        chmod 0755 "${BIN_DIR}/uproot-gpud" "${INSTALL_PREFIX}/lib/uproot/"* 2>/dev/null || true
+        validate_gpu_tarball "${TMP_STAGE}/${GPU_ASSET}"
+        GPU_STAGE="${TMP_STAGE}/gpu_stage"
+        mkdir -p "$GPU_STAGE" "${INSTALL_PREFIX}/bin" "${INSTALL_PREFIX}/lib/uproot"
+        tar -xzf "${TMP_STAGE}/${GPU_ASSET}" -C "$GPU_STAGE" --no-same-owner --no-same-permissions 2>/dev/null || \
+            tar -xzf "${TMP_STAGE}/${GPU_ASSET}" -C "$GPU_STAGE" --no-same-owner
+        [ -f "${GPU_STAGE}/bin/uproot-gpud" ] && [ ! -L "${GPU_STAGE}/bin/uproot-gpud" ] || \
+            die "GPU bundle extracted, but bin/uproot-gpud is missing or invalid."
+        install_file_atomic "${GPU_STAGE}/bin/uproot-gpud" "${BIN_DIR}/uproot-gpud" 0755
+        if [ -d "${GPU_STAGE}/lib/uproot" ] && [ ! -L "${GPU_STAGE}/lib/uproot" ]; then
+            for _gf in "${GPU_STAGE}/lib/uproot/"*; do
+                [ -f "$_gf" ] && [ ! -L "$_gf" ] || continue
+                _gbase="$(basename -- "$_gf")"
+                case "$_gbase" in
+                    *.json) _gmode=0644 ;;
+                    *)      _gmode=0755 ;;
+                esac
+                install_file_atomic "$_gf" "${INSTALL_PREFIX}/lib/uproot/${_gbase}" "$_gmode"
+            done
+        fi
         [ -x "${BIN_DIR}/uproot-gpud" ] || die "GPU bundle extracted, but ${BIN_DIR}/uproot-gpud is missing."
         ok "Installed modular GPU sidecar: ${BIN_DIR}/uproot-gpud + ${INSTALL_PREFIX}/lib/uproot/"
-        warn "Experimental GPU: tested on ARM Mali (G52, G76) and Qualcomm Adreno 610 (Snapdragon 680); other GPUs remain untested."
+        warn "Experimental GPU: tested on 2 ARM Mali GPUs (Mali-G52 MC2, Mali-G76 MP12) only; Snapdragon/Adreno untested."
     fi
 fi
 
