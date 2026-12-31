@@ -185,6 +185,10 @@ typedef struct {
     uintptr_t map_start;
     uintptr_t map_end;
     int       has_interp;
+    uint32_t  et_exec_n;
+    uintptr_t et_exec_veneer;
+    size_t    et_exec_veneer_sz;
+    uintptr_t et_exec_s[MAX_LOAD_SEGS], et_exec_e[MAX_LOAD_SEGS];
     char      interp_vpath[ULEXEC_MAX_PATH];
 } elf_image_t;
 
@@ -221,11 +225,24 @@ typedef struct {
     int        svc_cache_state; /* 1=cached sites in svc_cache_buf, 2=0 sites */
     uint8_t    svc_cache_buf[4096] __attribute__((aligned(8)));
 #endif
+    uint64_t   vmnt_gen;
+    uint32_t   vfs_pgen, vfs_ogen;
+    uint8_t    chroot_active, ovl_active;
+    size_t     chroot_len;
+    char       chroot_vpath[ULEXEC_MAX_PATH];
     char       vpath[256];
     char       host_path[ULEXEC_MAX_PATH];
 } elf_interp_cache_t;
 
 static elf_interp_cache_t g_interp_cache;
+static volatile uint32_t  g_interp_cache_lock = 0U;
+
+void elf_interp_cache_invalidate(void) {
+    uint64_t sm = 0ULL;
+    u_pid_spin_lock_sig(&g_interp_cache_lock, &sm);
+    g_interp_cache.valid = 0U;
+    u_pid_spin_unlock_sig(&g_interp_cache_lock, sm);
+}
 
 /* =========================================================================
  * Raw Syscall & Alignment Helpers
@@ -486,14 +503,15 @@ static int shdr_name_is_go(int fd, const u_elf64_shdr_t *shstr,
 #if defined(__aarch64__)
 static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs,
                                size_t ps, svc_patch_ctx_t *pctx, uint64_t load_bias,
-                               int cache_hit, void *cache_buf) {
+                               int cache_hit, void *cache_buf, uint64_t *mapped_mask) {
     uint8_t deferred_mprot[MAX_LOAD_SEGS];
     uint8_t deferred_tail_zero[MAX_LOAD_SEGS];
     size_t  n_deferred = 0;
     u_memset(deferred_mprot, 0, sizeof(deferred_mprot));
     u_memset(deferred_tail_zero, 0, sizeof(deferred_tail_zero));
 #else
-static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs, size_t ps) {
+static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs,
+                               size_t ps, uint64_t *mapped_mask) {
 #endif
     for (size_t i = 0; i < n_segs; i++) {
         const load_seg_t *s = &segs[i];
@@ -538,6 +556,7 @@ static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs, si
             if (is_sys_err(r)) {
                 return (int)r;
             }
+            if (mapped_mask && i < 64U) *mapped_mask |= (1ULL << i);
 
             if (need_tail_zero) {
                 u_memset((void *)(uintptr_t)file_end, 0, (size_t)(map_file_end - file_end));
@@ -545,18 +564,23 @@ static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs, si
 #if defined(__aarch64__)
             if (want_patch_seg) {
                 if (cache_hit) {
-                    (void)svc_patch_apply_cached(pctx, cache_buf, (uintptr_t)s->vaddr,
-                                                 (size_t)s->filesz, s->vaddr - load_bias);
+                    if (svc_patch_apply_cached(pctx, cache_buf, (uintptr_t)s->vaddr,
+                                               (size_t)s->filesz, s->vaddr - load_bias) < 0) {
+                        if (pctx->patched_count > 0U) svc_patch_revert_sites(pctx);
+                        pctx->patched_count = 0U;
+                        pctx = NULL;
+                    }
                 } else {
                     (void)svc_patch_elf_range_record(pctx, (uintptr_t)s->vaddr,
                                                      (size_t)s->filesz, s->vaddr - load_bias,
                                                      cache_buf);
                 }
-                deferred_mprot[i] = 1U;
-                deferred_tail_zero[i] = need_tail_zero ? 1U : 0U;
-                n_deferred++;
-                /* Defer RX transition until svc_patch_ctx_finalize() runs while still RW. */
-                need_mprotect = 0;
+                if (pctx != NULL) {
+                    deferred_mprot[i] = 1U;
+                    deferred_tail_zero[i] = need_tail_zero ? 1U : 0U;
+                    n_deferred++;
+                    need_mprotect = 0;
+                }
             }
 #endif
             if (need_mprotect) {
@@ -584,14 +608,15 @@ static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs, si
             if (is_sys_err(r)) {
                 return (int)r;
             }
+            if (mapped_mask && i < 64U) *mapped_mask |= (1ULL << i);
         }
     }
 
 #if defined(__aarch64__)
-    if (pctx != NULL && n_deferred > 0) {
-        int fin_rc = svc_patch_ctx_finalize(pctx);
-        int need_full_flush = (fin_rc < 0) ? 1 : 0;
-        if (fin_rc < 0) {
+    if (n_deferred > 0) {
+        int fin_rc = (pctx != NULL) ? svc_patch_ctx_finalize(pctx) : -1;
+        int need_full_flush = (pctx == NULL || fin_rc < 0) ? 1 : 0;
+        if (pctx != NULL && fin_rc < 0) {
             pctx->patched_count = 0;
         }
 
@@ -604,7 +629,7 @@ static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs, si
         }
         /* For rare execute-only (--x) segments, flush patched sites while still RW
          * so dc cvau / ic ivau never fault on missing PROT_READ. */
-        if (!need_full_flush && pctx->patched_count > 0U && any_deferred_nonread) {
+        if (!need_full_flush && pctx != NULL && pctx->patched_count > 0U && any_deferred_nonread) {
             svc_sync_patched_sites(pctx);
         }
 
@@ -645,7 +670,7 @@ static int map_segments_direct(int fd, const load_seg_t *segs, size_t n_segs, si
 
         /* Flush only the modified 4-byte svc #0 -> b veneer instructions instead
          * of invalidating icache across the entire mapped text segment. */
-        if (!need_full_flush && pctx->patched_count > 0U && !any_deferred_nonread) {
+        if (!need_full_flush && pctx != NULL && pctx->patched_count > 0U && !any_deferred_nonread) {
             svc_sync_patched_sites(pctx);
         }
     }
@@ -704,9 +729,10 @@ static int compute_subpage_prot(const load_seg_t *segs, size_t n_segs,
 #if defined(__aarch64__)
 static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs,
                                  size_t ps, svc_patch_ctx_t *pctx, uint64_t load_bias,
-                                 int cache_hit, void *cache_buf) {
+                                 int cache_hit, void *cache_buf, uint64_t *mapped_mask) {
 #else
-static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, size_t ps) {
+static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs,
+                                 size_t ps, uint64_t *mapped_mask) {
 #endif
     /* Strict W^X check on individual PT_LOAD segments. */
     for (size_t i = 0; i < n_segs; i++) {
@@ -733,6 +759,7 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
             if (is_sys_err(r)) {
                 return (int)r;
             }
+            if (mapped_mask && i < 64U) *mapped_mask |= (1ULL << i);
             high_water = b;
         }
     }
@@ -759,8 +786,13 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
             const load_seg_t *s = &segs[i];
             if ((s->prot & U_PROT_EXEC) && s->filesz > 0) {
                 if (cache_hit) {
-                    (void)svc_patch_apply_cached(pctx, cache_buf, (uintptr_t)s->vaddr,
-                                                 (size_t)s->filesz, s->vaddr - load_bias);
+                    if (svc_patch_apply_cached(pctx, cache_buf, (uintptr_t)s->vaddr,
+                                               (size_t)s->filesz, s->vaddr - load_bias) < 0) {
+                        if (pctx->patched_count > 0U) svc_patch_revert_sites(pctx);
+                        pctx->patched_count = 0U;
+                        pctx = NULL;
+                        break;
+                    }
                 } else {
                     (void)svc_patch_elf_range_record(pctx, (uintptr_t)s->vaddr,
                                                      (size_t)s->filesz, s->vaddr - load_bias,
@@ -768,15 +800,21 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
                 }
             }
         }
-        if (svc_patch_ctx_finalize(pctx) < 0) {
+        if (pctx != NULL && svc_patch_ctx_finalize(pctx) < 0) {
             pctx->patched_count = 0;
         }
     }
 #endif
 
     /* Phase 3: Apply merged per-interval final protections. */
-    uint64_t bounds[MAX_LOAD_SEGS * 2U];
-    size_t   nb = 0;
+    _Static_assert(MAX_LOAD_SEGS * 2U * sizeof(uint64_t) <= 4096U, "bounds exceeds scratch path_a");
+    ulexec_scratch_t *bsc = ulexec_acquire_scratch();
+    if (!bsc) {
+        return -U_ENOMEM;
+    }
+    uint64_t *bounds = (uint64_t *)(void *)bsc->path_a;
+    int       rc_out = 0;
+    size_t    nb = 0;
     for (size_t i = 0; i < n_segs; i++) {
         bounds[nb++] = segs[i].page_start;
         bounds[nb++] = segs[i].page_end;
@@ -810,7 +848,8 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
         if ((prot & (U_PROT_WRITE | U_PROT_EXEC)) == (U_PROT_WRITE | U_PROT_EXEC)) {
             /* Reject true VA overlap or W+X sharing on 4 KB kernels. */
             if (ps <= 4096U || segs_have_va_wx_overlap(segs, n_segs, a, b)) {
-                return -U_ENOEXEC;
+                rc_out = -U_ENOEXEC;
+                goto out_bounds;
             }
 
             /* Reject if any 4 KB sub-page has both PF_W and PF_X (never fall
@@ -819,10 +858,12 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
                 int sp = 0;
                 int prc = compute_subpage_prot(segs, n_segs, p, &sp);
                 if (prc < 0) {
-                    return prc;
+                    rc_out = prc;
+                    goto out_bounds;
                 }
                 if ((sp & (U_PROT_WRITE | U_PROT_EXEC)) == (U_PROT_WRITE | U_PROT_EXEC)) {
-                    return -U_ENOEXEC;
+                    rc_out = -U_ENOEXEC;
+                    goto out_bounds;
                 }
             }
 
@@ -836,7 +877,8 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
                 int sp_probe = 0;
                 int prc = compute_subpage_prot(segs, n_segs, a + 4096ULL, &sp_probe);
                 if (prc < 0) {
-                    return prc;
+                    rc_out = prc;
+                    goto out_bounds;
                 }
                 if ((sp_probe & U_PROT_EXEC) && !(sp_probe & U_PROT_READ)) {
                     arch_sync_icache(a + 4096ULL, a + 8192ULL);
@@ -848,7 +890,8 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
                     if ((int)mr == -U_EINVAL) {
                         sub_ok = 0;
                     } else {
-                        return (int)mr;
+                        rc_out = (int)mr;
+                        goto out_bounds;
                     }
                 } else if ((sp_probe & U_PROT_EXEC) && (sp_probe & U_PROT_READ)) {
                     arch_sync_icache(a + 4096ULL, a + 8192ULL);
@@ -862,7 +905,8 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
                     int sp = 0;
                     int prc = compute_subpage_prot(segs, n_segs, p, &sp);
                     if (prc < 0) {
-                        return prc;
+                        rc_out = prc;
+                        goto out_bounds;
                     }
                     if ((sp & U_PROT_EXEC) && !(sp & U_PROT_READ)) {
                         arch_sync_icache(p, p + 4096ULL);
@@ -875,7 +919,8 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
                             sub_ok = 0;
                             break;
                         }
-                        return (int)mr;
+                        rc_out = (int)mr;
+                        goto out_bounds;
                     }
                     if ((sp & U_PROT_EXEC) && (sp & U_PROT_READ)) {
                         arch_sync_icache(p, p + 4096ULL);
@@ -892,14 +937,17 @@ static int map_segments_copyload(int fd, const load_seg_t *segs, size_t n_segs, 
         }
         long mr = raw_syscall(U_NR_mprotect, (long)(uintptr_t)a, (long)(b - a), prot, 0, 0, 0);
         if (is_sys_err(mr)) {
-            return (int)mr;
+            rc_out = (int)mr;
+            goto out_bounds;
         }
         if ((prot & U_PROT_EXEC) && (prot & U_PROT_READ)) {
             arch_sync_icache(a, b);
         }
     }
 
-    return 0;
+out_bounds:
+    ulexec_release_scratch(bsc);
+    return rc_out;
 }
 
 /* =========================================================================
@@ -923,7 +971,12 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
 
     size_t            ps = get_page_size();
     ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    ulexec_scratch_t *sc2 = sc ? ulexec_acquire_scratch() : NULL;
     int               rc = 0;
+    if (!sc || !sc2) {
+        rc = -U_ENOMEM;
+        goto fail;
+    }
 
     /* Coalesce Ehdr, Phdr[], and PT_INTERP reads into one 4 KB read into sc->misc. */
     size_t hdr_n = 0;
@@ -1027,6 +1080,17 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
                 }
             }
             img->interp_vpath[p->p_filesz] = '\0';
+            if (img->interp_vpath[p->p_filesz - 1U] != '\0' || img->interp_vpath[0] == '\0') {
+                rc = -U_ENOEXEC;
+                goto fail;
+            }
+            for (size_t k = 0U; k < (size_t)p->p_filesz - 1U && img->interp_vpath[k] != '\0'; k++) {
+                uint8_t ch = (uint8_t)img->interp_vpath[k];
+                if (ch < 0x20U || ch == 0x7fU) {
+                    rc = -U_ENOEXEC;
+                    goto fail;
+                }
+            }
             img->has_interp = 1;
             continue;
         }
@@ -1039,33 +1103,30 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
             rc = -U_ENOEXEC;
             goto fail;
         }
-        if (p->p_vaddr > UINT64_MAX - p->p_memsz || p->p_offset > UINT64_MAX - p->p_filesz) {
+        uint64_t pv = (uint64_t)p->p_vaddr, pm = (uint64_t)p->p_memsz;
+        uint64_t po = (uint64_t)p->p_offset, pf = (uint64_t)p->p_filesz;
+        if (pv > UINT64_MAX - pm || po > UINT64_MAX - pf) {
             rc = -U_ENOEXEC;
             goto fail;
         }
-
-        uint64_t seg_start = page_down(p->p_vaddr, ps);
+        uint64_t seg_start = page_down(pv, ps);
         uint64_t seg_end = 0;
-        rc = page_up_checked(p->p_vaddr + p->p_memsz, ps, &seg_end);
-        if (rc < 0) {
+        rc = page_up_checked(pv + pm, ps, &seg_end);
+        if (rc < 0) goto fail;
+#if UINTPTR_MAX == 0xFFFFFFFFU
+        if (pv + pm > (uint64_t)UINT32_MAX || seg_end > (uint64_t)UINT32_MAX ||
+            po + pf > (uint64_t)UINT32_MAX) {
+            rc = -U_ENOEXEC;
             goto fail;
         }
-
-        if (seg_start < min_vaddr) {
-            min_vaddr = seg_start;
-        }
-        if (seg_end > max_vaddr) {
-            max_vaddr = seg_end;
-        }
-        if ((uint64_t)p->p_align > max_p_align) {
-            max_p_align = (uint64_t)p->p_align;
-        }
-
-        if (!has_phdr_from_load &&
-            ehdr.e_phoff >= p->p_offset &&
-            (ehdr.e_phoff + phdr_bytes) <= (p->p_offset + p->p_filesz)) {
+#endif
+        if (seg_start < min_vaddr) min_vaddr = seg_start;
+        if (seg_end > max_vaddr) max_vaddr = seg_end;
+        if ((uint64_t)p->p_align > max_p_align) max_p_align = (uint64_t)p->p_align;
+        if (!has_phdr_from_load && (uint64_t)ehdr.e_phoff >= po &&
+            (uint64_t)ehdr.e_phoff + (uint64_t)phdr_bytes <= po + pf) {
             has_phdr_from_load = 1;
-            phdr_from_load_vaddr = p->p_vaddr + (ehdr.e_phoff - p->p_offset);
+            phdr_from_load_vaddr = pv + ((uint64_t)ehdr.e_phoff - po);
         }
 
         if ((p->p_vaddr & ((uint64_t)ps - 1ULL)) != (p->p_offset & ((uint64_t)ps - 1ULL))) {
@@ -1108,12 +1169,13 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
         }
     }
 
-    int              is_go = 0;
-    int              is_dyn_main = (allow_interp && img->has_interp) ? 1 : 0;
-    int              cache_state = 0; /* 0 = miss, 1 = hit (>=1 sites), 2 = hit (0 sites) */
-    int              do_svc_patch = 0;
-    svc_exec_range_t exec_ranges[SVC_MAX_EXEC_RANGES];
-    uint32_t         n_exec_ranges = 0;
+    int               is_go = 0;
+    int               is_dyn_main = (allow_interp && img->has_interp) ? 1 : 0;
+    int               cache_state = 0; /* 0 = miss, 1 = hit (>=1 sites), 2 = hit (0 sites) */
+    int               do_svc_patch = 0;
+    _Static_assert(SVC_MAX_EXEC_RANGES * sizeof(svc_exec_range_t) <= 4096U, "exec_ranges exceeds path_c");
+    svc_exec_range_t *exec_ranges = (svc_exec_range_t *)(void *)sc2->path_c;
+    uint32_t          n_exec_ranges = 0;
 
     if (allow_svc_patch || out_is_go != NULL) {
         /* Cheap PT_NOTE Go check (zero extra syscalls when PT_NOTE fits in the
@@ -1254,8 +1316,9 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
     uint64_t elf_base = 0;
     void    *reserved_base = NULL;
 #if defined(__aarch64__)
+    _Static_assert(sizeof(svc_patch_ctx_t) <= 4096U, "pctx exceeds scratch path_a");
     void            *veneer_base = NULL;
-    svc_patch_ctx_t  pctx;
+    svc_patch_ctx_t *pctx_buf = (svc_patch_ctx_t *)(void *)sc2->path_a;
     svc_patch_ctx_t *pctx_ptr = NULL;
 #endif
 
@@ -1315,13 +1378,13 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
                 U_MAP_PRIVATE | U_MAP_ANONYMOUS | U_MAP_FIXED, -1, 0
             );
             if (!is_sys_err(vr)) {
-                svc_patch_ctx_init(&pctx, veneer_base, ps);
+                svc_patch_ctx_init(pctx_buf, veneer_base, ps);
                 if (n_exec_ranges > 0U) {
-                    u_memcpy(pctx.ranges, exec_ranges,
+                    u_memcpy(pctx_buf->ranges, exec_ranges,
                              (size_t)n_exec_ranges * sizeof(svc_exec_range_t));
-                    pctx.n_ranges = n_exec_ranges;
+                    pctx_buf->n_ranges = n_exec_ranges;
                 }
-                pctx_ptr = &pctx;
+                pctx_ptr = pctx_buf;
             }
         }
 #endif
@@ -1331,6 +1394,14 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
         if (max_vaddr > ULEXEC_SELF_VA_START && min_vaddr < ULEXEC_SELF_VA_END) {
             rc = -U_ENOMEM;
             goto fail;
+        }
+        for (size_t i = 0; i < n_segs; i++) {
+            if (segs[i].page_end > (uint64_t)UINTPTR_MAX ||
+                sigsys_range_overlaps_internal((uintptr_t)segs[i].page_start,
+                                               (size_t)(segs[i].page_end - segs[i].page_start))) {
+                rc = -U_ENOMEM;
+                goto fail;
+            }
         }
         load_bias = 0;
 #if defined(__aarch64__)
@@ -1355,20 +1426,21 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
                 }
             }
             if (veneer_base != NULL) {
-                svc_patch_ctx_init(&pctx, veneer_base, ps);
+                svc_patch_ctx_init(pctx_buf, veneer_base, ps);
                 if (n_exec_ranges > 0U) {
-                    u_memcpy(pctx.ranges, exec_ranges,
+                    u_memcpy(pctx_buf->ranges, exec_ranges,
                              (size_t)n_exec_ranges * sizeof(svc_exec_range_t));
-                    pctx.n_ranges = n_exec_ranges;
+                    pctx_buf->n_ranges = n_exec_ranges;
                 }
-                pctx_ptr = &pctx;
+                pctx_ptr = pctx_buf;
             }
         }
 #endif
     }
 
     /* Save un-biased segment layout if we may populate g_interp_cache after mapping. */
-    load_seg_t unbias_segs[ELF_INTERP_CACHE_MAX_SEGS];
+    _Static_assert(ELF_INTERP_CACHE_MAX_SEGS * sizeof(load_seg_t) <= 4096U, "unbias_segs exceeds path_b");
+    load_seg_t *unbias_segs = (load_seg_t *)(void *)sc2->path_b;
     int want_cache_interp = (!allow_interp && cache_vpath != NULL && cache_host_path != NULL &&
                              ehdr.e_type == ET_DYN && n_segs <= ELF_INTERP_CACHE_MAX_SEGS &&
                              u_strlen(cache_vpath) < sizeof(g_interp_cache.vpath) &&
@@ -1392,24 +1464,28 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
                 goto fail_unmap;
             }
         }
+#if UINTPTR_MAX == 0xFFFFFFFFU
+        if (segs[i].page_end > (uint64_t)UINT32_MAX) { rc = -U_ENOEXEC; goto fail_unmap; }
+#endif
     }
     if (best_delta != 0) {
         sort_load_segs(segs, n_segs);
     }
 
+    uint64_t mapped_mask = 0ULL;
     if (need_copyload) {
 #if defined(__aarch64__)
         rc = map_segments_copyload(fd, segs, n_segs, ps, pctx_ptr, load_bias,
-                                   cache_state == 1, sc->misc);
+                                   cache_state == 1, sc->misc, &mapped_mask);
 #else
-        rc = map_segments_copyload(fd, segs, n_segs, ps);
+        rc = map_segments_copyload(fd, segs, n_segs, ps, &mapped_mask);
 #endif
     } else {
 #if defined(__aarch64__)
         rc = map_segments_direct(fd, segs, n_segs, ps, pctx_ptr, load_bias,
-                                 cache_state == 1, sc->misc);
+                                 cache_state == 1, sc->misc, &mapped_mask);
 #else
-        rc = map_segments_direct(fd, segs, n_segs, ps);
+        rc = map_segments_direct(fd, segs, n_segs, ps, &mapped_mask);
 #endif
     }
 
@@ -1422,24 +1498,26 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
          * verifying 0 RWE in /proc/self/maps and fast-svc veneer integrity. */
 #if defined(__aarch64__)
         if (pctx_ptr != NULL) {
-            if (pctx.veneer_base != NULL) {
-                void *vb = pctx.veneer_base;
+            if (pctx_buf->veneer_base != NULL) {
+                void *vb = pctx_buf->veneer_base;
                 long  vr = u_sys_mmap(
                     (long)(uintptr_t)vb, ps,
                     U_PROT_READ | U_PROT_WRITE,
                     U_MAP_PRIVATE | U_MAP_ANONYMOUS | U_MAP_FIXED, -1, 0
                 );
                 if (!is_sys_err(vr)) {
-                    svc_patch_ctx_init(&pctx, vb, ps);
+                    svc_patch_ctx_init(pctx_buf, vb, ps);
                     if (n_exec_ranges > 0U) {
-                        u_memcpy(pctx.ranges, exec_ranges,
+                        u_memcpy(pctx_buf->ranges, exec_ranges,
                                  (size_t)n_exec_ranges * sizeof(svc_exec_range_t));
-                        pctx.n_ranges = n_exec_ranges;
+                        pctx_buf->n_ranges = n_exec_ranges;
                     }
                 } else {
-                    raw_syscall(U_NR_munmap, (long)(uintptr_t)vb, (long)ps, 0, 0, 0, 0);
-                    pctx.veneer_base = NULL;
-                    veneer_base = NULL;
+                    if (reserved_base == NULL) {
+                        raw_syscall(U_NR_munmap, (long)(uintptr_t)vb, (long)ps, 0, 0, 0, 0);
+                        veneer_base = NULL;
+                    }
+                    pctx_buf->veneer_base = NULL;
                     pctx_ptr = NULL;
                 }
             } else {
@@ -1451,9 +1529,9 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
             }
         }
         rc = map_segments_copyload(fd, segs, n_segs, ps, pctx_ptr, load_bias,
-                                   cache_state == 1, sc->misc);
+                                   cache_state == 1, sc->misc, &mapped_mask);
 #else
-        rc = map_segments_copyload(fd, segs, n_segs, ps);
+        rc = map_segments_copyload(fd, segs, n_segs, ps, &mapped_mask);
 #endif
     }
 
@@ -1467,10 +1545,10 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
         svc_patch_cache_save(fd, sc->misc, 0ULL, 0ULL, 0ULL);
     }
 
-    if (pctx_ptr != NULL && pctx.patched_count > 0) {
+    if (pctx_ptr != NULL && pctx_buf->patched_count > 0) {
         g_state.fast_svc_active = 1;
-    } else if (pctx_ptr != NULL && pctx.veneer_base != NULL) {
-        raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx.veneer_base, (long)ps, 0, 0, 0, 0);
+    } else if (pctx_ptr != NULL && pctx_buf->veneer_base != NULL) {
+        raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx_buf->veneer_base, (long)ps, 0, 0, 0, 0);
     } else if (pctx_ptr == NULL && veneer_base != NULL) {
         raw_syscall(U_NR_munmap, (long)(uintptr_t)veneer_base, (long)ps, 0, 0, 0, 0);
     }
@@ -1482,34 +1560,44 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
     }
 #endif
 
-    if (want_cache_interp && u_atomic_load32_acq(&g_state.vfork_active) == 0U) {
+    if (want_cache_interp && u_atomic_load32_acq(&g_state.vfork_active) == 0U &&
+        u_atomic_load32_acq(&g_state.clone_vm_shared) == 0U
+#if defined(__aarch64__)
+        && (allow_svc_patch || (g_state.cfg.flags & ULEXEC_FLAG_NO_FAST_SVC))
+#endif
+    ) {
         struct u_stat ist;
         if (raw_syscall(U_NR_fstat, (long)fd, (long)(uintptr_t)&ist, 0, 0, 0, 0) == 0) {
-            g_interp_cache.valid         = 0U;
-            g_interp_cache.ps            = ps;
-            g_interp_cache.st_dev        = (uint64_t)ist.st_dev;
-            g_interp_cache.st_ino        = (uint64_t)ist.st_ino;
-            g_interp_cache.st_size       = (int64_t)ist.st_size;
-            g_interp_cache.st_mtime_sec  = (int64_t)ist.st_mtime;
-            g_interp_cache.st_mtime_nsec = (uint64_t)ist.st_mtime_nsec;
-            g_interp_cache.e_entry       = ehdr.e_entry;
-            g_interp_cache.min_vaddr     = min_vaddr;
-            g_interp_cache.max_vaddr     = max_vaddr;
-            g_interp_cache.best_delta    = best_delta;
-            g_interp_cache.n_segs        = n_segs;
+            uint64_t vgen = vmnt_get_gen(), sm = 0ULL;
+            uint32_t pgen = vfs_cache_prefix_gen(), ogen = vfs_cache_opq_gen();
+            uint8_t ovl_a = (uint8_t)(vfs_overlay_active() ? 1U : 0U);
+            u_pid_spin_lock_sig(&g_interp_cache_lock, &sm);
+            g_interp_cache.valid = 0U; g_interp_cache.ps = ps;
+            g_interp_cache.st_dev = (uint64_t)ist.st_dev; g_interp_cache.st_ino = (uint64_t)ist.st_ino;
+            g_interp_cache.st_size = (int64_t)ist.st_size; g_interp_cache.st_mtime_sec = (int64_t)ist.st_mtime;
+            g_interp_cache.st_mtime_nsec = (uint64_t)ist.st_mtime_nsec; g_interp_cache.e_entry = ehdr.e_entry;
+            g_interp_cache.min_vaddr = min_vaddr; g_interp_cache.max_vaddr = max_vaddr;
+            g_interp_cache.best_delta = best_delta; g_interp_cache.n_segs = n_segs;
             g_interp_cache.need_copyload = need_copyload;
             u_memcpy(g_interp_cache.segs, unbias_segs, n_segs * sizeof(load_seg_t));
 #if defined(__aarch64__)
-            if (pctx_ptr != NULL && pctx.patched_count > 0) {
+            if (pctx_ptr != NULL && pctx_buf->patched_count > 0) {
                 g_interp_cache.svc_cache_state = 1;
                 u_memcpy(g_interp_cache.svc_cache_buf, sc->misc, sizeof(g_interp_cache.svc_cache_buf));
             } else {
-                g_interp_cache.svc_cache_state = 2;
+                g_interp_cache.svc_cache_state = (allow_svc_patch ? 2 : 0);
             }
 #endif
+            g_interp_cache.vmnt_gen = vgen; g_interp_cache.vfs_pgen = pgen; g_interp_cache.vfs_ogen = ogen;
+            g_interp_cache.ovl_active = ovl_a; g_interp_cache.chroot_active = (uint8_t)g_state.virt_chroot_active;
+            g_interp_cache.chroot_len = g_state.virt_chroot_len;
+            if (g_state.virt_chroot_active && g_state.virt_chroot_len < sizeof(g_interp_cache.chroot_vpath))
+                u_memcpy(g_interp_cache.chroot_vpath, g_state.virt_chroot_vpath, g_state.virt_chroot_len + 1U);
+            else g_interp_cache.chroot_vpath[0] = '\0';
             u_strcpy_safe(g_interp_cache.vpath, sizeof(g_interp_cache.vpath), cache_vpath);
             u_strcpy_safe(g_interp_cache.host_path, sizeof(g_interp_cache.host_path), cache_host_path);
             g_interp_cache.valid = 1U;
+            u_pid_spin_unlock_sig(&g_interp_cache_lock, sm);
         }
     }
 
@@ -1521,8 +1609,14 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
         img->map_start = (uintptr_t)reserved_base;
         img->map_end   = (uintptr_t)reserved_base + (size_t)reserve_len;
     } else {
-        img->map_start = 0;
-        img->map_end   = 0;
+        img->map_start = 0; img->map_end = 0;
+        img->et_exec_n = (uint32_t)(n_segs < MAX_LOAD_SEGS ? n_segs : MAX_LOAD_SEGS);
+        for (uint32_t i = 0; i < img->et_exec_n; i++) { img->et_exec_s[i] = (uintptr_t)segs[i].page_start; img->et_exec_e[i] = (uintptr_t)segs[i].page_end; }
+#if defined(__aarch64__)
+        if (pctx_ptr != NULL && pctx_buf->patched_count > 0 && pctx_buf->veneer_base != NULL) {
+            img->et_exec_veneer = (uintptr_t)pctx_buf->veneer_base; img->et_exec_veneer_sz = ps;
+        }
+#endif
     }
     if (has_pt_phdr) {
         img->phdr_addr = load_bias + pt_phdr_vaddr;
@@ -1538,17 +1632,29 @@ static int elf_load_one_fd(int fd, int close_fd, int allow_interp,
 fail_unmap:
     if (reserved_base != NULL) {
         raw_syscall(U_NR_munmap, (long)(uintptr_t)reserved_base, (long)reserve_len, 0, 0, 0, 0);
-    }
+    } else {
+        for (size_t i = 0; i < n_segs && i < 64U; i++) {
+            if (mapped_mask & (1ULL << i)) {
+                raw_syscall(U_NR_munmap, (long)(uintptr_t)segs[i].page_start,
+                            (long)(segs[i].page_end - segs[i].page_start), 0, 0, 0, 0);
+            }
+        }
 #if defined(__aarch64__)
-    else if (pctx_ptr != NULL && pctx.veneer_base != NULL) {
-        raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx.veneer_base, (long)ps, 0, 0, 0, 0);
-    } else if (pctx_ptr == NULL && veneer_base != NULL) {
-        raw_syscall(U_NR_munmap, (long)(uintptr_t)veneer_base, (long)ps, 0, 0, 0, 0);
-    }
+        if (pctx_ptr != NULL && pctx_buf->veneer_base != NULL) {
+            raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx_buf->veneer_base, (long)ps, 0, 0, 0, 0);
+        } else if (pctx_ptr == NULL && veneer_base != NULL) {
+            raw_syscall(U_NR_munmap, (long)(uintptr_t)veneer_base, (long)ps, 0, 0, 0, 0);
+        }
 #endif
+    }
 
 fail:
-    ulexec_release_scratch(sc);
+    if (sc2) {
+        ulexec_release_scratch(sc2);
+    }
+    if (sc) {
+        ulexec_release_scratch(sc);
+    }
     if (close_fd) {
         raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
     }
@@ -1558,136 +1664,128 @@ fail:
 static int elf_load_interp_cached(const char *interp_vpath, int allow_svc_patch,
                                   elf_image_t *img) {
     size_t ps = get_page_size();
-    if (!g_interp_cache.valid || g_interp_cache.ps != ps ||
-        u_strcmp(g_interp_cache.vpath, interp_vpath) != 0) {
-        return -1;
-    }
-#if !defined(__aarch64__)
-    (void)allow_svc_patch;
-#endif
-    long fd_ret = raw_syscall(
-        U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)g_interp_cache.host_path,
-        U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0
-    );
-    if (is_sys_err(fd_ret)) {
-        g_interp_cache.valid = 0U;
-        return -1;
-    }
-    int fd = (int)fd_ret;
-    struct u_stat ist;
-    if (raw_syscall(U_NR_fstat, (long)fd, (long)(uintptr_t)&ist, 0, 0, 0, 0) != 0 ||
-        (uint64_t)ist.st_dev != g_interp_cache.st_dev ||
-        (uint64_t)ist.st_ino != g_interp_cache.st_ino ||
-        (int64_t)ist.st_size != g_interp_cache.st_size ||
-        (int64_t)ist.st_mtime != g_interp_cache.st_mtime_sec ||
-        (uint64_t)ist.st_mtime_nsec != g_interp_cache.st_mtime_nsec) {
-        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
-        g_interp_cache.valid = 0U;
-        return -1;
-    }
-
-    u_memset(img, 0, sizeof(*img));
-    load_seg_t segs[ELF_INTERP_CACHE_MAX_SEGS];
-    size_t n_segs = g_interp_cache.n_segs;
-    u_memcpy(segs, g_interp_cache.segs, n_segs * sizeof(load_seg_t));
-
-    uint64_t total_span  = g_interp_cache.max_vaddr - g_interp_cache.min_vaddr;
-    uint64_t reserve_len = total_span;
-    if (g_interp_cache.best_delta != 0) {
-        reserve_len += (uint64_t)ps;
-    }
+    vmnt_sync_pivot_root();
+    uint64_t cur_vgen = vmnt_get_gen(), sm = 0ULL;
+    uint32_t cur_pgen = vfs_cache_prefix_gen(), cur_ogen = vfs_cache_opq_gen();
+    uint8_t cur_ovl = (uint8_t)(vfs_overlay_active() ? 1U : 0U);
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) return -1;
+    uint64_t c_dev, c_ino, c_mtn, c_entry, c_min, c_max, c_delta;
+    int64_t c_sz, c_mt; size_t n_segs; int c_copy, c_svc_st = 0, hit = 0;
+    u_pid_spin_lock_sig(&g_interp_cache_lock, &sm);
+    if (g_interp_cache.valid && g_interp_cache.ps == ps && g_interp_cache.vmnt_gen == cur_vgen &&
+        g_interp_cache.vfs_pgen == cur_pgen && g_interp_cache.vfs_ogen == cur_ogen &&
+        g_interp_cache.ovl_active == cur_ovl && g_interp_cache.chroot_active == (uint8_t)g_state.virt_chroot_active &&
+        (!g_state.virt_chroot_active || (g_interp_cache.chroot_len == g_state.virt_chroot_len &&
+          u_memcmp(g_interp_cache.chroot_vpath, g_state.virt_chroot_vpath, g_state.virt_chroot_len + 1U) == 0)) &&
+        u_strcmp(g_interp_cache.vpath, interp_vpath) == 0
 #if defined(__aarch64__)
-    int do_patch = (allow_svc_patch && g_interp_cache.svc_cache_state == 1);
-    if (do_patch) {
-        reserve_len += (uint64_t)ps;
+        && (!allow_svc_patch || g_interp_cache.svc_cache_state != 0)
+#endif
+    ) {
+        c_dev = g_interp_cache.st_dev; c_ino = g_interp_cache.st_ino; c_sz = g_interp_cache.st_size;
+        c_mt = g_interp_cache.st_mtime_sec; c_mtn = g_interp_cache.st_mtime_nsec; c_entry = g_interp_cache.e_entry;
+        c_min = g_interp_cache.min_vaddr; c_max = g_interp_cache.max_vaddr; c_delta = g_interp_cache.best_delta;
+        n_segs = g_interp_cache.n_segs; c_copy = g_interp_cache.need_copyload;
+        u_strcpy_safe(sc->path_a, sizeof(sc->path_a), g_interp_cache.host_path);
+        u_memcpy(sc->path_b, g_interp_cache.segs, n_segs * sizeof(load_seg_t));
+#if defined(__aarch64__)
+        c_svc_st = g_interp_cache.svc_cache_state;
+        if (allow_svc_patch && c_svc_st == 1) u_memcpy(sc->misc, g_interp_cache.svc_cache_buf, sizeof(g_interp_cache.svc_cache_buf));
+#endif
+        hit = 1;
     }
-    void            *veneer_base = NULL;
-    svc_patch_ctx_t  pctx;
+    u_pid_spin_unlock_sig(&g_interp_cache_lock, sm);
+    if (!hit) { ulexec_release_scratch(sc); return -1; }
+#if !defined(__aarch64__)
+    (void)allow_svc_patch; (void)c_svc_st;
+#endif
+    long fd_ret = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)sc->path_a, U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (is_sys_err(fd_ret)) { elf_interp_cache_invalidate(); ulexec_release_scratch(sc); return -1; }
+    int fd = (int)fd_ret; struct u_stat ist;
+    if (raw_syscall(U_NR_fstat, (long)fd, (long)(uintptr_t)&ist, 0, 0, 0, 0) != 0 ||
+        (uint64_t)ist.st_dev != c_dev || (uint64_t)ist.st_ino != c_ino || (int64_t)ist.st_size != c_sz ||
+        (int64_t)ist.st_mtime != c_mt || (uint64_t)ist.st_mtime_nsec != c_mtn) {
+        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0); elf_interp_cache_invalidate(); ulexec_release_scratch(sc); return -1;
+    }
+    u_memset(img, 0, sizeof(*img));
+    load_seg_t *segs = (load_seg_t *)(void *)sc->path_b;
+    uint64_t reserve_len = (c_max - c_min) + (c_delta != 0 ? (uint64_t)ps : 0ULL);
+#if defined(__aarch64__)
+    int do_patch = (allow_svc_patch && c_svc_st == 1);
+    if (do_patch) reserve_len += (uint64_t)ps;
+    void *veneer_base = NULL;
+    svc_patch_ctx_t *pctx_buf = (svc_patch_ctx_t *)(void *)sc->path_c;
     svc_patch_ctx_t *pctx_ptr = NULL;
 #endif
     long res = u_sys_mmap(0, (size_t)reserve_len, U_PROT_NONE,
                           U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
-    if (is_sys_err(res)) {
-        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
-        return (int)res;
-    }
-    void    *reserved_base = (void *)(uintptr_t)res;
-    uint64_t elf_base      = (uint64_t)(uintptr_t)reserved_base;
+    if (is_sys_err(res)) { raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0); ulexec_release_scratch(sc); return (int)res; }
+    void *reserved_base = (void *)(uintptr_t)res;
+    uint64_t elf_base = (uint64_t)(uintptr_t)reserved_base;
 #if defined(__aarch64__)
     if (do_patch) {
         veneer_base = reserved_base;
         elf_base += (uint64_t)ps;
-        long vr = u_sys_mmap((long)(uintptr_t)veneer_base, ps,
-                             U_PROT_READ | U_PROT_WRITE,
+        long vr = u_sys_mmap((long)(uintptr_t)veneer_base, ps, U_PROT_READ | U_PROT_WRITE,
                              U_MAP_PRIVATE | U_MAP_ANONYMOUS | U_MAP_FIXED, -1, 0);
-        if (!is_sys_err(vr)) {
-            svc_patch_ctx_init(&pctx, veneer_base, ps);
-            pctx_ptr = &pctx;
-        }
+        if (!is_sys_err(vr)) { svc_patch_ctx_init(pctx_buf, veneer_base, ps); pctx_ptr = pctx_buf; }
     }
 #endif
-    uint64_t load_bias = (elf_base + g_interp_cache.best_delta) - g_interp_cache.min_vaddr;
+    uint64_t load_bias = (elf_base + c_delta) - c_min;
     for (size_t i = 0; i < n_segs; i++) {
         segs[i].vaddr += load_bias;
         segs[i].page_start = page_down(segs[i].vaddr, ps);
         if (page_up_checked(segs[i].vaddr + segs[i].memsz, ps, &segs[i].page_end) < 0) {
             raw_syscall(U_NR_munmap, (long)(uintptr_t)reserved_base, (long)reserve_len, 0, 0, 0, 0);
             raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+            ulexec_release_scratch(sc);
             return -U_ENOEXEC;
         }
     }
-    if (g_interp_cache.best_delta != 0) {
-        sort_load_segs(segs, n_segs);
-    }
-
+    if (c_delta != 0) sort_load_segs(segs, n_segs);
     int rc;
-    if (g_interp_cache.need_copyload) {
+    if (c_copy) {
 #if defined(__aarch64__)
-        rc = map_segments_copyload(fd, segs, n_segs, ps, pctx_ptr, load_bias,
-                                   do_patch ? 1 : 0, g_interp_cache.svc_cache_buf);
+        rc = map_segments_copyload(fd, segs, n_segs, ps, pctx_ptr, load_bias, do_patch ? 1 : 0, sc->misc, NULL);
 #else
-        rc = map_segments_copyload(fd, segs, n_segs, ps);
+        rc = map_segments_copyload(fd, segs, n_segs, ps, NULL);
 #endif
     } else {
 #if defined(__aarch64__)
-        rc = map_segments_direct(fd, segs, n_segs, ps, pctx_ptr, load_bias,
-                                 do_patch ? 1 : 0, g_interp_cache.svc_cache_buf);
+        rc = map_segments_direct(fd, segs, n_segs, ps, pctx_ptr, load_bias, do_patch ? 1 : 0, sc->misc, NULL);
 #else
-        rc = map_segments_direct(fd, segs, n_segs, ps);
+        rc = map_segments_direct(fd, segs, n_segs, ps, NULL);
 #endif
     }
-    if (!g_interp_cache.need_copyload && (rc == -U_EACCES || rc == -U_EPERM)) {
+    if (!c_copy && (rc == -U_EACCES || rc == -U_EPERM)) {
 #if defined(__aarch64__)
-        if (pctx_ptr != NULL && pctx.veneer_base != NULL) {
-            long vr = u_sys_mmap((long)(uintptr_t)pctx.veneer_base, ps,
-                                 U_PROT_READ | U_PROT_WRITE,
+        if (pctx_ptr != NULL && pctx_buf->veneer_base != NULL) {
+            long vr = u_sys_mmap((long)(uintptr_t)pctx_buf->veneer_base, ps, U_PROT_READ | U_PROT_WRITE,
                                  U_MAP_PRIVATE | U_MAP_ANONYMOUS | U_MAP_FIXED, -1, 0);
-            if (!is_sys_err(vr)) {
-                svc_patch_ctx_init(&pctx, pctx.veneer_base, ps);
-            } else {
-                pctx_ptr = NULL;
-            }
+            if (!is_sys_err(vr)) svc_patch_ctx_init(pctx_buf, pctx_buf->veneer_base, ps);
+            else pctx_ptr = NULL;
         }
-        rc = map_segments_copyload(fd, segs, n_segs, ps, pctx_ptr, load_bias,
-                                   do_patch ? 1 : 0, g_interp_cache.svc_cache_buf);
+        rc = map_segments_copyload(fd, segs, n_segs, ps, pctx_ptr, load_bias, do_patch ? 1 : 0, sc->misc, NULL);
 #else
-        rc = map_segments_copyload(fd, segs, n_segs, ps);
+        rc = map_segments_copyload(fd, segs, n_segs, ps, NULL);
 #endif
     }
+#if defined(__aarch64__)
+    uint32_t patched_cnt = (pctx_ptr != NULL) ? pctx_buf->patched_count : 0U;
+#endif
     raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+    ulexec_release_scratch(sc);
     if (rc < 0) {
         raw_syscall(U_NR_munmap, (long)(uintptr_t)reserved_base, (long)reserve_len, 0, 0, 0, 0);
         return rc;
     }
 #if defined(__aarch64__)
-    if (pctx_ptr != NULL && pctx.patched_count > 0) {
-        g_state.fast_svc_active = 1;
-    } else if (veneer_base != NULL) {
-        raw_syscall(U_NR_munmap, (long)(uintptr_t)veneer_base, (long)ps, 0, 0, 0, 0);
-    }
+    if (patched_cnt > 0U) g_state.fast_svc_active = 1;
+    else if (veneer_base != NULL) raw_syscall(U_NR_munmap, (long)(uintptr_t)veneer_base, (long)ps, 0, 0, 0, 0);
 #endif
     img->load_bias = load_bias;
-    img->entry     = load_bias + g_interp_cache.e_entry;
+    img->entry     = load_bias + c_entry;
     img->map_start = (uintptr_t)reserved_base;
     img->map_end   = (uintptr_t)reserved_base + (size_t)reserve_len;
     return 0;
@@ -1725,12 +1823,18 @@ static int elf_load_guest_finish(int want_patch, int exe_is_go,
     out->exe_map_end   = exe_img->map_end;
 
     if (exe_img->has_interp) {
-        elf_image_t interp_img;
-        int         interp_patch = exe_is_go ? 0 : want_patch;
-        int         rc = elf_load_interp_cached(exe_img->interp_vpath, interp_patch, &interp_img);
+        _Static_assert(sizeof(elf_image_t) <= 8192U, "elf_image_t exceeds path_a+path_b");
+        ulexec_scratch_t *isc = ulexec_acquire_scratch();
+        if (isc == NULL) {
+            return -U_ENOMEM;
+        }
+        elf_image_t *interp_img = (elf_image_t *)(void *)isc->path_a;
+        int          interp_patch = exe_is_go ? 0 : want_patch;
+        int          rc = elf_load_interp_cached(exe_img->interp_vpath, interp_patch, interp_img);
         if (rc < 0) {
             ulexec_scratch_t *sc = ulexec_acquire_scratch();
             if (sc == NULL) {
+                ulexec_release_scratch(isc);
                 return -U_ENOMEM;
             }
             rc = vfs_resolve_at(U_AT_FDCWD, exe_img->interp_vpath,
@@ -1739,19 +1843,31 @@ static int elf_load_guest_finish(int want_patch, int exe_is_go,
                                 sc->path_b, sizeof(sc->path_b));
             if (rc < 0) {
                 ulexec_release_scratch(sc);
+                ulexec_release_scratch(isc);
                 return rc;
             }
-            rc = elf_load_one(sc->path_a, exe_img->interp_vpath, 0, interp_patch, NULL, &interp_img);
+            rc = elf_load_one(sc->path_a, exe_img->interp_vpath, 0, interp_patch, NULL, interp_img);
             ulexec_release_scratch(sc);
             if (rc < 0) {
+                if (exe_img->map_start < exe_img->map_end)
+                    raw_syscall(U_NR_munmap, (long)exe_img->map_start, (long)(exe_img->map_end - exe_img->map_start), 0, 0, 0, 0);
+                else {
+                    for (uint32_t i = 0; i < exe_img->et_exec_n; i++)
+                        raw_syscall(U_NR_munmap, (long)(uintptr_t)exe_img->et_exec_s[i], (long)(exe_img->et_exec_e[i] - exe_img->et_exec_s[i]), 0, 0, 0, 0);
+                    if (exe_img->et_exec_veneer != 0U)
+                        raw_syscall(U_NR_munmap, (long)exe_img->et_exec_veneer, (long)exe_img->et_exec_veneer_sz, 0, 0, 0, 0);
+                }
+                out->exe_map_start = 0; out->exe_map_end = 0;
+                ulexec_release_scratch(isc);
                 return rc;
             }
         }
 
-        out->interp_base      = interp_img.load_bias;
-        out->interp_map_start = interp_img.map_start;
-        out->interp_map_end   = interp_img.map_end;
-        out->entry            = interp_img.entry;
+        out->interp_base      = interp_img->load_bias;
+        out->interp_map_start = interp_img->map_start;
+        out->interp_map_end   = interp_img->map_end;
+        out->entry            = interp_img->entry;
+        ulexec_release_scratch(isc);
     } else {
         out->interp_base      = 0;
         out->interp_map_start = 0;
@@ -1768,15 +1884,20 @@ int elf_load_guest(const char *host_path, ulexec_elf_loaded_t *out) {
     }
     u_memset(out, 0, sizeof(*out));
 
-    int         want_patch = !(g_state.cfg.flags & ULEXEC_FLAG_NO_FAST_SVC);
-    int         exe_is_go = 0;
-    elf_image_t exe_img;
-    int         rc = elf_load_one(host_path, g_state.guest_exe_vpath,
-                                  1, want_patch, &exe_is_go, &exe_img);
-    if (rc < 0) {
-        return rc;
+    ulexec_scratch_t *img_sc = ulexec_acquire_scratch();
+    if (!img_sc) {
+        return -U_ENOMEM;
     }
-    return elf_load_guest_finish(want_patch, exe_is_go, &exe_img, out);
+    elf_image_t *exe_img = (elf_image_t *)(void *)img_sc->path_a;
+    int          want_patch = !(g_state.cfg.flags & ULEXEC_FLAG_NO_FAST_SVC);
+    int          exe_is_go = 0;
+    int          rc = elf_load_one(host_path, g_state.guest_exe_vpath,
+                                   1, want_patch, &exe_is_go, exe_img);
+    if (rc == 0) {
+        rc = elf_load_guest_finish(want_patch, exe_is_go, exe_img, out);
+    }
+    ulexec_release_scratch(img_sc);
+    return rc;
 }
 
 int elf_load_guest_fd(int exec_fd, ulexec_elf_loaded_t *out) {
@@ -1785,14 +1906,19 @@ int elf_load_guest_fd(int exec_fd, ulexec_elf_loaded_t *out) {
     }
     u_memset(out, 0, sizeof(*out));
 
-    int         want_patch = !(g_state.cfg.flags & ULEXEC_FLAG_NO_FAST_SVC);
-    int         exe_is_go = 0;
-    elf_image_t exe_img;
-    int         rc = elf_load_one_fd(exec_fd, 0, 1, want_patch, &exe_is_go, NULL, NULL, &exe_img);
-    if (rc < 0) {
-        return rc;
+    ulexec_scratch_t *img_sc = ulexec_acquire_scratch();
+    if (!img_sc) {
+        return -U_ENOMEM;
     }
-    return elf_load_guest_finish(want_patch, exe_is_go, &exe_img, out);
+    elf_image_t *exe_img = (elf_image_t *)(void *)img_sc->path_a;
+    int          want_patch = !(g_state.cfg.flags & ULEXEC_FLAG_NO_FAST_SVC);
+    int          exe_is_go = 0;
+    int          rc = elf_load_one_fd(exec_fd, 0, 1, want_patch, &exe_is_go, NULL, NULL, exe_img);
+    if (rc == 0) {
+        rc = elf_load_guest_finish(want_patch, exe_is_go, exe_img, out);
+    }
+    ulexec_release_scratch(img_sc);
+    return rc;
 }
 
 static void fill_random_16(uint8_t out[16], uint64_t seed_a, uint64_t seed_b) {
@@ -1809,7 +1935,26 @@ static void fill_random_16(uint8_t out[16], uint64_t seed_a, uint64_t seed_b) {
     }
 
     if (done < 16) {
-        /* Deterministic non-zero fallback when getrandom returns ENOSYS/error. */
+        long ufd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)"/dev/urandom",
+                               U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+        if (ufd >= 0) {
+            while (done < 16) {
+                long r = raw_syscall(U_NR_read, ufd, (long)(uintptr_t)(out + done),
+                                     (long)(16U - done), 0, 0, 0);
+                if (r > 0) {
+                    done += (size_t)r;
+                } else if (r == -U_EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            raw_syscall(U_NR_close, ufd, 0, 0, 0, 0, 0);
+        }
+    }
+
+    if (done < 16) {
+        /* Deterministic non-zero fallback when both getrandom and /dev/urandom fail. */
         uint64_t pid = (uint64_t)raw_syscall(U_NR_getpid, 0, 0, 0, 0, 0, 0);
         uint64_t s = seed_a ^ (seed_b << 13) ^ (pid * 0x9e3779b97f4a7c15ULL) ^ 0x554c4558a5a55a5aULL;
         for (size_t i = done; i < 16; i++) {

@@ -34,8 +34,9 @@
 #define SVC_CAND_BATCH       128U
 
 /* Persistent per-file svc #0 offset cache format (fits in 4 KB scratch). */
-#define SVC_CACHE_MAGIC      0x53564331U /* "SVC1" */
+#define SVC_CACHE_MAGIC      0x53564333U /* "SVC3" */
 #define SVC_CACHE_MAX_ENT    160U
+#define SVC_CACHE_MAX_SEGS   4U
 
 /* Bounded ELF64 parsing limits for dynamic libc/ld.so mmap inspection. */
 #define SVC_MAX_PHDRS        64U
@@ -129,30 +130,23 @@ typedef struct {
     uint16_t _pad;
 } svc_cache_ent_t;
 
+typedef struct { uint64_t vaddr, len, hash; } svc_cache_seg_t;
 typedef struct {
-    uint32_t magic;
-    uint32_t count;        /* 0..SVC_CACHE_MAX_ENT */
-    uint64_t st_dev;
-    uint64_t st_ino;
-    int64_t  st_size;
-    int64_t  st_mtime;
-    uint64_t st_mtime_nsec;
-    uint64_t load_off;     /* optional: first PF_X PT_LOAD p_offset */
-    uint64_t load_vaddr;   /* optional: first PF_X PT_LOAD p_vaddr */
-    uint64_t load_filesz;  /* optional: first PF_X PT_LOAD p_filesz */
+    uint32_t magic, count;
+    uint64_t st_dev, st_ino;
+    int64_t  st_size, st_mtime;
+    uint64_t st_mtime_nsec, load_off, load_vaddr, load_filesz;
+    uint32_t seg_count, _pad0;
+    svc_cache_seg_t segs[SVC_CACHE_MAX_SEGS];
+    uint64_t meta_mac;
 } svc_cache_hdr_t;
-
-typedef struct {
-    svc_cache_hdr_t hdr;
-    svc_cache_ent_t entries[SVC_CACHE_MAX_ENT];
-} svc_cache_file_t;
-
+typedef struct { svc_cache_hdr_t hdr; svc_cache_ent_t entries[SVC_CACHE_MAX_ENT]; } svc_cache_file_t;
 _Static_assert(sizeof(svc_elf64_ehdr_t) == 64U, "ELF64 ehdr size");
 _Static_assert(sizeof(svc_elf64_phdr_t) == 56U, "ELF64 phdr size");
 _Static_assert(sizeof(svc_elf64_shdr_t) == 64U, "ELF64 shdr size");
 _Static_assert(sizeof(svc_elf64_nhdr_t) == 12U, "ELF64 nhdr size");
 _Static_assert(sizeof(svc_cache_ent_t) == 8U, "svc_cache_ent_t size");
-_Static_assert(sizeof(svc_cache_hdr_t) == 72U, "svc_cache_hdr_t size");
+_Static_assert(sizeof(svc_cache_hdr_t) == 184U, "svc_cache_hdr_t size");
 _Static_assert(offsetof(svc_cache_file_t, entries) == sizeof(svc_cache_hdr_t),
                "svc_cache_file_t entries offset");
 _Static_assert(sizeof(svc_cache_file_t) <= 4096U, "svc_cache_file_t fits in 4 KB");
@@ -503,11 +497,11 @@ static int svc_filter_and_patch_batch(svc_patch_ctx_t *ctx,
         }
     }
 
-    /* Scan all direct PC-relative branches in [sec_base, sec_end) and reject
-     * any candidate whose (mov_idx, svc_idx] interval is a branch target. */
+    /* Scan direct PC-relative branches, LDR literal pools, and ADR targets in [sec_base, sec_end). */
     for (size_t j = 0; j < n_insns; j++) {
         uint32_t insn = code[j];
         int64_t  imm  = 0;
+        int      is_lit = 0;
 
         if ((insn & 0x7c000000U) == 0x14000000U) {
             imm = svc_sign_ext(insn, 26U);
@@ -517,12 +511,29 @@ static int svc_filter_and_patch_batch(svc_patch_ctx_t *ctx,
             imm = svc_sign_ext(insn >> 5, 19U);
         } else if ((insn & 0x7e000000U) == 0x36000000U) {
             imm = svc_sign_ext(insn >> 5, 14U);
+        } else if ((insn & 0x3b000000U) == 0x18000000U) {
+            imm = svc_sign_ext(insn >> 5, 19U);
+            is_lit = 1;
+        } else if ((insn & 0x9f000000U) == 0x10000000U) {
+            uint32_t imm21 = (((insn >> 5) & 0x7ffffU) << 2) | ((insn >> 29) & 3U);
+            int64_t ob = svc_sign_ext(imm21, 21U);
+            if ((ob & 3LL) != 0LL) continue;
+            imm = ob >> 2;
         } else {
             continue;
         }
 
         int64_t target = (int64_t)j + imm;
-        if (target > (int64_t)min_mov && target <= (int64_t)max_svc) {
+        if (is_lit) {
+            if (target + 3LL >= (int64_t)min_mov && target <= (int64_t)max_svc) {
+                for (size_t k = 0; k < n_cands; k++) {
+                    if (cands[k].svc_idx != 0U && target <= (int64_t)cands[k].svc_idx &&
+                        (int64_t)cands[k].svc_idx < target + 4LL) {
+                        cands[k].svc_idx = 0U;
+                    }
+                }
+            }
+        } else if (target > (int64_t)min_mov && target <= (int64_t)max_svc) {
             uint32_t t = (uint32_t)target;
             for (size_t k = 0; k < n_cands; k++) {
                 if (cands[k].svc_idx != 0U &&
@@ -666,6 +677,24 @@ void svc_patch_cache_init_record(void *record_buf_4k) {
     cf->hdr.count = 0U;
 }
 
+static uint64_t svc_fmix64(uint64_t k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL;
+    return k ^ (k >> 33);
+}
+static uint64_t svc_keyed_hash(uint64_t dom, const uint8_t *p, size_t len) {
+    uint64_t h = svc_fmix64(g_state.svc_cache_key[0] ^ dom ^ (uint64_t)len);
+    uint64_t k1 = g_state.svc_cache_key[1] | 1ULL;
+    for (size_t i = 0; i < len; i++) { h = (h ^ (uint64_t)p[i]) * 1099511628211ULL; h ^= (h >> 27) + k1; }
+    return svc_fmix64(h ^ (g_state.svc_cache_key[1] + (uint64_t)len));
+}
+static uint64_t svc_cache_compute_mac(const svc_cache_hdr_t *hdr, const svc_cache_ent_t *ents) {
+    uint64_t h = svc_keyed_hash(0x4d414333ULL, (const uint8_t *)hdr, offsetof(svc_cache_hdr_t, meta_mac));
+    if (hdr->count > 0U && ents != NULL)
+        h = svc_keyed_hash(h, (const uint8_t *)ents, (size_t)hdr->count * sizeof(svc_cache_ent_t));
+    return h;
+}
+
 int svc_patch_cache_load(int fd, void *buf_4k) {
     if (fd < 0 || buf_4k == NULL || g_state.cfg.shm_dir[0] != '/') {
         return 0;
@@ -715,25 +744,27 @@ int svc_patch_cache_load(int fd, void *buf_4k) {
     }
 
     const svc_cache_file_t *cf = (const svc_cache_file_t *)buf_4k;
-    if (cf->hdr.magic != SVC_CACHE_MAGIC || cf->hdr.count > SVC_CACHE_MAX_ENT) {
-        return 0;
-    }
-
-    size_t expected_sz = offsetof(svc_cache_file_t, entries) +
-                         (size_t)cf->hdr.count * sizeof(svc_cache_ent_t);
-    if (got != expected_sz) {
-        return 0;
-    }
-
-    if (cf->hdr.st_dev        != st.st_dev ||
-        cf->hdr.st_ino        != st.st_ino ||
-        cf->hdr.st_size       != st.st_size ||
-        cf->hdr.st_mtime      != st.st_mtime ||
-        cf->hdr.st_mtime_nsec != st.st_mtime_nsec) {
-        return 0;
-    }
-
+    if (cf->hdr.magic != SVC_CACHE_MAGIC || cf->hdr.count > SVC_CACHE_MAX_ENT ||
+        cf->hdr.seg_count > SVC_CACHE_MAX_SEGS) return 0;
+    size_t expected_sz = offsetof(svc_cache_file_t, entries) + (size_t)cf->hdr.count * sizeof(svc_cache_ent_t);
+    if (got != expected_sz) return 0;
+    if (cf->hdr.st_dev != st.st_dev || cf->hdr.st_ino != st.st_ino || cf->hdr.st_size != st.st_size ||
+        cf->hdr.st_mtime != st.st_mtime || cf->hdr.st_mtime_nsec != st.st_mtime_nsec) return 0;
+    if (svc_cache_compute_mac(&cf->hdr, cf->entries) != cf->hdr.meta_mac) return 0;
     return (cf->hdr.count > 0U) ? 1 : 2;
+}
+
+static int svc_verify_site_movz(uintptr_t map_base, uintptr_t svc_addr, uint32_t exp_nr) {
+    size_t max_d = (svc_addr - map_base) / 4U;
+    if (max_d > 6U) max_d = 6U;
+    for (size_t d = 1U; d <= max_d; d++) {
+        uint32_t prev = *(const uint32_t *)(svc_addr - d * 4U);
+        if (is_control_flow(prev)) return 0;
+        uint32_t dec_nr = 0U;
+        if (decode_movz_x8_imm16(prev, &dec_nr)) return (dec_nr == exp_nr) ? 1 : 0;
+        if (writes_reg8(prev)) return 0;
+    }
+    return 0;
 }
 
 int svc_patch_apply_cached(svc_patch_ctx_t *ctx, const void *buf_4k,
@@ -745,8 +776,19 @@ int svc_patch_apply_cached(svc_patch_ctx_t *ctx, const void *buf_4k,
     }
 
     const svc_cache_file_t *cf = (const svc_cache_file_t *)buf_4k;
-    if (cf->hdr.magic != SVC_CACHE_MAGIC || cf->hdr.count > SVC_CACHE_MAX_ENT) {
-        return -1;
+    if (cf->hdr.magic != SVC_CACHE_MAGIC || cf->hdr.count > SVC_CACHE_MAX_ENT ||
+        cf->hdr.seg_count > SVC_CACHE_MAX_SEGS ||
+        svc_cache_compute_mac(&cf->hdr, cf->entries) != cf->hdr.meta_mac) return -1;
+    if (cf->hdr.count > 0U) {
+        int matched = 0;
+        for (uint32_t s = 0U; s < cf->hdr.seg_count; s++) {
+            if (cf->hdr.segs[s].vaddr == map_vaddr && cf->hdr.segs[s].len == (uint64_t)map_len) {
+                if (svc_keyed_hash(map_vaddr, (const uint8_t *)map_base, map_len) != cf->hdr.segs[s].hash)
+                    return -1;
+                matched = 1; break;
+            }
+        }
+        if (!matched) return -1;
     }
 
     uint64_t map_vend = (map_vaddr <= UINT64_MAX - (uint64_t)map_len)
@@ -754,7 +796,7 @@ int svc_patch_apply_cached(svc_patch_ctx_t *ctx, const void *buf_4k,
                         : UINT64_MAX;
 
     /* Pass 1: verify every in-range whitelisted entry points at an intact svc #0
-     * before modifying any bytes, so a stale/corrupt cache leaves memory clean. */
+     * with matching preceding movz x8, #nr before modifying any bytes. */
     for (uint32_t i = 0; i < cf->hdr.count; i++) {
         uint64_t voff = (uint64_t)cf->entries[i].vaddr_off;
         uint32_t nr   = (uint32_t)cf->entries[i].nr;
@@ -763,7 +805,8 @@ int svc_patch_apply_cached(svc_patch_ctx_t *ctx, const void *buf_4k,
             continue;
         }
         uintptr_t svc_addr = map_base + (uintptr_t)(voff - map_vaddr);
-        if ((svc_addr & 3U) != 0U || *(const uint32_t *)svc_addr != SVC_INSN) {
+        if ((svc_addr & 3U) != 0U || *(const uint32_t *)svc_addr != SVC_INSN ||
+            !svc_verify_site_movz(map_base, svc_addr, nr)) {
             return -1;
         }
     }
@@ -793,42 +836,28 @@ int svc_patch_apply_cached(svc_patch_ctx_t *ctx, const void *buf_4k,
     return patched;
 }
 
-void svc_patch_cache_save(int fd, const void *record_buf_4k,
+void svc_patch_cache_save(int fd, void *record_buf_4k,
                           uint64_t load_off, uint64_t load_vaddr, uint64_t load_filesz) {
-    if (fd < 0 || record_buf_4k == NULL || g_state.cfg.shm_dir[0] != '/') {
-        return;
-    }
-
-    const svc_cache_file_t *src = (const svc_cache_file_t *)record_buf_4k;
+    if (fd < 0 || record_buf_4k == NULL) return;
+    svc_cache_file_t *src = (svc_cache_file_t *)record_buf_4k;
     svc_cache_hdr_t hdr;
     u_memcpy(&hdr, &src->hdr, sizeof(hdr));
-    if (hdr.magic != SVC_CACHE_MAGIC || hdr.count > SVC_CACHE_MAX_ENT) {
-        return;
-    }
-
+    if (hdr.magic != SVC_CACHE_MAGIC || hdr.count > SVC_CACHE_MAX_ENT ||
+        hdr.seg_count > SVC_CACHE_MAX_SEGS) return;
     struct u_stat st;
-    if (svc_is_sys_err(raw_syscall(U_NR_fstat, fd, (long)(uintptr_t)&st, 0, 0, 0, 0))) {
-        return;
+    int have_st = !svc_is_sys_err(raw_syscall(U_NR_fstat, fd, (long)(uintptr_t)&st, 0, 0, 0, 0)) && st.st_size >= 0;
+    if (have_st) {
+        hdr.st_dev = st.st_dev; hdr.st_ino = st.st_ino; hdr.st_size = st.st_size;
+        hdr.st_mtime = st.st_mtime; hdr.st_mtime_nsec = st.st_mtime_nsec;
     }
-    if (st.st_size < 0) {
-        return;
-    }
+    hdr.load_off = load_off; hdr.load_vaddr = load_vaddr; hdr.load_filesz = load_filesz;
+    hdr.meta_mac = svc_cache_compute_mac(&hdr, src->entries);
+    u_memcpy(&src->hdr, &hdr, sizeof(hdr));
+    if (!have_st || g_state.cfg.shm_dir[0] != '/') return;
 
-    char dst_path[256];
-    char tmp_path[256];
+    char dst_path[256]; char tmp_path[256];
     if (svc_cache_build_path(dst_path, sizeof(dst_path), st.st_ino, st.st_size) != 0 ||
-        svc_cache_build_tmp_path(tmp_path, sizeof(tmp_path)) != 0) {
-        return;
-    }
-
-    hdr.st_dev        = st.st_dev;
-    hdr.st_ino        = st.st_ino;
-    hdr.st_size       = st.st_size;
-    hdr.st_mtime      = st.st_mtime;
-    hdr.st_mtime_nsec = st.st_mtime_nsec;
-    hdr.load_off      = load_off;
-    hdr.load_vaddr    = load_vaddr;
-    hdr.load_filesz   = load_filesz;
+        svc_cache_build_tmp_path(tmp_path, sizeof(tmp_path)) != 0) return;
 
     long tfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)tmp_path,
                            U_O_WRONLY | U_O_CREAT | U_O_EXCL | U_O_CLOEXEC,
@@ -901,6 +930,13 @@ int svc_patch_elf_range_record(svc_patch_ctx_t *ctx, uintptr_t map_base,
     if (rec != NULL && rec->hdr.magic != SVC_CACHE_MAGIC) {
         rec = NULL;
     }
+    if (rec != NULL) {
+        if (rec->hdr.seg_count < SVC_CACHE_MAX_SEGS) {
+            svc_cache_seg_t *sg = &rec->hdr.segs[rec->hdr.seg_count++];
+            sg->vaddr = map_vaddr; sg->len = (uint64_t)map_len;
+            sg->hash = svc_keyed_hash(map_vaddr, (const uint8_t *)map_base, map_len);
+        } else { rec->hdr.magic = 0U; rec = NULL; }
+    }
 
     uint32_t nranges = ctx->n_ranges;
     if (nranges > SVC_MAX_EXEC_RANGES) {
@@ -911,7 +947,13 @@ int svc_patch_elf_range_record(svc_patch_ctx_t *ctx, uintptr_t map_base,
                         ? (map_vaddr + (uint64_t)map_len)
                         : UINT64_MAX;
 
-    svc_cand_t cands[SVC_CAND_BATCH];
+    _Static_assert(sizeof(svc_cand_t) * SVC_CAND_BATCH <= 4096U,
+                   "svc_cand_t batch must fit in scratch path_a");
+    ulexec_scratch_t *csc = ulexec_acquire_scratch();
+    if (!csc) {
+        return 0;
+    }
+    svc_cand_t *cands = (svc_cand_t *)(void *)csc->path_a;
     int total_patched = 0;
 
     for (uint32_t r = 0; r < nranges; r++) {
@@ -1003,12 +1045,23 @@ int svc_patch_elf_range_record(svc_patch_ctx_t *ctx, uintptr_t map_base,
         }
     }
 
+    ulexec_release_scratch(csc);
     return total_patched;
 }
 
 int svc_patch_elf_range(svc_patch_ctx_t *ctx, uintptr_t map_base,
                         size_t map_len, uint64_t map_vaddr) {
     return svc_patch_elf_range_record(ctx, map_base, map_len, map_vaddr, NULL);
+}
+
+void svc_patch_revert_sites(svc_patch_ctx_t *ctx) {
+    if (ctx == NULL || ctx->veneer_base == NULL) return;
+    for (size_t off = 8U; off + SVC_VENEER_SIZE <= ctx->veneer_used; off += SVC_VENEER_SIZE) {
+        uintptr_t svc_addr = 0U;
+        if (svc_decode_veneer_site(ctx->veneer_base, off, &svc_addr)) {
+            *(uint32_t *)svc_addr = SVC_INSN;
+        }
+    }
 }
 
 int svc_patch_ctx_finalize(svc_patch_ctx_t *ctx) {
@@ -1029,13 +1082,7 @@ int svc_patch_ctx_finalize(svc_patch_ctx_t *ctx) {
                           (long)ctx->veneer_size,
                           U_PROT_READ | U_PROT_EXEC, 0, 0, 0);
     if (svc_is_sys_err(mr)) {
-        /* Revert every patched svc #0 site by decoding b (svc_addr + 4) at veneer + 20. */
-        for (size_t off = 8U; off + SVC_VENEER_SIZE <= ctx->veneer_used; off += SVC_VENEER_SIZE) {
-            uintptr_t svc_addr = 0U;
-            if (svc_decode_veneer_site(ctx->veneer_base, off, &svc_addr)) {
-                *(uint32_t *)svc_addr = SVC_INSN;
-            }
-        }
+        svc_patch_revert_sites(ctx);
         raw_syscall(U_NR_munmap, (long)(uintptr_t)ctx->veneer_base,
                     (long)ctx->veneer_size, 0, 0, 0, 0);
         ctx->veneer_base   = NULL;
@@ -1289,21 +1336,27 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
         return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
     }
 
-    /* Resolve host path of fd without acquiring a scratch slot. */
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (sc == NULL) {
+        return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
+    }
+
+    /* Resolve host path of fd inside sc->path_a to keep stack frame tiny. */
     char fdlink[32];
     u_memcpy(fdlink, "/proc/self/fd/", 14U);
     u_fmt_uint((uint32_t)fd, fdlink + 14U, sizeof(fdlink) - 14U);
 
-    char fpath[256];
+    char *fpath = sc->path_a;
     long rlen = raw_syscall(U_NR_readlinkat, U_AT_FDCWD,
                             (long)(uintptr_t)fdlink,
                             (long)(uintptr_t)fpath,
-                            (long)(sizeof(fpath) - 1U), 0, 0);
+                            255L, 0, 0);
     if (rlen <= 0) {
+        ulexec_release_scratch(sc);
         return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
     }
-    if ((size_t)rlen >= sizeof(fpath)) {
-        rlen = (long)(sizeof(fpath) - 1U);
+    if ((size_t)rlen >= 256U) {
+        rlen = 255L;
     }
     fpath[rlen] = '\0';
 
@@ -1318,15 +1371,19 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
     if (u_strncmp(base, "libc.so", 7U) != 0 &&
         u_strncmp(base, "libc-", 5U) != 0 &&
         u_strncmp(base, "ld-", 3U) != 0) {
+        ulexec_release_scratch(sc);
         return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
     }
 
-    ulexec_scratch_t *sc = ulexec_acquire_scratch();
-    if (sc == NULL) {
+    ulexec_scratch_t *sc2 = ulexec_acquire_scratch();
+    if (sc2 == NULL) {
+        ulexec_release_scratch(sc);
         return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
     }
-
-    svc_patch_ctx_t pctx;
+    _Static_assert(sizeof(svc_patch_ctx_t) <= 4096U, "svc_patch_ctx_t fits in sc2->path_a");
+    _Static_assert(sizeof(svc_exec_range_t) * SVC_MAX_EXEC_RANGES <= 4096U, "ranges fit in sc2->path_b");
+    svc_patch_ctx_t  *pctx   = (svc_patch_ctx_t *)(void *)sc2->path_a;
+    svc_exec_range_t *ranges = (svc_exec_range_t *)(void *)sc2->path_b;
 
     /* Fast-path: check persistent per-file offset cache in sc->path_c. */
     int chit = svc_patch_cache_load(fd, sc->path_c);
@@ -1384,6 +1441,7 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
                         long mr = raw_syscall(U_NR_mmap, addr, (long)len,
                                               U_PROT_READ | U_PROT_WRITE, flags, fd, (long)off);
                         if (svc_is_sys_err(mr)) {
+                            ulexec_release_scratch(sc2);
                             ulexec_release_scratch(sc);
                             return mr;
                         }
@@ -1392,31 +1450,31 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
                         uintptr_t target_end = (map_base <= UINTPTR_MAX - len)
                                                ? (map_base + len) : UINTPTR_MAX;
 
-                        u_memset(&pctx, 0, sizeof(pctx));
+                        u_memset(pctx, 0, sizeof(*pctx));
 
                         int applied = 0;
                         void *veneer = svc_alloc_nearby_veneer(map_base, target_end, ps);
                         if (veneer != NULL) {
-                            svc_patch_ctx_init(&pctx, veneer, ps);
-                            applied = svc_patch_apply_cached(&pctx, sc->path_c,
+                            svc_patch_ctx_init(pctx, veneer, ps);
+                            applied = svc_patch_apply_cached(pctx, sc->path_c,
                                                              map_base, patch_len, map_vaddr);
                             if (applied < 0) {
-                                raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx.veneer_base,
-                                            (long)pctx.veneer_size, 0, 0, 0, 0);
-                                pctx.veneer_base   = NULL;
-                                pctx.veneer_size   = 0U;
-                                pctx.veneer_used   = 0U;
-                                pctx.patched_count = 0U;
+                                raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx->veneer_base,
+                                            (long)pctx->veneer_size, 0, 0, 0, 0);
+                                pctx->veneer_base   = NULL;
+                                pctx->veneer_size   = 0U;
+                                pctx->veneer_used   = 0U;
+                                pctx->patched_count = 0U;
                             } else {
-                                (void)svc_patch_ctx_finalize(&pctx);
+                                (void)svc_patch_ctx_finalize(pctx);
                             }
                         }
 
                         /* For execute-only (--x) mmaps, flush while still RW so
                          * dc cvau / ic ivau never fault on missing PROT_READ. */
                         if ((prot & U_PROT_READ) == 0) {
-                            if (pctx.patched_count > 0U) {
-                                svc_sync_patched_sites(&pctx);
+                            if (pctx->patched_count > 0U) {
+                                svc_sync_patched_sites(pctx);
                             } else if (applied > 0) {
                                 svc_sync_icache((void *)map_base, patch_len);
                             }
@@ -1425,21 +1483,23 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
                         long mpr = raw_syscall(U_NR_mprotect, (long)map_base, (long)len,
                                                prot, 0, 0, 0);
                         if (svc_is_sys_err(mpr)) {
-                            if (pctx.veneer_base != NULL) {
-                                raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx.veneer_base,
-                                            (long)pctx.veneer_size, 0, 0, 0, 0);
+                            if (pctx->veneer_base != NULL) {
+                                svc_patch_revert_sites(pctx);
+                                raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx->veneer_base,
+                                            (long)pctx->veneer_size, 0, 0, 0, 0);
                             }
                             if ((flags & U_MAP_FIXED) == 0) {
                                 raw_syscall(U_NR_munmap, (long)map_base, (long)len, 0, 0, 0, 0);
                             }
+                            ulexec_release_scratch(sc2);
                             ulexec_release_scratch(sc);
                             return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags,
                                                fd, (long)off);
                         }
 
-                        if (pctx.patched_count > 0U) {
+                        if (pctx->patched_count > 0U) {
                             if ((prot & U_PROT_READ) != 0) {
-                                svc_sync_patched_sites(&pctx);
+                                svc_sync_patched_sites(pctx);
                             }
                             u_atomic_add32_acqrel(&s_dyn_veneers, 1U);
                             g_state.fast_svc_active = 1;
@@ -1448,6 +1508,7 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
                             svc_sync_icache((void *)map_base, patch_len);
                         }
 
+                        ulexec_release_scratch(sc2);
                         ulexec_release_scratch(sc);
                         return (long)map_base;
                     }
@@ -1570,7 +1631,6 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
     }
 
     /* Scan bounded section headers in 64-entry chunks inside sc->path_b. */
-    svc_exec_range_t ranges[SVC_MAX_EXEC_RANGES];
     uint32_t         n_ranges = 0U;
     uint64_t         map_vend = (map_vaddr <= UINT64_MAX - (uint64_t)patch_len)
                                 ? (map_vaddr + (uint64_t)patch_len)
@@ -1634,6 +1694,7 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
     long mr = raw_syscall(U_NR_mmap, addr, (long)len,
                           U_PROT_READ | U_PROT_WRITE, flags, fd, (long)off);
     if (svc_is_sys_err(mr)) {
+        ulexec_release_scratch(sc2);
         ulexec_release_scratch(sc);
         return mr;
     }
@@ -1641,29 +1702,29 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
     uintptr_t map_base   = (uintptr_t)mr;
     uintptr_t target_end = (map_base <= UINTPTR_MAX - len) ? (map_base + len) : UINTPTR_MAX;
 
-    u_memset(&pctx, 0, sizeof(pctx));
+    u_memset(pctx, 0, sizeof(*pctx));
 
     int patched_any = 0;
     int scanned_ok  = 0;
     void *veneer = svc_alloc_nearby_veneer(map_base, target_end, ps);
     if (veneer != NULL) {
-        svc_patch_ctx_init(&pctx, veneer, ps);
+        svc_patch_ctx_init(pctx, veneer, ps);
         for (uint32_t r = 0; r < n_ranges; r++) {
-            pctx.ranges[r].vaddr_start = ranges[r].vaddr_start;
-            pctx.ranges[r].vaddr_end   = ranges[r].vaddr_end;
+            pctx->ranges[r].vaddr_start = ranges[r].vaddr_start;
+            pctx->ranges[r].vaddr_end   = ranges[r].vaddr_end;
         }
-        pctx.n_ranges = n_ranges;
+        pctx->n_ranges = n_ranges;
 
-        patched_any = svc_patch_elf_range_record(&pctx, map_base, patch_len, map_vaddr, rec_buf);
+        patched_any = svc_patch_elf_range_record(pctx, map_base, patch_len, map_vaddr, rec_buf);
         scanned_ok  = 1;
-        (void)svc_patch_ctx_finalize(&pctx);
+        (void)svc_patch_ctx_finalize(pctx);
     }
 
     /* For execute-only (--x) mmaps, flush while still RW so dc cvau / ic ivau
      * never fault on missing PROT_READ. */
     if ((prot & U_PROT_READ) == 0) {
-        if (pctx.patched_count > 0U) {
-            svc_sync_patched_sites(&pctx);
+        if (pctx->patched_count > 0U) {
+            svc_sync_patched_sites(pctx);
         } else if (patched_any > 0) {
             for (uint32_t r = 0; r < n_ranges; r++) {
                 uintptr_t sb = map_base + (uintptr_t)(ranges[r].vaddr_start - map_vaddr);
@@ -1677,20 +1738,22 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
     if (svc_is_sys_err(mpr)) {
         /* Fallback when host denies RW->RX (e.g. SELinux execmod): discard COW
          * changes and map cleanly with the original caller prot. */
-        if (pctx.veneer_base != NULL) {
-            raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx.veneer_base,
-                        (long)pctx.veneer_size, 0, 0, 0, 0);
+        if (pctx->veneer_base != NULL) {
+            svc_patch_revert_sites(pctx);
+            raw_syscall(U_NR_munmap, (long)(uintptr_t)pctx->veneer_base,
+                        (long)pctx->veneer_size, 0, 0, 0, 0);
         }
         if ((flags & U_MAP_FIXED) == 0) {
             raw_syscall(U_NR_munmap, (long)map_base, (long)len, 0, 0, 0, 0);
         }
+        ulexec_release_scratch(sc2);
         ulexec_release_scratch(sc);
         return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
     }
 
-    if (pctx.patched_count > 0U) {
+    if (pctx->patched_count > 0U) {
         if ((prot & U_PROT_READ) != 0) {
-            svc_sync_patched_sites(&pctx);
+            svc_sync_patched_sites(pctx);
         }
         u_atomic_add32_acqrel(&s_dyn_veneers, 1U);
         g_state.fast_svc_active = 1;
@@ -1707,10 +1770,12 @@ long svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, u
         svc_patch_cache_save(fd, rec_buf, matched_off, matched_vaddr_lo, matched_filesz);
     }
 
+    ulexec_release_scratch(sc2);
     ulexec_release_scratch(sc);
     return (long)map_base;
 
 passthrough:
+    ulexec_release_scratch(sc2);
     ulexec_release_scratch(sc);
     return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
 }

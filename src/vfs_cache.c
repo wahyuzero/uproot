@@ -87,10 +87,20 @@ typedef struct {
     vc_opq_entry_t    ways[VC_OPQ_WAYS];
 } vc_opq_bucket_t;
 
+#define VFS_GEN_SHM_MAGIC 0x56465347U /* "VFSG" */
+typedef struct __attribute__((aligned(64))) {
+    uint32_t          magic;
+    uint32_t          _pad;
+    volatile uint32_t prefix_gen;
+    volatile uint32_t opq_gen;
+} vfs_gen_shm_t;
+
 /* Pure .bss state (zero startup syscalls, zero ELF file bloat). */
 static vfs_cache_meta_t  g_meta;
 static volatile uint32_t g_prefix_gen;
 static volatile uint32_t g_opq_gen;
+static vfs_gen_shm_t    *g_vfs_gen_shm;
+static size_t            g_vfs_gen_shm_sz;
 static volatile uint32_t g_cwd_gen;
 static volatile uint32_t g_openat2_probe_lock;
 static volatile uint32_t g_root_fd_lock;
@@ -302,15 +312,84 @@ int vfs_cache_find_mount(const char *vpath, size_t vlen, size_t *out_dst_len) {
     return best_idx;
 }
 
+void vfs_cache_init_gen_shm(void) {
+    if (__atomic_load_n(&g_vfs_gen_shm, __ATOMIC_ACQUIRE) != NULL) {
+        return;
+    }
+    if (g_state.cfg.shm_dir[0] != '/') {
+        return;
+    }
+    vfs_gen_shm_t *mapped = NULL;
+    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)g_state.cfg.shm_dir, 0700, 0, 0, 0);
+    size_t slen = vc_trim_len(g_state.cfg.shm_dir);
+    char path[ULEXEC_MAX_PATH];
+    if (slen + 14U < sizeof(path)) {
+        u_memcpy(path, g_state.cfg.shm_dir, slen);
+        u_memcpy(path + slen, "/.vfs_gen.bin", 14U);
+        long fd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)path,
+                              U_O_RDWR | U_O_CREAT | U_O_NOFOLLOW | U_O_CLOEXEC, 0600, 0, 0);
+        if (fd >= 0) {
+            long fl;
+            do { fl = raw_syscall(U_NR_flock, fd, U_LOCK_EX, 0, 0, 0, 0); } while (fl == -U_EINTR);
+            size_t pg = g_state.page_size ? g_state.page_size : 4096U;
+            struct u_stat fst;
+            int ok = (raw_syscall(U_NR_fstat, fd, (long)(uintptr_t)&fst, 0, 0, 0, 0) == 0);
+            if (ok && (uint64_t)fst.st_size < (uint64_t)pg) {
+                ok = (raw_syscall(U_NR_ftruncate, fd, (long)pg, 0, 0, 0, 0) == 0 &&
+                      raw_syscall(U_NR_fstat, fd, (long)(uintptr_t)&fst, 0, 0, 0, 0) == 0 &&
+                      (uint64_t)fst.st_size >= (uint64_t)pg);
+            }
+            if (ok) {
+                long map = u_sys_mmap(0, pg, U_PROT_READ | U_PROT_WRITE, U_MAP_SHARED, fd, 0ULL);
+                if ((uintptr_t)map < (uintptr_t)(-4095L)) {
+                    vfs_gen_shm_t *s = (vfs_gen_shm_t *)(uintptr_t)map;
+                    if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) != VFS_GEN_SHM_MAGIC) {
+                        s->prefix_gen = 1U;
+                        s->opq_gen    = 1U;
+                        __atomic_store_n(&s->magic, VFS_GEN_SHM_MAGIC, __ATOMIC_RELEASE);
+                    }
+                    g_vfs_gen_shm_sz = pg;
+                    mapped = s;
+                }
+            }
+            raw_syscall(U_NR_flock, fd, U_LOCK_UN, 0, 0, 0, 0);
+            raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+        }
+    }
+    if (mapped) {
+        __atomic_store_n(&g_vfs_gen_shm, mapped, __ATOMIC_RELEASE);
+    }
+}
+
+int vfs_cache_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
+    if (!out || cap <= 0) return 0;
+    vfs_gen_shm_t *s = __atomic_load_n(&g_vfs_gen_shm, __ATOMIC_ACQUIRE);
+    if (s && g_vfs_gen_shm_sz > 0U) {
+        out[0].start = (uintptr_t)s;
+        out[0].end   = (uintptr_t)s + g_vfs_gen_shm_sz;
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t vfs_cache_prefix_gen(void) {
-    return u_atomic_load32_acq(&g_prefix_gen) + 1U;
+    vfs_gen_shm_t *s = __atomic_load_n(&g_vfs_gen_shm, __ATOMIC_ACQUIRE);
+    uint32_t g = s ? u_atomic_load32_acq(&s->prefix_gen) : u_atomic_load32_acq(&g_prefix_gen);
+    return g + 1U;
 }
 
 uint32_t vfs_cache_opq_gen(void) {
-    return u_atomic_load32_acq(&g_opq_gen) + 1U;
+    vfs_gen_shm_t *s = __atomic_load_n(&g_vfs_gen_shm, __ATOMIC_ACQUIRE);
+    uint32_t g = s ? u_atomic_load32_acq(&s->opq_gen) : u_atomic_load32_acq(&g_opq_gen);
+    return g + 1U;
 }
 
 void vfs_cache_invalidate_paths(int inv_opq, int inv_cwd) {
+    vfs_gen_shm_t *s = __atomic_load_n(&g_vfs_gen_shm, __ATOMIC_ACQUIRE);
+    if (s) {
+        u_atomic_add32_acqrel(&s->prefix_gen, 1U);
+        if (inv_opq) u_atomic_add32_acqrel(&s->opq_gen, 1U);
+    }
     u_atomic_add32_acqrel(&g_prefix_gen, 1U);
     if (inv_opq) {
         u_atomic_add32_acqrel(&g_opq_gen, 1U);
@@ -663,9 +742,8 @@ static int vc_open_protected_dirfd(
     int               *fd_ptr,
     volatile uint32_t *lock_ptr
 ) {
-    int st = *state_ptr;
+    int st = u_atomic_load_acq(state_ptr);
     if (st == 1) {
-        vc_mem_barrier();
         return *fd_ptr;
     }
     if (st < 0 || !g_state.sigsys_ready) {
@@ -677,7 +755,7 @@ static int vc_open_protected_dirfd(
     if (u_atomic_cas32(lock_ptr, 0U, 1U) != 0U) {
         return -1;
     }
-    if (*state_ptr == 0) {
+    if (u_atomic_load_acq(state_ptr) == 0) {
         long tfd = raw_syscall(U_NR_openat, U_AT_FDCWD,
                                (long)(uintptr_t)dir_path,
                                (long)(U_O_PATH | U_O_DIRECTORY | U_O_CLOEXEC),
@@ -707,7 +785,7 @@ static int vc_open_protected_dirfd(
             u_atomic_store_rel(state_ptr, -1);
         }
     }
-    int res = (*state_ptr == 1) ? *fd_ptr : -1;
+    int res = (u_atomic_load_acq(state_ptr) == 1) ? *fd_ptr : -1;
     u_atomic_store32_rel(lock_ptr, 0U);
     return res;
 }
@@ -881,10 +959,9 @@ int vfs_cache_is_internal_fd(int fd) {
     if (fd < 0) {
         return 0;
     }
-    int rst = g_state.root_dir_state;
-    int ust = g_state.upper_dir_state;
-    int ost = g_state.openat2_state;
-    vc_mem_barrier();
+    int rst = u_atomic_load_acq(&g_state.root_dir_state);
+    int ust = u_atomic_load_acq(&g_state.upper_dir_state);
+    int ost = u_atomic_load_acq(&g_state.openat2_state);
     if (rst == 1 && fd == g_state.root_dir_fd) {
         return 1;
     }
@@ -899,7 +976,7 @@ int vfs_cache_is_internal_fd(int fd) {
         nlow = ULEXEC_MAX_OVL_LOWERS;
     }
     for (uint32_t i = 1U; i < nlow; i++) {
-        if (g_state.ovl_lower_fd_state[i] == 1 && fd == g_state.ovl_lower_fds[i]) {
+        if (u_atomic_load_acq(&g_state.ovl_lower_fd_state[i]) == 1 && fd == g_state.ovl_lower_fds[i]) {
             return 1;
         }
     }
@@ -918,10 +995,9 @@ int vfs_cache_collect_internal_fds(
     int cands[3 + ULEXEC_MAX_OVL_LOWERS];
     int nc = 0;
 
-    int rst = g_state.root_dir_state;
-    int ust = g_state.upper_dir_state;
-    int ost = g_state.openat2_state;
-    vc_mem_barrier();
+    int rst = u_atomic_load_acq(&g_state.root_dir_state);
+    int ust = u_atomic_load_acq(&g_state.upper_dir_state);
+    int ost = u_atomic_load_acq(&g_state.openat2_state);
 
     if (rst == 1 && g_state.root_dir_fd >= 0) {
         cands[nc++] = g_state.root_dir_fd;
@@ -937,7 +1013,7 @@ int vfs_cache_collect_internal_fds(
         nlow = ULEXEC_MAX_OVL_LOWERS;
     }
     for (uint32_t i = 1U; i < nlow; i++) {
-        if (g_state.ovl_lower_fd_state[i] == 1 && g_state.ovl_lower_fds[i] >= 0) {
+        if (u_atomic_load_acq(&g_state.ovl_lower_fd_state[i]) == 1 && g_state.ovl_lower_fds[i] >= 0) {
             cands[nc++] = g_state.ovl_lower_fds[i];
         }
     }
@@ -969,33 +1045,48 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
     /* Mandatory safety gate: only probe/run after sigsys_handler is installed
      * (so Zygote seccomp SIGSYS traps on syscall 437 convert to -ENOSYS). */
     vmnt_sync_pivot_root();
-    if (!g_state.sigsys_ready || g_state.openat2_state < 0 || vfs_overlay_active() ||
+    if (!g_state.sigsys_ready || u_atomic_load_acq(&g_state.openat2_state) < 0 || vfs_overlay_active() ||
         g_state.virt_chroot_active || vmnt_has_mounts()) {
         return 0L;
     }
-    if (!g_meta.ready || !path || path[0] == '\0') {
+    if (!g_meta.ready || !path) {
         return 0L;
     }
     if ((oflags & U_O_TMPFILE) == U_O_TMPFILE) {
         return 0L;
     }
-    if (path[0] != '/' && dirfd != U_AT_FDCWD) {
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) {
         return 0L;
     }
+    long ret = 0L;
+    char *safe_path = sc->path_a;
+    long plen = u_safe_copy_cstr(safe_path, VC_VPATH_CAP, (uintptr_t)path);
+    if (plen <= 0) {
+        if (plen == -U_EFAULT && out_handled) {
+            *out_handled = 1;
+            ret = -U_EFAULT;
+        }
+        goto out;
+    }
+    path = safe_path;
+    if (path[0] != '/' && dirfd != U_AT_FDCWD) {
+        goto out;
+    }
 
-    char   vpath[VC_VPATH_CAP];
+    char  *vpath = sc->path_b;
     size_t vlen = 0U;
     if (path[0] == '/') {
         vpath[0] = '/';
         vpath[1] = '\0';
         vlen     = 1U;
     } else {
-        if (vfs_cache_get_cwd(vpath, sizeof(vpath) - 2U, 0) != 1) {
-            return 0L;
+        if (vfs_cache_get_cwd(vpath, VC_VPATH_CAP - 2U, 0) != 1) {
+            goto out;
         }
         vlen = vc_trim_len(vpath);
         if (vlen == 0U || vpath[0] != '/') {
-            return 0L;
+            goto out;
         }
         vpath[vlen] = '\0';
     }
@@ -1017,15 +1108,15 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
             continue;
         }
         if (clen == 2U && cs[0] == '.' && cs[1] == '.') {
-            return 0L;
+            goto out;
         }
         if (clen >= 9U && cs[0] == '.' && cs[1] == 'u' &&
             u_memcmp(cs, ".uphl_", 6U) == 0) {
-            return 0L;
+            goto out;
         }
         size_t need = (vlen == 1U) ? (1U + clen) : (vlen + 1U + clen);
-        if (need + 2U > sizeof(vpath)) {
-            return 0L;
+        if (need + 2U > VC_VPATH_CAP) {
+            goto out;
         }
         if (vlen > 1U) {
             vpath[vlen++] = '/';
@@ -1037,12 +1128,12 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
     int trailing_slash = (p > path && p[-1] == '/') ? 1 : 0;
 
     if (vc_is_proc_or_dev(vpath, vlen)) {
-        return 0L;
+        goto out;
     }
     if ((g_state.cfg.flags & ULEXEC_FLAG_VPROC) &&
         vlen >= 14U && u_memcmp(vpath, "/sys/fs/cgroup", 14U) == 0 &&
         (vlen == 14U || vpath[14] == '/')) {
-        return 0L;
+        goto out;
     }
     if (g_state.gpu_enabled != 0U) {
         if ((vlen >= 10U && u_memcmp(vpath, "/etc/glvnd", 10U) == 0) ||
@@ -1058,24 +1149,24 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
               (vlen >= 18U && u_memcmp(vpath, "/usr/lib/libGLESv2", 18U) == 0) ||
               (u_memcmp(vpath, "/lib/libEGL", 11U) == 0) ||
               (vlen >= 14U && u_memcmp(vpath, "/lib/libGLESv2", 14U) == 0)))) {
-            return 0L;
+            goto out;
         }
     }
     if (vfs_cache_find_mount(vpath, vlen, NULL) >= 0) {
-        return 0L;
+        goto out;
     }
 
     int is_write = (((oflags & 3) != U_O_RDONLY) ||
                     (oflags & (U_O_CREAT | U_O_TRUNC | U_O_APPEND))) ? 1 : 0;
     if (is_write && g_meta.rootfs_in_internal_dir) {
-        return 0L;
+        goto out;
     }
 
-    if (g_state.openat2_state == 0) {
+    if (u_atomic_load_acq(&g_state.openat2_state) == 0) {
         if (u_atomic_cas32(&g_openat2_probe_lock, 0U, 1U) != 0U) {
-            return 0L;
+            goto out;
         }
-        if (g_state.openat2_state == 0) {
+        if (u_atomic_load_acq(&g_state.openat2_state) == 0) {
             u_open_how_t probe;
             u_memset(&probe, 0, sizeof(probe));
             probe.flags   = (uint64_t)(U_O_RDONLY | U_O_CLOEXEC);
@@ -1087,7 +1178,7 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
                 if (rfd >= 0) {
                     g_state.openat2_root_fd = rfd;
                     u_atomic_store_rel(&g_state.openat2_state, 1);
-                } else if (g_state.root_dir_state < 0 ||
+                } else if (u_atomic_load_acq(&g_state.root_dir_state) < 0 ||
                            g_state.cfg.rootfs[0] != '/' ||
                            u_strlen(g_state.cfg.rootfs) <= 1U) {
                     u_atomic_store_rel(&g_state.openat2_state, -1);
@@ -1099,8 +1190,8 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
         u_atomic_store32_rel(&g_openat2_probe_lock, 0U);
     }
 
-    if (g_state.openat2_state != 1) {
-        return 0L;
+    if (u_atomic_load_acq(&g_state.openat2_state) != 1) {
+        goto out;
     }
     vc_mem_barrier();
 
@@ -1121,20 +1212,24 @@ long vfs_cache_try_openat2(int dirfd, const char *path, int oflags, long mode, i
     how.mode    = (oflags & U_O_CREAT) ? (uint64_t)(mode & 07777L) : 0ULL;
     how.resolve = VC_RESOLVE_IN_ROOT | VC_RESOLVE_NO_SYMLINKS | VC_RESOLVE_NO_MAGICLINKS;
 
-    long ret = raw_syscall(U_NR_openat2, (long)g_state.openat2_root_fd,
-                           (long)(uintptr_t)rel_path,
-                           (long)(uintptr_t)&how, (long)sizeof(how), 0, 0);
+    ret = uaccess_raw_syscall_blocking(U_NR_openat2, (long)g_state.openat2_root_fd,
+                                       (long)(uintptr_t)rel_path,
+                                       (long)(uintptr_t)&how, (long)sizeof(how), 0, 0);
     if (ret == -U_ENOSYS || ret == -U_EPERM) {
         u_atomic_store_rel(&g_state.openat2_state, -1);
-        return 0L;
+        ret = 0L;
+        goto out;
     }
     if (ret == -U_ELOOP || ret == -VC_U_EOPNOTSUPP ||
         ret == -U_EINVAL || ret == -U_EXDEV) {
-        return 0L;
+        ret = 0L;
+        goto out;
     }
 
     if (out_handled) {
         *out_handled = 1;
     }
+out:
+    ulexec_release_scratch(sc);
     return ret;
 }

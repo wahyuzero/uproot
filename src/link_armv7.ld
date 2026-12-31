@@ -24,6 +24,7 @@ PHDRS {
 
 SECTIONS {
     . = 0x6e000000;
+    __uproot_img_start = .;
     .text : ALIGN(0x10000) {
         *(.text._start)
         *(.text .text.*)
@@ -41,11 +42,14 @@ SECTIONS {
     .bss : ALIGN(0x10000) {
         *(.bss .bss.* COMMON)
     } :data
+    __uproot_img_end = ALIGN(0x10000);
 
     . = 0x6f000000;
+    __uproot_tramp_start = .;
     .trampoline : ALIGN(0x10000) {
         KEEP(*(.trampoline))
     } :tramp
+    __uproot_tramp_end = ALIGN(0x10000);
 
     /DISCARD/ : {
         *(.comment)

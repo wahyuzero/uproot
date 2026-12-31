@@ -20,7 +20,7 @@ endif
 
 ARCH    ?= $(HOST_ARCH)
 TARGET  := ../uproot
-C_SRCS  := util.c elf_loader.c vfs_cache.c vfs.c vmount.c vproc.c vdrm.c vshm.c vnet.c seccomp_bpf.c seccomp_chain.c sigsys.c ovl_diff.c main.c
+C_SRCS  := util.c elf_loader.c vfs_cache.c vfs.c vfs_inotify.c ovl_engine.c vmount.c vmount_pivot.c vproc.c vproc_cg_fds.c vproc_net.c vdrm.c vdrm_kgsl.c vshm.c vshm_sem.c vnet.c seccomp_bpf.c seccomp_chain.c uaccess.c sigsys.c vown_move.c ovl_diff.c main.c main_env.c
 
 ifeq ($(ARCH),aarch64)
     START_SRC   := start.S
@@ -77,6 +77,16 @@ all: $(TARGET)
 
 %.o: %.c ulexec.h
 	$(CC) $(CFLAGS) -c $< -o $@
+
+vfs.o vfs_inotify.o ovl_diff.o ovl_engine.o: vfs_internal.h
+ovl_engine.o vmount.o vmount_pivot.o: ovl_engine.h
+vproc.o vproc_cg_fds.o vproc_net.o: vproc_internal.h
+vdrm.o vdrm_kgsl.o vproc.o: vdrm_internal.h
+vdrm_kgsl.o: vproc_internal.h
+vshm.o vshm_sem.o: vshm_internal.h
+main.o main_env.o: main_internal.h
+sigsys.o vown_move.o: vown_internal.h
+vmount.o vmount_pivot.o: vmount_internal.h
 
 %.o: %.S ulexec.h
 	$(CC) $(ASFLAGS) -c $< -o $@

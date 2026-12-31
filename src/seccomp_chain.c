@@ -84,6 +84,7 @@
 #define C_SECCOMP_RET_ACTION_FULL       0xffff0000U
 
 #define C_OFF_NR       0U
+#define C_OFF_ARCH     4U
 #define C_OFF_IP_LO    8U
 #define C_OFF_IP_HI    12U
 #define C_OFF_ARG0_LO  16U
@@ -91,8 +92,6 @@
 #define SECCOMP_INNER_MAX_FILTERS       16U
 #define SECCOMP_WRAP_INSNS              12U
 #define SECCOMP_INNER_MAX_INSNS         (4096U - SECCOMP_WRAP_INSNS)
-#define SECCOMP_TID_CACHE_SIZE          64U
-#define SECCOMP_TID_CACHE_MASK          (SECCOMP_TID_CACHE_SIZE - 1U)
 #define SECCOMP_IBPF_MAGIC              0x49425046U /* "IBPF" */
 /* Passed as arg0 to universally whitelisted U_NR_getpid from .trampoline so
  * Android's parent app seccomp filter ALWAYS returns SECCOMP_RET_ALLOW,
@@ -144,12 +143,6 @@ volatile uint32_t g_inner_bpf_count = 0U;
 static inner_bpf_slot_t  g_inner_slots[SECCOMP_INNER_MAX_FILTERS];
 static volatile uint32_t g_inner_bpf_lock = 0U;
 
-/* Lock-free direct-mapped per-TID filter membership cache:
- * bits 0..31 = tid, bits 32..47 = checked_mask, bits 48..63 = present_mask.
- * g_tid_cache_gen is odd while TSYNC invalidation is in progress. */
-static volatile uint64_t g_tid_cache[SECCOMP_TID_CACHE_SIZE];
-static volatile uint32_t g_tid_cache_gen = 0U;
-
 static inline u_cbpf_insn_t cbpf_stmt(uint16_t code, uint32_t k) {
     u_cbpf_insn_t f;
     f.code = code;
@@ -174,139 +167,16 @@ static size_t round_up_page(size_t n) {
     return (n + ps - 1U) & ~(ps - 1U);
 }
 
-/* Fault-safe guest memory copy using an existing non-blocking pipe so invalid
- * or unmapped pointers return -EFAULT cleanly instead of crashing with SIGSEGV. */
-__attribute__((noinline)) int u_safe_copy_from_user_pipe(
-    const int pfd[2],
-    void     *dst,
-    uintptr_t src_addr,
-    size_t    len
-) {
-    if (len == 0U) {
-        return 0;
-    }
-    if (!pfd || pfd[0] < 0 || pfd[1] < 0) {
-        return -U_EINVAL;
-    }
-    if (src_addr == 0U || src_addr + len < src_addr) {
-        return -U_EFAULT;
-    }
-
-    uint8_t *out = (uint8_t *)dst;
-    size_t off = 0U;
-    int err = 0;
-    while (off < len) {
-        size_t chunk = len - off;
-        if (chunk > 4096U) {
-            chunk = 4096U;
-        }
-        long w;
-        do {
-            w = raw_syscall(U_NR_write, (long)pfd[1],
-                            (long)(src_addr + off), (long)chunk, 0, 0, 0);
-        } while (w == -U_EINTR);
-        if (w <= 0) {
-            err = (w < 0) ? (int)w : -U_EFAULT;
-            break;
-        }
-        size_t got = 0U;
-        while (got < (size_t)w) {
-            long r = raw_syscall(U_NR_read, (long)pfd[0],
-                                 (long)(uintptr_t)(out + off + got),
-                                 (long)((size_t)w - got), 0, 0, 0);
-            if (r == -U_EINTR) {
-                continue;
-            }
-            if (r <= 0) {
-                err = (r < 0) ? (int)r : -U_EFAULT;
-                break;
-            }
-            got += (size_t)r;
-        }
-        if (err < 0) {
-            break;
-        }
-        off += (size_t)w;
-    }
-    return err;
-}
-
-/* Fault-safe guest memory copy allocating a transient non-blocking pipe2 pair. */
-__attribute__((noinline)) int u_safe_copy_from_user(
-    void     *dst,
-    uintptr_t src_addr,
-    size_t    len
-) {
-    if (len == 0U) {
-        return 0;
-    }
-    if (src_addr == 0U || src_addr + len < src_addr) {
-        return -U_EFAULT;
-    }
-    int pfd[2] = { -1, -1 };
-    long pr = raw_syscall(U_NR_pipe2, (long)(uintptr_t)pfd,
-                          U_O_CLOEXEC | U_O_NONBLOCK, 0, 0, 0, 0);
-    if (pr < 0) {
-        return (int)pr;
-    }
-    int err = u_safe_copy_from_user_pipe(pfd, dst, src_addr, len);
-    raw_syscall(U_NR_close, (long)pfd[0], 0, 0, 0, 0, 0);
-    raw_syscall(U_NR_close, (long)pfd[1], 0, 0, 0, 0, 0);
-    return err;
-}
-
-/* Query exact kernel filter membership for cur_tid via the .trampoline-gated
- * magic syscall probe, with a lock-free per-TID cache for O(1) steady-state hits. */
+/* Query exact kernel filter membership for current thread via the .trampoline-gated
+ * magic syscall probe (0 syscalls for TSYNC/single-threaded slots; immune to TID reuse). */
 static __attribute__((noinline)) int slot_applies_to_cur_tid(
-    const inner_bpf_slot_t *sl,
-    uint32_t                slot_idx,
-    uint32_t                cur_tid
+    const inner_bpf_slot_t *sl
 ) {
-    if (sl->scope_tid == 0U || cur_tid == sl->scope_tid) {
+    if (sl->scope_tid == 0U || sl->probe_magic == 0U) {
         return 1;
     }
-    uint32_t probe_magic = sl->probe_magic;
-    if (probe_magic == 0U) {
-        return 1;
-    }
-    uint16_t bit = (uint16_t)(1U << (slot_idx & 15U));
-    uint32_t b   = cur_tid & SECCOMP_TID_CACHE_MASK;
-    uint32_t g0  = u_atomic_load32_acq(&g_tid_cache_gen);
-    if ((g0 & 1U) == 0U) {
-        uint64_t val = u_atomic_cas64(&g_tid_cache[b], 0ULL, 0ULL);
-        if (u_atomic_load32_acq(&g_tid_cache_gen) == g0 &&
-            (uint32_t)val == cur_tid &&
-            (((uint16_t)(val >> 32)) & bit) != 0U) {
-            return (((uint16_t)(val >> 48)) & bit) ? 1 : 0;
-        }
-    }
-
-    long pr = raw_syscall(U_NR_getpid, (long)probe_magic, 0, 0, 0, 0, 0);
-    int present = (pr == -U_EKEYEXPIRED) ? 1 : 0;
-
-    if ((g0 & 1U) == 0U && u_atomic_load32_acq(&g_tid_cache_gen) == g0) {
-        uint64_t old_val = u_atomic_cas64(&g_tid_cache[b], 0ULL, 0ULL);
-        uint16_t cm = 0U;
-        uint16_t pm = 0U;
-        if ((uint32_t)old_val == cur_tid) {
-            cm = (uint16_t)(old_val >> 32);
-            pm = (uint16_t)(old_val >> 48);
-        }
-        cm |= bit;
-        if (present) {
-            pm |= bit;
-        } else {
-            pm &= (uint16_t)~bit;
-        }
-        uint64_t new_val = (uint64_t)cur_tid |
-                           ((uint64_t)cm << 32) |
-                           ((uint64_t)pm << 48);
-        if (u_atomic_cas64(&g_tid_cache[b], old_val, new_val) == old_val &&
-            u_atomic_load32_acq(&g_tid_cache_gen) != g0) {
-            (void)u_atomic_cas64(&g_tid_cache[b], new_val, 0ULL);
-        }
-    }
-    return present;
+    long pr = raw_syscall(U_NR_getpid, (long)sl->probe_magic, 0, 0, 0, 0, 0);
+    return (pr == -U_EKEYEXPIRED) ? 1 : 0;
 }
 
 /* Freestanding Linux seccomp cBPF interpreter (0 syscalls, 0 locks, tiny stack). */
@@ -330,7 +200,7 @@ static __attribute__((noinline)) uint32_t eval_cbpf_one(
 
         switch (code) {
         case C_BPF_LD | C_BPF_W | C_BPF_ABS:
-            if ((k & 3U) != 0U || k + 4U > (uint32_t)sizeof(*sd)) {
+            if ((k & 3U) != 0U || k > (uint32_t)sizeof(*sd) - 4U) {
                 return C_SECCOMP_RET_KILL_PROCESS;
             }
             u_memcpy(&A, buf + k, 4U);
@@ -375,7 +245,7 @@ static __attribute__((noinline)) uint32_t eval_cbpf_one(
         case C_BPF_ALU | C_BPF_LSH | C_BPF_K: A = (k < 32U) ? (A << k) : 0U; break;
         case C_BPF_ALU | C_BPF_RSH | C_BPF_K: A = (k < 32U) ? (A >> k) : 0U; break;
         case C_BPF_ALU | C_BPF_XOR | C_BPF_K: A ^= k; break;
-        case C_BPF_ALU | C_BPF_NEG:           A = (uint32_t)(-(int32_t)A); break;
+        case C_BPF_ALU | C_BPF_NEG:           A = 0U - A; break;
         case C_BPF_ALU | C_BPF_ADD | C_BPF_X: A += X; break;
         case C_BPF_ALU | C_BPF_SUB | C_BPF_X: A -= X; break;
         case C_BPF_ALU | C_BPF_MUL | C_BPF_X: A *= X; break;
@@ -446,9 +316,6 @@ int seccomp_chain_eval(
     sd.args[4]             = a4;
     sd.args[5]             = a5;
 
-    uint32_t cur_tid = 0U;
-    int      have_id = 0;
-
     uint32_t best = C_SECCOMP_RET_ALLOW;
     int      evaluated = 0;
 
@@ -462,14 +329,8 @@ int seccomp_chain_eval(
         if (!sl->insns || sl->len == 0U) {
             continue;
         }
-        if (sl->scope_tid != 0U) {
-            if (!have_id) {
-                cur_tid = u_host_tid();
-                have_id = 1;
-            }
-            if (!slot_applies_to_cur_tid(sl, slot_idx, cur_tid)) {
-                continue;
-            }
+        if (sl->scope_tid != 0U && !slot_applies_to_cur_tid(sl)) {
+            continue;
         }
         uint32_t act = eval_cbpf_one(sl->insns, sl->len, &sd);
         evaluated = 1;
@@ -487,6 +348,8 @@ int seccomp_chain_eval(
 
 __attribute__((noinline)) void seccomp_chain_on_fork(uint32_t parent_pid, uint32_t parent_tid) {
     (void)parent_pid;
+    (void)parent_tid;
+    g_inner_bpf_lock = 0U;
     uint32_t cnt = u_atomic_load32_acq(&g_inner_bpf_count);
     if (cnt == 0U) {
         return;
@@ -494,27 +357,31 @@ __attribute__((noinline)) void seccomp_chain_on_fork(uint32_t parent_pid, uint32
     if (cnt > SECCOMP_INNER_MAX_FILTERS) {
         cnt = SECCOMP_INNER_MAX_FILTERS;
     }
-    u_memset((void *)g_tid_cache, 0, sizeof(g_tid_cache));
-    g_tid_cache_gen = 0U;
     uint32_t child_pid = u_host_pid();
+    uint32_t out = 0U;
     for (uint32_t i = 0U; i < cnt; i++) {
-        inner_bpf_slot_t *sl = &g_inner_slots[i];
-        if (!sl->insns || sl->len == 0U) {
+        inner_bpf_slot_t sl = g_inner_slots[i];
+        if (!sl.insns || sl.len == 0U) {
             continue;
         }
         int applies = 1;
-        if (sl->scope_tid != 0U && parent_tid != sl->scope_tid && sl->probe_magic != 0U) {
-            applies = (raw_syscall(U_NR_getpid, (long)sl->probe_magic, 0, 0, 0, 0, 0) == -U_EKEYEXPIRED) ? 1 : 0;
+        if (sl.scope_tid != 0U && sl.probe_magic != 0U) {
+            applies = (raw_syscall(U_NR_getpid, (long)sl.probe_magic, 0, 0, 0, 0, 0) == -U_EKEYEXPIRED) ? 1 : 0;
         }
         if (!applies) {
-            sl->insns       = NULL;
-            sl->len         = 0U;
-            sl->probe_magic = 0U;
+            if (sl.map_sz > 0U) {
+                raw_syscall(U_NR_munmap, (long)(uintptr_t)sl.insns, (long)sl.map_sz, 0, 0, 0, 0);
+            }
         } else {
-            sl->owner_pid = child_pid;
-            sl->scope_tid = 0U;
+            sl.owner_pid = child_pid;
+            sl.scope_tid = 0U;
+            g_inner_slots[out++] = sl;
         }
     }
+    for (uint32_t i = out; i < cnt; i++) {
+        u_memset(&g_inner_slots[i], 0, sizeof(g_inner_slots[i]));
+    }
+    u_atomic_store32_rel(&g_inner_bpf_count, out);
 }
 
 static __attribute__((noinline)) long install_wrapped_program(
@@ -612,12 +479,7 @@ static __attribute__((noinline)) long install_wrapped_program(
         return -U_ENOMEM;
     }
 
-    /* 12-instruction .trampoline IP whitelist + slot probe + accumulator reset (A = 0):
-     * - Guest IPs outside .trampoline jump straight to wrap_buf[11] (A = 0 -> guest[0]),
-     *   preserving exact Linux cBPF entry state on PIE/shared-lib PCs >= 4 GiB.
-     * - .trampoline IPs return ERRNO|EKEYEXPIRED for getpid(probe_magic) (for exact
-     *   kernel-truth per-thread membership checks that pass Android parent seccomp)
-     *   and ALLOW for all other host syscalls. */
+    /* 12-instruction wrapper: .trampoline IP whitelist + slot probe + accumulator reset (A = 0). */
     wrap_buf[0]  = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_HI);
     wrap_buf[1]  = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K,   tramp_hi,    0U, 9U);
     wrap_buf[2]  = cbpf_stmt(C_BPF_LD  | C_BPF_W   | C_BPF_ABS, C_OFF_IP_LO);
@@ -682,16 +544,6 @@ static __attribute__((noinline)) long install_wrapped_program(
     g_inner_slots[idx].len         = inner_len;
     g_inner_slots[idx]._pad        = 0U;
 
-    if ((flags & C_SECCOMP_FILTER_FLAG_TSYNC) != 0UL) {
-        /* TSYNC may synchronize earlier non-TSYNC filters onto sibling threads;
-         * invalidate the per-TID cache so siblings re-probe kernel truth. */
-        u_atomic_add32_acqrel(&g_tid_cache_gen, 1U);
-        for (uint32_t k = 0U; k < SECCOMP_TID_CACHE_SIZE; k++) {
-            u_atomic_store64_rel(&g_tid_cache[k], 0ULL);
-        }
-        u_atomic_add32_acqrel(&g_tid_cache_gen, 1U);
-    }
-
     u_atomic_store32_rel(&g_inner_bpf_count, idx + 1U);
     u_pid_spin_unlock_sig(&g_inner_bpf_lock, saved_mask);
     raw_syscall(U_NR_munmap, wrap_map, (long)wrap_sz, 0, 0, 0, 0);
@@ -708,18 +560,13 @@ static __attribute__((noinline)) long install_strict_mode(int is_multithreaded) 
     strict_prog[n++] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K, (uint32_t)U_NR_write,      3U, 0U);
     strict_prog[n++] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K, (uint32_t)U_NR_exit,       2U, 0U);
     strict_prog[n++] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K, (uint32_t)U_NR_exit_group, 1U, 0U);
-#if defined(U_NR_rt_sigreturn)
     strict_prog[n++] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K, (uint32_t)U_NR_rt_sigreturn, 0U, 1U);
-#else
-    /* aarch64: rt_sigreturn = 139 */
-    strict_prog[n++] = cbpf_jump(C_BPF_JMP | C_BPF_JEQ | C_BPF_K, 139U, 0U, 1U);
-#endif
     strict_prog[n++] = cbpf_stmt(C_BPF_RET | C_BPF_K, C_SECCOMP_RET_ALLOW);
     strict_prog[n++] = cbpf_stmt(C_BPF_RET | C_BPF_K, C_SECCOMP_RET_KILL_THREAD);
     return install_wrapped_program(strict_prog, n, 0UL, 0, is_multithreaded, 0);
 }
 
-long seccomp_chain_handle_seccomp(long op, long flags, long args, int is_multithreaded) {
+long seccomp_chain_handle_seccomp(long op, long flags, long args, int is_multithreaded, int has_cap_sys_admin) {
     if (op == C_SECCOMP_SET_MODE_STRICT) {
         if (flags != 0L || args != 0L) {
             return -U_EINVAL;
@@ -732,6 +579,9 @@ long seccomp_chain_handle_seccomp(long op, long flags, long args, int is_multith
              * supported flags (e.g. TSYNC, SPEC_ALLOW) and -EINVAL for unsupported
              * flags (e.g. TSYNC_ESRCH on 4.14). */
             return raw_syscall(U_NR_seccomp, op, flags, 0, 0, 0, 0);
+        }
+        if (!g_state.virt_no_new_privs && !has_cap_sys_admin) {
+            return -U_EACCES;
         }
         u_cbpf_fprog_t fp;
         int cerr = u_safe_copy_from_user(&fp, (uintptr_t)args, sizeof(fp));
@@ -750,11 +600,14 @@ long seccomp_chain_handle_seccomp(long op, long flags, long args, int is_multith
     return raw_syscall(U_NR_seccomp, op, flags, args, 0, 0, 0);
 }
 
-long seccomp_chain_handle_prctl_set(long mode, long prog_ptr, int is_multithreaded) {
+long seccomp_chain_handle_prctl_set(long mode, long prog_ptr, int is_multithreaded, int has_cap_sys_admin) {
     if (mode == C_SECCOMP_MODE_STRICT) {
         return install_strict_mode(is_multithreaded);
     }
     if (mode == C_SECCOMP_MODE_FILTER) {
+        if (!g_state.virt_no_new_privs && !has_cap_sys_admin) {
+            return -U_EACCES;
+        }
         if (prog_ptr == 0L) {
             return -U_EFAULT;
         }
@@ -828,8 +681,6 @@ int seccomp_chain_export_memfd(void) {
     if (cnt > SECCOMP_INNER_MAX_FILTERS) {
         cnt = SECCOMP_INNER_MAX_FILTERS;
     }
-    uint32_t cur_tid = u_host_tid();
-
     long mfd = raw_syscall(U_NR_memfd_create, (long)(uintptr_t)"uproot_ibpf", 0, 0, 0, 0, 0);
     if (mfd < 0) {
         return -1;
@@ -839,7 +690,7 @@ int seccomp_chain_export_memfd(void) {
     for (uint32_t i = 0U; i < cnt; i++) {
         const inner_bpf_slot_t *sl = &g_inner_slots[i];
         if (!sl->insns || sl->len == 0U) continue;
-        if (!slot_applies_to_cur_tid(sl, i, cur_tid)) continue;
+        if (!slot_applies_to_cur_tid(sl)) continue;
         active++;
     }
 
@@ -851,7 +702,7 @@ int seccomp_chain_export_memfd(void) {
     for (uint32_t i = 0U; i < cnt; i++) {
         const inner_bpf_slot_t *sl = &g_inner_slots[i];
         if (!sl->insns || sl->len == 0U) continue;
-        if (!slot_applies_to_cur_tid(sl, i, cur_tid)) continue;
+        if (!slot_applies_to_cur_tid(sl)) continue;
         uint32_t flen = (uint32_t)sl->len;
         if (write_all_raw((int)mfd, &flen, sizeof(flen)) < 0 ||
             write_all_raw((int)mfd, sl->insns, (size_t)sl->len * sizeof(u_cbpf_insn_t)) < 0) {
@@ -907,4 +758,179 @@ void seccomp_chain_import_memfd(int fd) {
     }
     u_atomic_store32_rel(&g_inner_bpf_count, loaded);
     raw_syscall(U_NR_close, (long)fd, 0, 0, 0, 0, 0);
+}
+
+/* ============================================================================
+ * Virtualized sigaltstack() state (main thread + non-main pthreads < 32 KiB).
+ *
+ * Guest altstacks >= 32 KiB are installed natively via uctx->uc_stack so real
+ * SA_ONSTACK signal delivery (e.g. Go SIGURG, t06_signals) executes on the
+ * guest's stack; munmap stays untrapped for zero hot-path cost (guests should
+ * SS_DISABLE before unmapping an active >= 32 KiB altstack). Altstacks < 32 KiB
+ * are virtualized per thread so deep SIGSYS handlers never overflow them.
+ * ============================================================================ */
+#if defined(__arm__)
+typedef struct {
+    void  *ss_sp;
+    int    ss_flags;
+    size_t ss_size;
+} u_alt_stack_t;
+#else
+typedef struct {
+    void  *ss_sp;
+    int    ss_flags;
+    int    _pad;
+    size_t ss_size;
+} u_alt_stack_t;
+#endif
+
+typedef struct {
+    uint32_t      pid;
+    uint32_t      tid;
+    u_alt_stack_t ss;
+} u_thr_alt_slot_t;
+
+#define ULEXEC_THR_ALT_SLOTS 32U
+static u_alt_stack_t     g_guest_main_alt = { .ss_sp = NULL, .ss_flags = 2, .ss_size = 0U };
+static u_thr_alt_slot_t  g_thr_alt_slots[ULEXEC_THR_ALT_SLOTS];
+static volatile uint32_t g_thr_alt_lock = 0U;
+
+void sigaltstack_virtual_reset(int is_fork, uint32_t pre_pid, uint32_t pre_tid) {
+    if (!is_fork) {
+        u_memset(&g_guest_main_alt, 0, sizeof(g_guest_main_alt));
+        g_guest_main_alt.ss_flags = 2;
+    } else if (pre_tid != 0U && pre_tid != pre_pid) {
+        /* Non-main thread forked and becomes the child's main thread. */
+        u_memset(&g_guest_main_alt, 0, sizeof(g_guest_main_alt));
+        g_guest_main_alt.ss_flags = 2;
+        for (uint32_t i = 0U; i < ULEXEC_THR_ALT_SLOTS; i++) {
+            if (g_thr_alt_slots[i].pid == pre_pid && g_thr_alt_slots[i].tid == pre_tid) {
+                g_guest_main_alt = g_thr_alt_slots[i].ss;
+                break;
+            }
+        }
+    }
+    u_memset(g_thr_alt_slots, 0, sizeof(g_thr_alt_slots));
+    u_atomic_store32_rel(&g_thr_alt_lock, 0U);
+}
+
+static void thr_alt_lookup(uint32_t pid, uint32_t tid, u_alt_stack_t *out, int *found) {
+    uint64_t saved = 0ULL;
+    *found = 0;
+    u_pid_spin_lock_sig(&g_thr_alt_lock, &saved);
+    for (uint32_t i = 0U; i < ULEXEC_THR_ALT_SLOTS; i++) {
+        if (g_thr_alt_slots[i].pid == pid && g_thr_alt_slots[i].tid == tid) {
+            *out = g_thr_alt_slots[i].ss;
+            *found = 1;
+            break;
+        }
+    }
+    u_pid_spin_unlock_sig(&g_thr_alt_lock, saved);
+}
+
+static void thr_alt_update(uint32_t pid, uint32_t tid, const u_alt_stack_t *val) {
+    uint64_t saved = 0ULL;
+    u_pid_spin_lock_sig(&g_thr_alt_lock, &saved);
+    int free_idx = -1;
+    for (uint32_t i = 0U; i < ULEXEC_THR_ALT_SLOTS; i++) {
+        if (g_thr_alt_slots[i].pid == pid && g_thr_alt_slots[i].tid == tid) {
+            if (!val) {
+                g_thr_alt_slots[i].pid = 0U;
+                g_thr_alt_slots[i].tid = 0U;
+            } else {
+                g_thr_alt_slots[i].ss = *val;
+            }
+            u_pid_spin_unlock_sig(&g_thr_alt_lock, saved);
+            return;
+        }
+        if (free_idx < 0 && (g_thr_alt_slots[i].pid != pid || g_thr_alt_slots[i].tid == 0U)) {
+            free_idx = (int)i;
+        }
+    }
+    if (val) {
+        if (free_idx < 0) {
+            for (uint32_t i = 0U; i < ULEXEC_THR_ALT_SLOTS; i++) {
+                if (raw_syscall(U_NR_tgkill, (long)pid, (long)g_thr_alt_slots[i].tid,
+                                0, 0, 0, 0) == -U_ESRCH) {
+                    free_idx = (int)i;
+                    break;
+                }
+            }
+        }
+        if (free_idx < 0) {
+            free_idx = (int)(tid % ULEXEC_THR_ALT_SLOTS);
+        }
+        g_thr_alt_slots[free_idx].pid = pid;
+        g_thr_alt_slots[free_idx].tid = tid;
+        g_thr_alt_slots[free_idx].ss  = *val;
+    }
+    u_pid_spin_unlock_sig(&g_thr_alt_lock, saved);
+}
+
+long sigaltstack_virtual_handle(void *kss_io, uintptr_t gsp, size_t kmin, int is_vfork,
+                                void *main_alt_buf, size_t main_alt_sz, long a0, long a1) {
+    u_alt_stack_t kss, nss, gss, cur;
+    u_memcpy(&kss, kss_io, sizeof(kss));
+    uint32_t cur_pid = u_host_pid();
+    uint32_t cur_tid = u_host_tid();
+    int is_cvm_alt = ulexec_is_cvm_altstack(kss.ss_sp);
+    int is_main = (!is_vfork && !is_cvm_alt && cur_tid == cur_pid) ? 1 : 0;
+
+    if (is_main) {
+        cur = (kss.ss_sp == main_alt_buf || (kss.ss_flags & 2)) ? g_guest_main_alt : kss;
+    } else if (!is_vfork && (is_cvm_alt || (kss.ss_flags & 2))) {
+        int found = 0;
+        thr_alt_lookup(cur_pid, cur_tid, &cur, &found);
+        if (!found) {
+            u_memset(&cur, 0, sizeof(cur));
+            cur.ss_flags = 2;
+        }
+    } else {
+        cur = kss;
+    }
+    cur.ss_flags &= ~1;
+    int on_stack = (!(cur.ss_flags & 2) && cur.ss_sp && cur.ss_size &&
+                    gsp >= (uintptr_t)cur.ss_sp && gsp - (uintptr_t)cur.ss_sp < cur.ss_size) ? 1 : 0;
+    if (on_stack) cur.ss_flags |= 1;
+
+    int mode = 0;
+    if (a0 != 0L) {
+        int cerr = u_safe_copy_from_user(&nss, (uintptr_t)a0, sizeof(nss));
+        if (cerr < 0) return cerr;
+        if (on_stack) return -U_EPERM;
+        mode = nss.ss_flags & ~(int)0x80000000U;
+        if ((mode != 0 && mode != 1 && mode != 2) ||
+            ((nss.ss_flags & (int)0x80000000U) && mode == 2)) return -U_EINVAL;
+        if (mode != 2 && nss.ss_size < kmin) return -U_ENOMEM;
+    }
+    if (a1 != 0L) {
+        int werr = u_safe_copy_to_user((uintptr_t)a1, &cur, sizeof(cur));
+        if (werr < 0) return werr;
+    }
+    if (a0 != 0L && !is_vfork) {
+        u_memset(&gss, 0, sizeof(gss));
+        if (mode == 2) gss.ss_flags = 2;
+        else { gss.ss_sp = nss.ss_sp; gss.ss_flags = nss.ss_flags & (int)0x80000000U; gss.ss_size = nss.ss_size; }
+
+        if (mode != 2 && nss.ss_size >= 32768U) {
+            kss = gss;
+            if (is_main) {
+                u_memset(&g_guest_main_alt, 0, sizeof(g_guest_main_alt));
+                g_guest_main_alt.ss_flags = 2;
+            } else {
+                thr_alt_update(cur_pid, cur_tid, NULL);
+            }
+        } else if (is_main) {
+            g_guest_main_alt = gss;
+            u_memset(&kss, 0, sizeof(kss));
+            kss.ss_sp = main_alt_buf;
+            kss.ss_size = main_alt_sz;
+        } else {
+            u_memset(&kss, 0, sizeof(kss));
+            kss.ss_flags = 2;
+            thr_alt_update(cur_pid, cur_tid, (mode == 2) ? NULL : &gss);
+        }
+        u_memcpy(kss_io, &kss, sizeof(kss));
+    }
+    return 0;
 }

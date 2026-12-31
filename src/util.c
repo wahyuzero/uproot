@@ -18,7 +18,15 @@ ulexec_state_t g_state;
 int            g_init_pid = 0;
 
 /* Lock-free scratch pool for async-signal-safe SIGSYS path handling. */
-static ulexec_scratch_t g_scratch_pool[ULEXEC_SCRATCH_SLOTS] __attribute__((aligned(8)));
+static ulexec_scratch_t g_scratch_pool[ULEXEC_SCRATCH_SLOTS] __attribute__((aligned(64)));
+/* Single-word fast-path PID cache (dedicated 64B cacheline, separate from g_scratch_pool):
+ *   0             = uninitialized (or reset after fork); slow path populates via CAS(0 -> pid)
+ *   1..0x7FFFFFFF = cached host PID (normal private-VM process; 0-syscall, 1-ldar fast path)
+ *   0x80000001..0xFFFFFFFE = active vfork refcount (bit 31 set -> slow path calls u_host_pid())
+ *   0xFFFFFFFFU   = permanent non-thread CLONE_VM shared VM until COW fork reset */
+#define ULEXEC_SCRATCH_PID_SHARED_BASE 0x80000000U
+#define ULEXEC_SCRATCH_PID_SHARED_PERM 0xFFFFFFFFU
+static volatile uint32_t g_scratch_fast_pid __attribute__((aligned(64))) = 0U;
 
 uint32_t u_atomic_inc_u32(volatile uint32_t *ptr) {
     return u_atomic_add32_acqrel(ptr, 1U) + 1U;
@@ -46,23 +54,74 @@ void u_restore_signals(uint64_t saved_mask) {
                 (long)(uintptr_t)&saved_mask, 0, 8, 0, 0);
 }
 
+__attribute__((noinline)) int u_pid_is_dead_or_zombie(uint32_t pid) {
+    if (pid == 0U || pid == 0xFFFFFFFFU) return 0;
+    if (raw_syscall(U_NR_kill, (long)pid, 0, 0, 0, 0, 0) == -U_ESRCH) return 1;
+    ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    if (!sc) return 0;
+    int dead = 0;
+#ifdef U_NR_waitid
+    int32_t *si = (int32_t *)(void *)sc->path_a;
+    u_memset(si, 0, 32U * sizeof(int32_t));
+    long wr = raw_syscall(U_NR_waitid, 1L /* P_PID */, (long)pid, (long)(uintptr_t)si,
+                          4L /* WEXITED */ | 1L /* WNOHANG */ | 0x01000000L /* WNOWAIT */, 0, 0);
+    if (wr == 0 && si[0] != 0) {
+        ulexec_release_scratch(sc);
+        return 1;
+    }
+#endif
+    char *path = sc->path_c;
+    u_memcpy(path, "/proc/", 6U);
+    char rev[16];
+    size_t rlen = 0U;
+    uint32_t v = pid;
+    do { rev[rlen++] = (char)('0' + (v % 10U)); v /= 10U; } while (v != 0U && rlen < sizeof(rev));
+    for (size_t i = 0U; i < rlen; i++) path[6U + i] = rev[rlen - 1U - i];
+    u_memcpy(path + 6U + rlen, "/stat", 6U);
+    long fd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)path, U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (fd == -U_ENOENT || fd == -U_ESRCH) {
+        dead = 1;
+    } else if (fd >= 0) {
+        char *buf = sc->path_b;
+        long nr = raw_syscall(U_NR_read, fd, (long)(uintptr_t)buf, 255L, 0, 0, 0);
+        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+        if (nr > 0) {
+            long rp = nr - 1L;
+            while (rp >= 0L && buf[rp] != ')') rp--;
+            if (rp >= 0L && rp + 2L < nr) {
+                char st = buf[rp + 2L];
+                if (st == 'Z' || st == 'X' || st == 'x') dead = 1;
+            }
+        }
+    }
+    ulexec_release_scratch(sc);
+    return dead;
+}
+
 void u_pid_spin_lock_sig(volatile uint32_t *lock, uint64_t *saved_mask) {
     u_mask_async_signals(saved_mask);
-    uint32_t my_pid = u_host_pid();
+    uint32_t my_pid = u_host_pid() & 0x00FFFFFFU;
+    if (my_pid == 0U) my_pid = 1U;
+    uint32_t cur_gen = u_atomic_load32_acq(&g_state.fork_gen) & 0xFFU;
+    uint32_t mine = (cur_gen << 24) | my_pid;
     for (uint32_t spin = 0; ; spin++) {
-        uint32_t cur = u_atomic_cas32(lock, 0U, my_pid);
+        uint32_t cur = u_atomic_cas32(lock, 0U, mine);
         if (cur == 0U) {
             return;
         }
-        /* Fork safety: steal stale lock held by parent PID before fork().
-         * When clone(CLONE_VM|!CLONE_THREAD) (e.g. libasan StopTheWorld) shares
-         * .bss across distinct PIDs, wait briefly for an active holder and only
-         * steal if the owner PID is dead (-ESRCH) or after a bounded timeout
-         * (preserving COW fork safety if fork() later inherits clone_vm_shared). */
-        if (cur != my_pid) {
+        uint32_t owner_gen = cur >> 24;
+        uint32_t owner_pid = cur & 0x00FFFFFFU;
+        if (owner_gen != cur_gen) {
+            /* Stale lock inherited from an earlier COW fork generation. */
+            if (u_atomic_cas32(lock, cur, mine) == cur) {
+                return;
+            }
+            continue;
+        }
+        if (owner_pid != my_pid) {
             if (u_atomic_load32_acq(&g_state.clone_vm_shared) == 0U &&
                 u_atomic_load32_acq(&g_state.vfork_active) == 0U) {
-                if (u_atomic_cas32(lock, cur, my_pid) == cur) {
+                if (u_atomic_cas32(lock, cur, mine) == cur) {
                     return;
                 }
                 continue;
@@ -75,9 +134,8 @@ void u_pid_spin_lock_sig(volatile uint32_t *lock, uint64_t *saved_mask) {
                 }
                 continue;
             }
-            long kr = raw_syscall(U_NR_kill, (long)cur, 0, 0, 0, 0, 0);
-            if (kr == -U_ESRCH || spin >= 512U) {
-                if (u_atomic_cas32(lock, cur, my_pid) == cur) {
+            if (u_pid_is_dead_or_zombie(owner_pid)) {
+                if (u_atomic_cas32(lock, cur, mine) == cur) {
                     return;
                 }
                 continue;
@@ -101,11 +159,38 @@ void u_pid_spin_unlock_sig(volatile uint32_t *lock, uint64_t saved_mask) {
     u_restore_signals(saved_mask);
 }
 
+long u_flock_ex_nb_retry(long fd) {
+    int tries = 0;
+    while (tries < 2048) {
+        long r = raw_syscall(U_NR_flock, fd, U_LOCK_EX | U_LOCK_NB, 0, 0, 0, 0);
+        if (r == 0) return 0;
+        if (r == -U_EINTR) continue;
+        if (r != -U_EAGAIN) return r;
+        if (tries < 64) {
+            raw_syscall(U_NR_sched_yield, 0, 0, 0, 0, 0, 0);
+        } else {
+            struct { long sec; long nsec; } ts = { 0, 250000L };
+            raw_syscall(U_NR_nanosleep, (long)(uintptr_t)&ts, 0, 0, 0, 0, 0);
+        }
+        tries++;
+    }
+    return -U_EAGAIN;
+}
+
+void u_flock_unlock_retry(long fd) {
+    long r;
+    do {
+        r = raw_syscall(U_NR_flock, fd, U_LOCK_UN, 0, 0, 0, 0);
+    } while (r == -U_EINTR);
+}
+
 void u_shared_futex_lock(volatile uint64_t *lock_owner, uint64_t *saved_mask) {
     u_mask_async_signals(saved_mask);
     uint32_t my_tid = u_host_tid();
     uint32_t my_pid = u_host_pid();
     uint64_t mine   = ((uint64_t)my_pid << 32) | (uint64_t)my_tid;
+    uint64_t bad_cur = 0ULL;
+    uint32_t bad_waits = 0U;
 
     for (uint32_t spin = 0; ; spin++) {
         uint64_t cur = u_atomic_cas64(lock_owner, 0ULL, mine);
@@ -114,21 +199,39 @@ void u_shared_futex_lock(volatile uint64_t *lock_owner, uint64_t *saved_mask) {
         }
         uint32_t h_tid = (uint32_t)(cur & 0xffffffffULL);
         uint32_t h_pid = (uint32_t)(cur >> 32);
-        if (h_tid == 0U) {
+        if (h_tid == 0U || h_pid == 0U) {
+            /* Partial/corrupt lock word: every live holder writes non-zero pid and tid.
+             * Wait briefly and reclaim via CAS if the same corrupt word persists. */
+            if (cur == bad_cur) {
+                if (++bad_waits >= 10U) {
+                    if (u_atomic_cas64(lock_owner, cur, mine) == cur) {
+                        return;
+                    }
+                    bad_cur = 0ULL;
+                    bad_waits = 0U;
+                    continue;
+                }
+            } else {
+                bad_cur = cur;
+                bad_waits = 1U;
+            }
+            u_timespec_t wts = {0, 2000000L}; /* 2 ms */
+            raw_syscall(U_NR_nanosleep, (long)(uintptr_t)&wts, 0, 0, 0, 0, 0);
             continue;
         }
+        bad_cur = 0ULL;
+        bad_waits = 0U;
         if (spin < 256U) {
             u_cpu_yield();
             continue;
         }
-        if (h_pid != 0U) {
-            long tr = raw_syscall(U_NR_tgkill, (long)h_pid, (long)h_tid, 0, 0, 0, 0);
-            if (tr == -U_ESRCH || tr == -U_EPERM) {
-                if (u_atomic_cas64(lock_owner, cur, mine) == cur) {
-                    return;
-                }
-                continue;
+        /* Reclaim only on -ESRCH (holder gone); never steal on -EPERM (live peer). */
+        long tr = raw_syscall(U_NR_tgkill, (long)h_pid, (long)h_tid, 0, 0, 0, 0);
+        if (tr == -U_ESRCH) {
+            if (u_atomic_cas64(lock_owner, cur, mine) == cur) {
+                return;
             }
+            continue;
         }
         u_timespec_t wts = {0, 2000000L}; /* 2 ms */
         long fr = raw_syscall(U_NR_futex, (long)(uintptr_t)(volatile uint32_t *)lock_owner,
@@ -146,17 +249,44 @@ void u_shared_futex_unlock(volatile uint64_t *lock_owner, uint64_t saved_mask) {
     u_restore_signals(saved_mask);
 }
 
-ulexec_scratch_t *ulexec_acquire_scratch(void) {
+static __attribute__((noinline)) ulexec_scratch_t *ulexec_acquire_scratch_slow(void) {
     unsigned int spins = 0;
     for (;;) {
+        uint32_t state = u_atomic_load32_acq(&g_scratch_fast_pid);
+        uint32_t my_pid;
+        int shared_vm = ((int32_t)state < 0);
+        if (shared_vm) {
+            my_pid = u_host_pid();
+        } else if (state == 0U) {
+            my_pid = u_host_pid();
+            if (my_pid > 0U && (int32_t)my_pid > 0) {
+                (void)u_atomic_cas32(&g_scratch_fast_pid, 0U, my_pid);
+            }
+        } else {
+            my_pid = state;
+        }
         for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
-            if (u_atomic_xchg_acq(&g_scratch_pool[i].in_use, 1) == 0) {
-                if (u_atomic_load32_acq(&g_state.vfork_active) != 0U) {
-                    u_atomic_store32_rel(&g_scratch_pool[i].owner_pid, u_host_pid());
-                } else {
-                    g_scratch_pool[i].owner_pid = 0U;
-                }
+            if (u_atomic_cas32(&g_scratch_pool[i].owner_pid, 0U, my_pid) == 0U) {
                 return &g_scratch_pool[i];
+            }
+        }
+        /* Defense-in-depth for non-CLONE_VM raw_clone_trampoline children:
+         * when neither vfork nor non-thread CLONE_VM shares memory across PIDs,
+         * refresh real host PID before scanning for orphaned parent COW slots. */
+        if (!shared_vm && (int32_t)u_atomic_load32_acq(&g_scratch_fast_pid) >= 0) {
+            my_pid = u_host_pid();
+            if (my_pid > 0U && (int32_t)my_pid > 0) {
+                uint32_t cur_s = u_atomic_load32_acq(&g_scratch_fast_pid);
+                if ((int32_t)cur_s >= 0) {
+                    (void)u_atomic_cas32(&g_scratch_fast_pid, cur_s, my_pid);
+                }
+            }
+            for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
+                uint32_t cur = u_atomic_load32_acq(&g_scratch_pool[i].owner_pid);
+                if (cur != 0U && cur != my_pid &&
+                    u_atomic_cas32(&g_scratch_pool[i].owner_pid, cur, my_pid) == cur) {
+                    return &g_scratch_pool[i];
+                }
             }
         }
         spins++;
@@ -168,10 +298,21 @@ ulexec_scratch_t *ulexec_acquire_scratch(void) {
     }
 }
 
+ulexec_scratch_t *ulexec_acquire_scratch(void) {
+    uint32_t my_pid = u_atomic_load32_acq(&g_scratch_fast_pid);
+    if (__builtin_expect((int32_t)my_pid > 0, 1)) {
+        for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
+            if (__builtin_expect(u_atomic_cas32_zero_acq(&g_scratch_pool[i].owner_pid, my_pid) == 0U, 1)) {
+                return &g_scratch_pool[i];
+            }
+        }
+    }
+    return ulexec_acquire_scratch_slow();
+}
+
 void ulexec_release_scratch(ulexec_scratch_t *s) {
     if (s != NULL) {
-        s->owner_pid = 0U;
-        u_atomic_store_rel(&s->in_use, 0);
+        u_atomic_store32_rel(&s->owner_pid, 0U);
     }
 }
 
@@ -180,12 +321,287 @@ void ulexec_reap_scratch_for_pid(uint32_t pid) {
         return;
     }
     for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
-        if (g_scratch_pool[i].in_use != 0 &&
-            u_atomic_load32_acq(&g_scratch_pool[i].owner_pid) == pid) {
-            u_atomic_store32_rel(&g_scratch_pool[i].owner_pid, 0U);
-            u_atomic_store_rel(&g_scratch_pool[i].in_use, 0);
+        if (u_atomic_load32_acq(&g_scratch_pool[i].owner_pid) == pid) {
+            (void)u_atomic_cas32(&g_scratch_pool[i].owner_pid, pid, 0U);
         }
     }
+}
+
+void ulexec_scratch_enter_vfork(void) {
+    for (;;) {
+        uint32_t cur = u_atomic_load32_acq(&g_scratch_fast_pid);
+        if (cur >= (ULEXEC_SCRATCH_PID_SHARED_PERM - 1U)) {
+            return;
+        }
+        uint32_t nxt = ((int32_t)cur < 0) ? (cur + 1U) : (ULEXEC_SCRATCH_PID_SHARED_BASE | 1U);
+        if (u_atomic_cas32(&g_scratch_fast_pid, cur, nxt) == cur) {
+            return;
+        }
+    }
+}
+
+void ulexec_scratch_leave_vfork(void) {
+    for (;;) {
+        uint32_t cur = u_atomic_load32_acq(&g_scratch_fast_pid);
+        if (cur == ULEXEC_SCRATCH_PID_SHARED_PERM || (int32_t)cur >= 0) {
+            return;
+        }
+        uint32_t nxt = (cur <= (ULEXEC_SCRATCH_PID_SHARED_BASE | 1U)) ? 0U : (cur - 1U);
+        if (u_atomic_cas32(&g_scratch_fast_pid, cur, nxt) == cur) {
+            return;
+        }
+    }
+}
+
+void ulexec_scratch_mark_shared_vm(void) {
+    u_atomic_store32_rel(&g_scratch_fast_pid, ULEXEC_SCRATCH_PID_SHARED_PERM);
+}
+
+void ulexec_scratch_invalidate_pid_cache(void) {
+    for (;;) {
+        uint32_t cur = u_atomic_load32_acq(&g_scratch_fast_pid);
+        if ((int32_t)cur <= 0) {
+            return;
+        }
+        if (u_atomic_cas32(&g_scratch_fast_pid, cur, 0U) == cur) {
+            return;
+        }
+    }
+}
+
+void ulexec_reset_scratch_on_fork(void) {
+    /* Called only in private COW non-CLONE_VM fork children (single thread, new PID). */
+    u_atomic_store32_rel(&g_scratch_fast_pid, 0U);
+    for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
+        u_atomic_store32_rel(&g_scratch_pool[i].owner_pid, 0U);
+    }
+}
+
+/* Dedicated alternate signal stacks for clone(CLONE_VM|!CLONE_THREAD) children
+ * so they never share or clobber parent's g_main_altstack. */
+#define ULEXEC_CVM_ALT_SIZE  32768U
+#define ULEXEC_CVM_MM_SIZE   36864U
+
+#if defined(__arm__)
+typedef struct {
+    void  *ss_sp;
+    int    ss_flags;
+    size_t ss_size;
+} u_cvm_stack_t;
+_Static_assert(sizeof(u_cvm_stack_t) == 12, "armv7 stack_t must be 12 bytes");
+#else
+typedef struct {
+    void  *ss_sp;
+    int    ss_flags;
+    int    _pad;
+    size_t ss_size;
+} u_cvm_stack_t;
+_Static_assert(sizeof(u_cvm_stack_t) == 24, "64-bit stack_t must be 24 bytes");
+#endif
+
+#define ULEXEC_CVM_MM_SLOTS 64
+typedef struct {
+    uintptr_t base;
+    size_t    size;
+    uint32_t  owner;
+} u_cvm_mm_slot_t;
+
+static uint8_t           g_cvm_altstacks[ULEXEC_CVM_ALT_SLOTS][ULEXEC_CVM_ALT_SIZE] __attribute__((aligned(16)));
+static u_cvm_stack_t     g_cvm_ss[ULEXEC_CVM_ALT_SLOTS];
+static volatile uint32_t g_cvm_slot_owner[ULEXEC_CVM_ALT_SLOTS];
+static u_cvm_mm_slot_t   g_cvm_mm_slots[ULEXEC_CVM_MM_SLOTS];
+static volatile uint32_t g_cvm_mm_lock = 0U;
+static volatile uint32_t g_cvm_mm_count = 0U;
+
+static void ulexec_cvm_mm_recount_locked(void) {
+    uint32_t cnt = 0U;
+    for (int i = 0; i < ULEXEC_CVM_MM_SLOTS; i++) {
+        if (g_cvm_mm_slots[i].base != 0U) cnt++;
+    }
+    u_atomic_store32_rel(&g_cvm_mm_count, cnt);
+}
+
+void ulexec_cvm_altstack_reap(void) {
+    if (u_atomic_load32_acq(&g_cvm_mm_count) == 0U) return;
+    for (int i = 0; i < ULEXEC_CVM_MM_SLOTS; i++) {
+        uint64_t sm = 0ULL;
+        u_pid_spin_lock_sig(&g_cvm_mm_lock, &sm);
+        uintptr_t b = g_cvm_mm_slots[i].base;
+        size_t sz = g_cvm_mm_slots[i].size;
+        uint32_t own = g_cvm_mm_slots[i].owner;
+        u_pid_spin_unlock_sig(&g_cvm_mm_lock, sm);
+        if (b == 0U || own == 0U || own == 0xFFFFFFFFU) continue;
+        if (!u_pid_is_dead_or_zombie(own)) continue;
+        int freed = 0;
+        u_pid_spin_lock_sig(&g_cvm_mm_lock, &sm);
+        if (g_cvm_mm_slots[i].base == b && g_cvm_mm_slots[i].owner == own) {
+            g_cvm_mm_slots[i].base = 0U;
+            g_cvm_mm_slots[i].size = 0U;
+            g_cvm_mm_slots[i].owner = 0U;
+            ulexec_cvm_mm_recount_locked();
+            freed = 1;
+        }
+        u_pid_spin_unlock_sig(&g_cvm_mm_lock, sm);
+        if (freed) {
+            raw_syscall(U_NR_munmap, (long)b, (long)sz, 0, 0, 0, 0);
+        }
+    }
+}
+
+int ulexec_cvm_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
+    if (!out || cap <= 0 || u_atomic_load32_acq(&g_cvm_mm_count) == 0U) {
+        return 0;
+    }
+    int n = 0;
+    uint64_t sm = 0ULL;
+    u_pid_spin_lock_sig(&g_cvm_mm_lock, &sm);
+    for (int i = 0; i < ULEXEC_CVM_MM_SLOTS && n < cap; i++) {
+        if (g_cvm_mm_slots[i].base != 0U && g_cvm_mm_slots[i].size != 0U) {
+            out[n].start = g_cvm_mm_slots[i].base;
+            out[n].end   = g_cvm_mm_slots[i].base + g_cvm_mm_slots[i].size;
+            n++;
+        }
+    }
+    u_pid_spin_unlock_sig(&g_cvm_mm_lock, sm);
+    return n;
+}
+
+void ulexec_on_fork_child_state(void) {
+    u_atomic_store32_rel(&g_state.clone_vm_shared, 0U);
+    u_atomic_store32_rel(&g_state.vfork_active, 0U);
+    (void)u_atomic_add32_acqrel(&g_state.fork_gen, 1U);
+    for (int i = 0; i < ULEXEC_CVM_ALT_SLOTS; i++) {
+        u_atomic_store32_rel(&g_cvm_slot_owner[i], 0U);
+    }
+    g_cvm_mm_lock = 0U;
+    u_memset(g_cvm_mm_slots, 0, sizeof(g_cvm_mm_slots));
+    u_atomic_store32_rel(&g_cvm_mm_count, 0U);
+    ulexec_reset_scratch_on_fork();
+}
+
+uintptr_t ulexec_cvm_altstack_alloc(int *out_slot, void **out_mm, size_t *out_mm_sz) {
+    *out_slot = -1;
+    *out_mm = NULL;
+    *out_mm_sz = 0U;
+    ulexec_cvm_altstack_reap();
+    for (int i = 0; i < ULEXEC_CVM_ALT_SLOTS; i++) {
+        if (u_atomic_cas32(&g_cvm_slot_owner[i], 0U, 0xFFFFFFFFU) == 0U) {
+            g_cvm_ss[i].ss_sp    = g_cvm_altstacks[i];
+            g_cvm_ss[i].ss_flags = 0;
+            g_cvm_ss[i].ss_size  = ULEXEC_CVM_ALT_SIZE;
+            *out_slot = i;
+            return (uintptr_t)&g_cvm_ss[i];
+        }
+    }
+    /* Reap slots whose previous CLONE_VM child has exited or become a zombie. */
+    for (int i = 0; i < ULEXEC_CVM_ALT_SLOTS; i++) {
+        uint32_t owner = u_atomic_load32_acq(&g_cvm_slot_owner[i]);
+        if (owner != 0U && owner != 0xFFFFFFFFU) {
+            if (u_pid_is_dead_or_zombie(owner) &&
+                u_atomic_cas32(&g_cvm_slot_owner[i], owner, 0xFFFFFFFFU) == owner) {
+                g_cvm_ss[i].ss_sp    = g_cvm_altstacks[i];
+                g_cvm_ss[i].ss_flags = 0;
+                g_cvm_ss[i].ss_size  = ULEXEC_CVM_ALT_SIZE;
+                *out_slot = i;
+                return (uintptr_t)&g_cvm_ss[i];
+            }
+        }
+    }
+    /* Fallback: anonymous mmap (header page + 32 KB altstack), tracked for reap & hiding. */
+    long mr = u_sys_mmap(0, ULEXEC_CVM_MM_SIZE, U_PROT_READ | U_PROT_WRITE,
+                         U_MAP_PRIVATE | U_MAP_ANONYMOUS, -1, 0);
+    if ((uintptr_t)mr >= (uintptr_t)(-4095L)) {
+        return 0U;
+    }
+    int midx = -1;
+    uint64_t sm = 0ULL;
+    u_pid_spin_lock_sig(&g_cvm_mm_lock, &sm);
+    for (int i = 0; i < ULEXEC_CVM_MM_SLOTS; i++) {
+        if (g_cvm_mm_slots[i].base == 0U) {
+            g_cvm_mm_slots[i].base  = (uintptr_t)mr;
+            g_cvm_mm_slots[i].size  = ULEXEC_CVM_MM_SIZE;
+            g_cvm_mm_slots[i].owner = 0xFFFFFFFFU;
+            ulexec_cvm_mm_recount_locked();
+            midx = i;
+            break;
+        }
+    }
+    u_pid_spin_unlock_sig(&g_cvm_mm_lock, sm);
+    if (midx < 0) {
+        raw_syscall(U_NR_munmap, mr, (long)ULEXEC_CVM_MM_SIZE, 0, 0, 0, 0);
+        return 0U;
+    }
+    u_cvm_stack_t *ss = (u_cvm_stack_t *)(uintptr_t)mr;
+    ss->ss_sp    = (uint8_t *)(uintptr_t)mr + 4096U;
+    ss->ss_flags = 0;
+    ss->ss_size  = ULEXEC_CVM_ALT_SIZE;
+    *out_mm    = (void *)(uintptr_t)mr;
+    *out_mm_sz = ULEXEC_CVM_MM_SIZE;
+    return (uintptr_t)ss;
+}
+
+void ulexec_cvm_altstack_commit(int slot, void *mm, size_t mm_sz, long clone_ret) {
+    if (slot >= 0 && slot < ULEXEC_CVM_ALT_SLOTS) {
+        uint32_t owner = (clone_ret > 0) ? (uint32_t)clone_ret : 0U;
+        u_atomic_store32_rel(&g_cvm_slot_owner[slot], owner);
+    } else if (mm != NULL) {
+        uintptr_t base = (uintptr_t)mm;
+        int do_unmap = (clone_ret <= 0) ? 1 : 0;
+        uint64_t sm = 0ULL;
+        u_pid_spin_lock_sig(&g_cvm_mm_lock, &sm);
+        for (int i = 0; i < ULEXEC_CVM_MM_SLOTS; i++) {
+            if (g_cvm_mm_slots[i].base == base) {
+                if (clone_ret > 0) {
+                    g_cvm_mm_slots[i].owner = (uint32_t)clone_ret;
+                } else {
+                    g_cvm_mm_slots[i].base  = 0U;
+                    g_cvm_mm_slots[i].size  = 0U;
+                    g_cvm_mm_slots[i].owner = 0U;
+                    ulexec_cvm_mm_recount_locked();
+                }
+                break;
+            }
+        }
+        u_pid_spin_unlock_sig(&g_cvm_mm_lock, sm);
+        if (do_unmap) {
+            raw_syscall(U_NR_munmap, (long)base, (long)mm_sz, 0, 0, 0, 0);
+        }
+    }
+}
+
+int ulexec_is_cvm_altstack(const void *sp) {
+    if (!sp) return 0;
+    uintptr_t a = (uintptr_t)sp;
+    uintptr_t base = (uintptr_t)g_cvm_altstacks;
+    if (a >= base && a < base + sizeof(g_cvm_altstacks)) {
+        return 1;
+    }
+    if (u_atomic_load32_acq(&g_cvm_mm_count) == 0U) return 0;
+    int hit = 0;
+    uint64_t sm = 0ULL;
+    u_pid_spin_lock_sig(&g_cvm_mm_lock, &sm);
+    for (int i = 0; i < ULEXEC_CVM_MM_SLOTS; i++) {
+        uintptr_t mb = g_cvm_mm_slots[i].base;
+        if (mb != 0U && a >= mb && a < mb + g_cvm_mm_slots[i].size) {
+            hit = 1;
+            break;
+        }
+    }
+    u_pid_spin_unlock_sig(&g_cvm_mm_lock, sm);
+    return hit;
+}
+
+int ulexec_cvm_altstack_slot(uintptr_t addr, uintptr_t *lo_out, uintptr_t *hi_out) {
+    uintptr_t base = (uintptr_t)g_cvm_altstacks;
+    if (addr >= base && addr < base + sizeof(g_cvm_altstacks)) {
+        size_t idx = (addr - base) / ULEXEC_CVM_ALT_SIZE;
+        if (idx < ULEXEC_CVM_ALT_SLOTS) {
+            if (lo_out) *lo_out = base + idx * ULEXEC_CVM_ALT_SIZE;
+            if (hi_out) *hi_out = base + (idx + 1U) * ULEXEC_CVM_ALT_SIZE;
+            return (int)idx;
+        }
+    }
+    return -1;
 }
 
 /* =========================================================================

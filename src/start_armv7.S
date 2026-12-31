@@ -70,8 +70,12 @@ raw_clone_trampoline:
     mov     r7, #186            /* __NR_sigaltstack */
     svc     #0
 2:
-    /* Restore guest uc_sigmask (frame[15..16] @ [sp, #60]) via ARM EABI
-     * SYS_rt_sigprocmask (175) before restoring guest regs & resuming guest PC. */
+    /* Restore non-syscall guest regs before unmasking guest signals, and load
+     * guest PC into r12 BEFORE restoring sp so zero reads occur after sp swap. */
+    add     r12, sp, #16
+    ldmia   r12, {r4-r6}
+    add     r12, sp, #32
+    ldmia   r12, {r8-r11, lr}
     mov     r0, #2              /* SIG_SETMASK */
     add     r1, sp, #60         /* &frame[15] = guest uc_sigmask */
     mov     r2, #0              /* oldset = NULL */
@@ -79,10 +83,14 @@ raw_clone_trampoline:
     mov     r7, #175            /* __NR_rt_sigprocmask */
     svc     #0
     mov     r12, sp
-    ldmia   r12, {r0-r11}
-    ldr     lr, [r12, #48]
-    ldr     sp, [r12, #56]
-    ldr     r12, [r12, #52]
+    ldr     r1,  [r12, #4]
+    ldr     r2,  [r12, #8]
+    ldr     r3,  [r12, #12]
+    ldr     r7,  [r12, #28]
+    ldr     r0,  [r12, #56]   /* guest_sp */
+    ldr     r12, [r12, #52]   /* guest_pc */
+    mov     sp,  r0
+    mov     r0,  #0
     bx      r12
 1:
     pop     {r4, r7, pc}

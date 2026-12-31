@@ -65,8 +65,16 @@ raw_clone_trampoline:
     movq    $131, %rax         /* __NR_sigaltstack */
     syscall
 2:
-    /* Restore guest uc_sigmask (frame[14] @ 112(%rsp)) via SYS_rt_sigprocmask (14)
-     * before restoring guest GPRs and resuming guest RIP with rax==0. */
+    /* Restore non-syscall guest GPRs before unmasking guest signals, then
+     * unmask and swap RSP last so zero frame reads follow the SP restore. */
+    movq    0(%rsp),   %rbx
+    movq    8(%rsp),   %rbp
+    movq    16(%rsp),  %r12
+    movq    24(%rsp),  %r13
+    movq    32(%rsp),  %r14
+    movq    40(%rsp),  %r15
+    movq    72(%rsp),  %r8
+    movq    80(%rsp),  %r9
     movq    $14, %rax
     movq    $2, %rdi           /* SIG_SETMASK */
     leaq    112(%rsp), %rsi    /* &frame[14] = guest uc_sigmask */
@@ -75,17 +83,9 @@ raw_clone_trampoline:
     syscall
     xorq    %rax, %rax
     movq    %rsp, %rcx
-    movq    0(%rcx),   %rbx
-    movq    8(%rcx),   %rbp
-    movq    16(%rcx),  %r12
-    movq    24(%rcx),  %r13
-    movq    32(%rcx),  %r14
-    movq    40(%rcx),  %r15
     movq    48(%rcx),  %rdi
     movq    56(%rcx),  %rsi
     movq    64(%rcx),  %rdx
-    movq    72(%rcx),  %r8
-    movq    80(%rcx),  %r9
     movq    88(%rcx),  %r10
     movq    96(%rcx),  %r11
     movq    104(%rcx), %rsp

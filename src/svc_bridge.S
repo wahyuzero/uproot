@@ -18,7 +18,7 @@
  * veneer) while returning the syscall result in x0.
  *
  * All AArch64 C compilation units are built with -mgeneral-regs-only, so
- * sigsys_dispatch_fast() and its callees never touch FP/NEON registers.
+ * sigsys_try_dispatch_fast() and its callees never touch FP/NEON registers.
  */
 
 #if defined(__aarch64__)
@@ -53,18 +53,20 @@ svc_fast_bridge:
     stp     x29, x30, [sp, #144]
     str     x17,      [sp, #160]
 
-    /* Linux AArch64 syscall ABI (x8=nr, x0..x5=a0..a5) ->
-     * AAPCS64 call ABI (x0=nr, x1..x6=a0..a5). */
-    mov     x6, x5
+    /* Linux AArch64 syscall ABI (x8=nr, x0..x4=a0..a4) ->
+     * AAPCS64 call ABI (x0=nr, x1..x5=a0..a4, x6=&out_ret at [sp, #168]). */
+    add     x6, sp, #168
     mov     x5, x4
     mov     x4, x3
     mov     x3, x2
     mov     x2, x1
     mov     x1, x0
     mov     x0, x8
-    bl      sigsys_dispatch_fast
+    bl      sigsys_try_dispatch_fast
+    cbz     w0, .Lfast_bounce
 
-    /* Restore all volatile GPRs & NZCV while keeping return value in x0. */
+    /* Handled: load syscall result into x0 and restore volatile GPRs & NZCV. */
+    ldr     x0,       [sp, #168]
     ldr     x17,      [sp, #160]
     ldp     x29, x30, [sp, #144]
     ldp     x18, x9,  [sp, #128]
@@ -79,6 +81,24 @@ svc_fast_bridge:
     ldr     x1,       [sp, #8]
     add     sp, sp, #176
     ret
+
+.Lfast_bounce:
+    /* Unhandled nr / SUD / vfork: restore ALL guest regs (including x0) and
+     * bounce via non-trampoline svc #0 so outer/inner seccomp-BPF runs. */
+    ldr     x17,      [sp, #160]
+    ldp     x29, x30, [sp, #144]
+    ldp     x18, x9,  [sp, #128]
+    msr     nzcv, x9
+    ldp     x14, x15, [sp, #112]
+    ldp     x12, x13, [sp, #96]
+    ldp     x10, x11, [sp, #80]
+    ldp     x8,  x9,  [sp, #64]
+    ldp     x6,  x7,  [sp, #48]
+    ldp     x4,  x5,  [sp, #32]
+    ldp     x2,  x3,  [sp, #16]
+    ldp     x0,  x1,  [sp, #0]
+    add     sp, sp, #176
+    b       guest_seccomp_bounce_svc
     .size svc_fast_bridge, .-svc_fast_bridge
 
     .balign 4

@@ -21,205 +21,21 @@
  *   CAS + shared futex locks with dead-holder recovery via tgkill(..., 0).
  * ========================================================================= */
 
-#include "ulexec.h"
-
-/* =========================================================================
- * Multi-Arch Linux SysV IPC ABI Constants & Verified Struct Layouts
- * ========================================================================= */
-
-#define U_IPC_PRIVATE         0L
-#define U_IPC_CREAT           01000L
-#define U_IPC_EXCL            02000L
-#define U_IPC_NOWAIT          04000L
-#define U_IPC_RMID            0L
-#define U_IPC_SET             1L
-#define U_IPC_STAT            2L
-#define U_IPC_64              0x100L
-
-#define U_SHM_DEST            01000U
-#define U_SHM_RDONLY          010000L
-#define U_SHM_RND             020000L
-#define U_SHM_REMAP           040000L
-#define U_SHM_EXEC            0100000L
-#define U_SHM_STAT            13L
-#define U_SHM_STAT_ANY        15L
-
-#define U_SEM_UNDO            010000
-#define U_GETPID              11L
-#define U_GETVAL              12L
-#define U_GETALL              13L
-#define U_GETNCNT             14L
-#define U_GETZCNT             15L
-#define U_SETVAL              16L
-#define U_SETALL              17L
-#define U_SEM_STAT            18L
-#define U_SEM_STAT_ANY        20L
-
-#define U_CLOCK_REALTIME      0L
-#define U_CLOCK_MONOTONIC     1L
-
-#define U_LOCK_SH             1L
-#define U_LOCK_EX             2L
-#define U_LOCK_NB             4L
-#define U_LOCK_UN             8L
-
-#define VSHM_MAX_SEGS         64
-#define VSHM_MAX_ATTACH       64
-#define VSHM_MAX_GLOBAL_ATT   256
-#define VSHM_MAX_SEMSETS      32
-#define VSHM_MAX_NSEMS        64
-#define VSHM_MAX_SEMOPS       32
-#define VSHM_MAX_UNDOS        256
-#define VSHM_MAX_WAITERS      128
-#define VSHM_SEMVMX           32767
-
-#define VSHM_SHM_MAGIC        0x53484D34U /* "SHM4" */
-#define VSHM_SEM_MAGIC        0x53454D34U /* "SEM4" */
-
-#define VSHM_PRIV_ID_BASE     0x40000001U
-
-typedef struct {
-    int64_t tv_sec;
-    int64_t tv_nsec;
-} u_timespec64_t;
+#include "vshm_internal.h"
 
 #if defined(__arm__)
-/* Linux 32-bit ARM EABI <asm-generic/ipcbuf.h>, <asm-generic/shmbuf.h>, <asm-generic/sembuf.h>. */
-typedef struct {
-    int32_t  key;            /* offset 0  */
-    uint32_t uid;            /* offset 4  */
-    uint32_t gid;            /* offset 8  */
-    uint32_t cuid;           /* offset 12 */
-    uint32_t cgid;           /* offset 16 */
-    uint16_t mode;           /* offset 20 */
-    uint16_t _pad1;          /* offset 22 */
-    uint16_t seq;            /* offset 24 */
-    uint16_t _pad2;          /* offset 26 */
-    uint32_t _unused1;       /* offset 28 */
-    uint32_t _unused2;       /* offset 32 */
-} u_ipc64_perm_t;
-
-typedef struct {
-    u_ipc64_perm_t shm_perm;       /* offset 0  */
-    uint32_t       shm_segsz;      /* offset 36 */
-    uint32_t       shm_atime;      /* offset 40 */
-    uint32_t       shm_atime_high; /* offset 44 */
-    uint32_t       shm_dtime;      /* offset 48 */
-    uint32_t       shm_dtime_high; /* offset 52 */
-    uint32_t       shm_ctime;      /* offset 56 */
-    uint32_t       shm_ctime_high; /* offset 60 */
-    int32_t        shm_cpid;       /* offset 64 */
-    int32_t        shm_lpid;       /* offset 68 */
-    uint32_t       shm_nattch;     /* offset 72 */
-    uint32_t       _unused4;       /* offset 76 */
-    uint32_t       _unused5;       /* offset 80 */
-} u_shmid64_ds_t;
-
-typedef struct {
-    u_ipc64_perm_t sem_perm;       /* offset 0  */
-    uint32_t       sem_otime;      /* offset 36 */
-    uint32_t       sem_otime_high; /* offset 40 */
-    uint32_t       sem_ctime;      /* offset 44 */
-    uint32_t       sem_ctime_high; /* offset 48 */
-    uint32_t       sem_nsems;      /* offset 52 */
-    uint32_t       _unused3;       /* offset 56 */
-    uint32_t       _unused4;       /* offset 60 */
-} u_semid64_ds_t;
-
-_Static_assert(sizeof(u_ipc64_perm_t) == 36, "arm u_ipc64_perm_t size mismatch");
-_Static_assert(sizeof(u_shmid64_ds_t) == 84, "arm u_shmid64_ds_t size mismatch");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_segsz) == 36, "arm shm_segsz offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_atime) == 40, "arm shm_atime offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_atime_high) == 44, "arm shm_atime_high offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_cpid) == 64, "arm shm_cpid offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_lpid) == 68, "arm shm_lpid offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_nattch) == 72, "arm shm_nattch offset");
-_Static_assert(sizeof(u_semid64_ds_t) == 64, "arm u_semid64_ds_t size mismatch");
-_Static_assert(offsetof(u_semid64_ds_t, sem_otime) == 36, "arm sem_otime offset");
-_Static_assert(offsetof(u_semid64_ds_t, sem_ctime) == 44, "arm sem_ctime offset");
-_Static_assert(offsetof(u_semid64_ds_t, sem_nsems) == 52, "arm sem_nsems offset");
-#else
-/* Verified against host AArch64/x86_64 <linux/ipc.h>: sizeof = 48. */
-typedef struct {
-    int32_t  key;       /* offset 0  */
-    uint32_t uid;       /* offset 4  */
-    uint32_t gid;       /* offset 8  */
-    uint32_t cuid;      /* offset 12 */
-    uint32_t cgid;      /* offset 16 */
-    uint32_t mode;      /* offset 20 */
-    uint16_t seq;       /* offset 24 */
-    uint16_t _pad1;     /* offset 26 */
-    uint32_t _pad2;     /* offset 28 */
-    uint64_t _unused1;  /* offset 32 */
-    uint64_t _unused2;  /* offset 40 */
-} u_ipc64_perm_t;
-
-/* Verified against host AArch64/x86_64 <linux/shm.h>: sizeof = 112. */
-typedef struct {
-    u_ipc64_perm_t shm_perm;    /* offset 0   */
-    uint64_t       shm_segsz;   /* offset 48  */
-    int64_t        shm_atime;   /* offset 56  */
-    int64_t        shm_dtime;   /* offset 64  */
-    int64_t        shm_ctime;   /* offset 72  */
-    int32_t        shm_cpid;    /* offset 80  */
-    int32_t        shm_lpid;    /* offset 84  */
-    uint64_t       shm_nattch;  /* offset 88  */
-    uint64_t       _unused4;    /* offset 96  */
-    uint64_t       _unused5;    /* offset 104 */
-} u_shmid64_ds_t;
-
-_Static_assert(sizeof(u_ipc64_perm_t) == 48, "u_ipc64_perm_t size mismatch");
-_Static_assert(sizeof(u_shmid64_ds_t) == 112, "u_shmid64_ds_t size mismatch");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_segsz) == 48, "shm_segsz offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_cpid) == 80, "shm_cpid offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_lpid) == 84, "shm_lpid offset");
-_Static_assert(offsetof(u_shmid64_ds_t, shm_nattch) == 88, "shm_nattch offset");
-
-#if defined(__x86_64__)
-/* Linux x86_64 <asm/sembuf.h>: sizeof = 104, sem_ctime @ 64, sem_nsems @ 80. */
-typedef struct {
-    u_ipc64_perm_t sem_perm;    /* offset 0  */
-    int64_t        sem_otime;   /* offset 48 */
-    uint64_t       __unused1;   /* offset 56 */
-    int64_t        sem_ctime;   /* offset 64 */
-    uint64_t       __unused2;   /* offset 72 */
-    uint64_t       sem_nsems;   /* offset 80 */
-    uint64_t       __unused3;   /* offset 88 */
-    uint64_t       __unused4;   /* offset 96 */
-} u_semid64_ds_t;
-
-_Static_assert(sizeof(u_semid64_ds_t) == 104, "x86_64 u_semid64_ds_t size mismatch");
-_Static_assert(offsetof(u_semid64_ds_t, sem_otime) == 48, "x86_64 sem_otime offset");
-_Static_assert(offsetof(u_semid64_ds_t, sem_ctime) == 64, "x86_64 sem_ctime offset");
-_Static_assert(offsetof(u_semid64_ds_t, sem_nsems) == 80, "x86_64 sem_nsems offset");
-#else
-/* Verified against host AArch64 <asm-generic/sembuf.h>: sizeof = 88. */
-typedef struct {
-    u_ipc64_perm_t sem_perm;    /* offset 0  */
-    int64_t        sem_otime;   /* offset 48 */
-    int64_t        sem_ctime;   /* offset 56 */
-    uint64_t       sem_nsems;   /* offset 64 */
-    uint64_t       _unused3;    /* offset 72 */
-    uint64_t       _unused4;    /* offset 80 */
-} u_semid64_ds_t;
-
-_Static_assert(sizeof(u_semid64_ds_t) == 88, "aarch64 u_semid64_ds_t size mismatch");
-_Static_assert(offsetof(u_semid64_ds_t, sem_ctime) == 56, "aarch64 sem_ctime offset");
-_Static_assert(offsetof(u_semid64_ds_t, sem_nsems) == 64, "aarch64 sem_nsems offset");
+/* VERIFY-ON-DEVICE(armv7l): legacy non-IPC_64 shmctl/semctl ABI verified via ARM UAPI static_assert; live 32-bit seccomp blocked on 64-bit Android host */
+int vshm_arm_copy_old_set(uintptr_t uptr, size_t sz, u_ipc64_perm_t *dst) {
+    u_ipc_old_perm_t op;
+    if (u_safe_probe_read(uptr, sz) < 0 || u_safe_copy_from_user(&op, uptr, sizeof(op)) < 0) return -U_EFAULT;
+    if (op.uid == 0xffffU || op.gid == 0xffffU) return -U_EINVAL;
+    dst->uid = op.uid; dst->gid = op.gid; dst->mode = op.mode;
+    return 0;
+}
 #endif
-#endif
-
-/* Verified against Linux <linux/sem.h>: sizeof = 6 on all arches. */
-typedef struct {
-    uint16_t sem_num;   /* offset 0 */
-    int16_t  sem_op;    /* offset 2 */
-    int16_t  sem_flg;   /* offset 4 */
-} u_sembuf_t;
-
-_Static_assert(sizeof(u_sembuf_t) == 6, "u_sembuf_t size mismatch");
 
 /* =========================================================================
- * Shared File-Backed Metadata Tables (SHM & SEM) + Local Attach Table
+ * Shared File-Backed SHM Metadata Table + Local Attach Table
  * ========================================================================= */
 
 typedef struct {
@@ -258,53 +74,6 @@ typedef struct {
     vshm_pid_att_t    pid_att[VSHM_MAX_GLOBAL_ATT];
 } vshm_shm_table_t;
 
-typedef struct {
-    uint32_t          in_use;
-    int32_t           semid;
-    int32_t           key;
-    int32_t           nsems;
-    uint32_t          mode;
-    int32_t           last_pid;
-    volatile uint32_t seq;           /* shared futex wait/wake generation counter */
-    uint32_t          _pad;
-    uint32_t          uid;
-    uint32_t          gid;
-    uint32_t          cuid;
-    uint32_t          cgid;
-    int64_t           otime;
-    int64_t           ctime;
-    int32_t           vals[VSHM_MAX_NSEMS];
-} vshm_semset_t;
-
-typedef struct {
-    uint32_t in_use;
-    int32_t  semid;
-    int32_t  pid;       /* host PID */
-    uint16_t sem_num;
-    int16_t  adj;       /* signed adjustment applied if pid exits */
-} vshm_semundo_t;
-
-typedef struct {
-    uint32_t in_use;
-    int32_t  semid;
-    int32_t  pid;       /* host PID */
-    int32_t  tid;       /* host TID */
-    uint16_t sem_num;
-    uint8_t  is_zero;   /* 1 = zcnt waiter, 0 = ncnt waiter */
-    uint8_t  _pad;
-} vshm_semwaiter_t;
-
-typedef struct {
-    volatile uint32_t magic;
-    uint32_t          _pad0;
-    volatile uint64_t lock_owner __attribute__((aligned(8))); /* ((uint64_t)pid << 32) | tid */
-    uint32_t          next_id;
-    uint32_t          _pad1;
-    vshm_semset_t     sets[VSHM_MAX_SEMSETS];
-    vshm_semundo_t    undos[VSHM_MAX_UNDOS];
-    vshm_semwaiter_t  waiters[VSHM_MAX_WAITERS];
-} vshm_sem_table_t;
-
 /* Per-process address->(shmid, size, lock_fd) tracking for shmdt(). */
 typedef struct {
     int      in_use;
@@ -317,6 +86,7 @@ typedef struct {
 
 static volatile uint64_t   g_local_lock_owner __attribute__((aligned(8))) = 0ULL;
 static vshm_local_attach_t g_shm_attach[VSHM_MAX_ATTACH];
+static volatile uint32_t   g_shm_lock_fds[VSHM_MAX_ATTACH];
 static volatile uint32_t   g_active_lock_fds = 0U;
 
 static vshm_shm_table_t *volatile g_shm_tbl = NULL;
@@ -326,14 +96,7 @@ static vshm_sem_table_t *volatile g_sem_tbl = NULL;
  * Signal-Safe, Fork-Safe, Cross-Process Locking
  * ========================================================================= */
 
-static inline int32_t vshm_to_vpid(int32_t host_pid) {
-    if (g_state.init_pid > 0 && host_pid == g_state.init_pid) {
-        return 1;
-    }
-    return host_pid;
-}
-
-static int vshm_pid_is_dead(int32_t pid) {
+int vshm_pid_is_dead(int32_t pid) {
     if (pid <= 0) {
         return 1;
     }
@@ -341,45 +104,58 @@ static int vshm_pid_is_dead(int32_t pid) {
     return (r == -U_ESRCH || r == -U_EPERM) ? 1 : 0;
 }
 
-static int vshm_tid_is_dead(int32_t pid, int32_t tid) {
+int vshm_tid_is_dead(int32_t pid, int32_t tid) {
     if (pid <= 0 || tid <= 0) {
         return 1;
     }
     long r = raw_syscall(U_NR_tgkill, (long)pid, (long)tid, 0, 0, 0, 0);
-    return (r == -U_ESRCH || r == -U_EPERM) ? 1 : 0;
+    return (r == -U_ESRCH) ? 1 : 0;
 }
 
-/* Single atomic 64-bit ((pid << 32) | tid) lock: fork() can NEVER see tid!=0 && pid==0,
- * and FUTEX_WAIT is NEVER invoked with expected value 0. */
+/* Single atomic 64-bit (((fork_gen[7:0]<<24 | pid[23:0]) << 32) | tid) lock:
+ * lower 32 bits = tid for little-endian FUTEX_WAIT; COW fork_gen steals fast;
+ * active CLONE_VM/vfork never steals live holder; dead holder recovered safely. */
 static void vshm_local_lock(uint64_t *saved_mask) {
     u_mask_async_signals(saved_mask);
-    uint32_t my_tid = u_host_tid();
-    uint32_t my_pid = u_host_pid();
-    uint64_t mine   = ((uint64_t)my_pid << 32) | (uint64_t)my_tid;
+    uint32_t my_tid  = u_host_tid();
+    uint32_t my_pid  = u_host_pid() & 0x00FFFFFFU;
+    if (my_pid == 0U) my_pid = 1U;
+    uint32_t cur_gen = u_atomic_load32_acq(&g_state.fork_gen) & 0xFFU;
+    uint64_t mine    = ((uint64_t)((cur_gen << 24) | my_pid) << 32) | (uint64_t)my_tid;
 
     for (uint32_t spin = 0; ; spin++) {
         uint64_t cur = u_atomic_cas64(&g_local_lock_owner, 0ULL, mine);
-        if (cur == 0ULL) {
-            return;
-        }
+        if (cur == 0ULL) return;
         uint32_t h_tid = (uint32_t)(cur & 0xffffffffULL);
-        uint32_t h_pid = (uint32_t)(cur >> 32);
-        /* Fork safety: if holder belonged to parent PID before fork(), steal atomically. */
+        uint32_t h_hi  = (uint32_t)(cur >> 32);
+        uint32_t h_gen = h_hi >> 24;
+        uint32_t h_pid = h_hi & 0x00FFFFFFU;
+        if (h_gen != cur_gen) {
+            if (u_atomic_cas64(&g_local_lock_owner, cur, mine) == cur) return;
+            continue;
+        }
         if (h_pid != my_pid) {
-            if (u_atomic_cas64(&g_local_lock_owner, cur, mine) == cur) {
-                return;
+            if ((u_atomic_load32_acq(&g_state.clone_vm_shared) == 0U &&
+                 u_atomic_load32_acq(&g_state.vfork_active) == 0U) ||
+                (spin >= 64U && (u_pid_is_dead_or_zombie(h_pid) ||
+                                 (h_tid != 0U && vshm_tid_is_dead((int32_t)h_pid, (int32_t)h_tid))))) {
+                if (u_atomic_cas64(&g_local_lock_owner, cur, mine) == cur) return;
+                continue;
             }
+        } else if (spin >= 256U && h_tid != 0U && h_tid != my_tid &&
+                   vshm_tid_is_dead((int32_t)my_pid, (int32_t)h_tid)) {
+            if (u_atomic_cas64(&g_local_lock_owner, cur, mine) == cur) return;
             continue;
         }
-        if (h_tid == 0U) {
-            continue;
-        }
+        if (h_tid == 0U) continue;
         if (spin < 256U) {
-            u_cpu_yield();
+            if ((spin & 31U) == 31U) raw_syscall(U_NR_sched_yield, 0, 0, 0, 0, 0, 0);
+            else u_cpu_yield();
         } else {
             u_timespec_t wts = {0, 1000000L}; /* 1 ms */
-            raw_syscall(U_NR_futex, (long)(uintptr_t)(volatile uint32_t *)&g_local_lock_owner,
-                        U_FUTEX_WAIT, (long)h_tid, (long)(uintptr_t)&wts, 0, 0);
+            long fr = raw_syscall(U_NR_futex, (long)(uintptr_t)(volatile uint32_t *)&g_local_lock_owner,
+                                  U_FUTEX_WAIT, (long)h_tid, (long)(uintptr_t)&wts, 0, 0);
+            if (fr == -U_ENOSYS) raw_syscall(U_NR_nanosleep, (long)(uintptr_t)&wts, 0, 0, 0, 0, 0);
         }
     }
 }
@@ -402,7 +178,7 @@ static const char *vshm_get_dir(void) {
     return "/data/data/com.termux/files/usr/tmp";
 }
 
-static int64_t vshm_now_sec(void) {
+int64_t vshm_now_sec(void) {
     u_timespec_t ts;
     ts.tv_sec = 0;
     ts.tv_nsec = 0;
@@ -413,7 +189,7 @@ static int64_t vshm_now_sec(void) {
     return 0;
 }
 
-static void vshm_now_mono(int64_t *out_sec, int64_t *out_nsec) {
+void vshm_now_mono(int64_t *out_sec, int64_t *out_nsec) {
     u_timespec_t ts;
     ts.tv_sec = 0;
     ts.tv_nsec = 0;
@@ -427,10 +203,10 @@ static void vshm_now_mono(int64_t *out_sec, int64_t *out_nsec) {
     }
 }
 
-static void vshm_get_euid_egid(uint32_t *out_euid, uint32_t *out_egid) {
+void vshm_get_euid_egid(uint32_t *out_euid, uint32_t *out_egid) {
     if (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) {
-        *out_euid = g_state.virt_euid;
-        *out_egid = g_state.virt_egid;
+        *out_euid = ulexec_outer_euid();
+        *out_egid = ulexec_outer_egid();
     } else {
         long u = raw_syscall(U_NR_geteuid, 0, 0, 0, 0, 0, 0);
         long g = raw_syscall(U_NR_getegid, 0, 0, 0, 0, 0, 0);
@@ -461,23 +237,12 @@ static int vshm_in_group(uint32_t target_gid, uint32_t caller_egid) {
         return 1;
     }
     if (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) {
-        if (g_state.virt_groups_set != 0U) {
-            uint32_t n = g_state.virt_ngroups;
-            if (n > ULEXEC_MAX_VIRT_GROUPS) {
-                n = ULEXEC_MAX_VIRT_GROUPS;
-            }
-            for (uint32_t i = 0U; i < n; i++) {
-                if (g_state.virt_groups[i] == target_gid) {
-                    return 1;
-                }
-            }
-        }
-        return 0;
+        return ulexec_in_outer_supp_group(target_gid);
     }
     return vshm_in_host_supp_group(target_gid);
 }
 
-static __attribute__((noinline)) int vshm_ipc_check_perm(
+__attribute__((noinline)) int vshm_ipc_check_perm(
     uint32_t uid, uint32_t gid,
     uint32_t cuid, uint32_t cgid,
     uint32_t mode,
@@ -497,10 +262,6 @@ static __attribute__((noinline)) int vshm_ipc_check_perm(
         granted = mode & 7U;
     }
     return ((req_rwx & ~granted) != 0U) ? -U_EACCES : 0;
-}
-
-static int vshm_ipc_is_owner_or_root(uint32_t uid, uint32_t cuid, uint32_t caller_euid) {
-    return (caller_euid == 0U || caller_euid == uid || caller_euid == cuid) ? 1 : 0;
 }
 
 static int vshm_build_dir_file(const char *filename, char *dst, size_t dst_sz) {
@@ -566,12 +327,16 @@ static long vshm_flock_retry(int fd, long op) {
     return r;
 }
 
-static __attribute__((noinline)) void *vshm_map_shared_table_locked(
+static __attribute__((noinline)) void *vshm_map_shared_table(
     const char *fname,
     size_t      tbl_sz,
-    int        *out_fd
+    int        *out_fd,
+    size_t     *out_map_sz
 ) {
     *out_fd = -1;
+    if (out_map_sz != NULL) {
+        *out_map_sz = 0U;
+    }
     const char *dir = vshm_get_dir();
     raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir, 0700, 0, 0, 0);
 
@@ -614,69 +379,94 @@ static __attribute__((noinline)) void *vshm_map_shared_table_locked(
         return NULL;
     }
     *out_fd = (int)fd;
+    if (out_map_sz != NULL) {
+        *out_map_sz = map_sz;
+    }
     return (void *)(uintptr_t)addr;
 }
 
 static __attribute__((noinline)) vshm_shm_table_t *vshm_ensure_shm_table(void) {
-    vshm_shm_table_t *tbl = g_shm_tbl;
+    vshm_shm_table_t *tbl = __atomic_load_n(&g_shm_tbl, __ATOMIC_ACQUIRE);
     if (tbl != NULL) {
         return tbl;
     }
 
+    /* Perform all blocking syscalls (mkdirat/openat/flock/fstat/ftruncate/mmap)
+     * outside vshm_local_lock so unrelated threads never stall on flock(LOCK_EX). */
+    int lfd = -1;
+    size_t map_sz = 0U;
+    vshm_shm_table_t *cand = (vshm_shm_table_t *)vshm_map_shared_table(
+        ".shm_table.bin", sizeof(vshm_shm_table_t), &lfd, &map_sz);
+    if (cand == NULL) {
+        return __atomic_load_n(&g_shm_tbl, __ATOMIC_ACQUIRE);
+    }
+    if (u_atomic_load32_acq(&cand->magic) != VSHM_SHM_MAGIC) {
+        u_memset(cand, 0, sizeof(*cand));
+        cand->next_key_id  = 1U;
+        cand->next_priv_id = VSHM_PRIV_ID_BASE;
+        u_atomic_store32_rel(&cand->magic, VSHM_SHM_MAGIC);
+    }
+    if (lfd >= 0) {
+        vshm_flock_retry(lfd, U_LOCK_UN);
+        raw_syscall(U_NR_close, lfd, 0, 0, 0, 0, 0);
+    }
+
+    vshm_shm_table_t *dup_unmap = NULL;
     uint64_t saved_mask;
     vshm_local_lock(&saved_mask);
-    tbl = g_shm_tbl;
+    tbl = __atomic_load_n(&g_shm_tbl, __ATOMIC_ACQUIRE);
     if (tbl == NULL) {
-        int lfd = -1;
-        tbl = (vshm_shm_table_t *)vshm_map_shared_table_locked(".shm_table.bin",
-                                                               sizeof(vshm_shm_table_t),
-                                                               &lfd);
-        if (tbl != NULL) {
-            if (u_atomic_load32_acq(&tbl->magic) != VSHM_SHM_MAGIC) {
-                u_memset(tbl, 0, sizeof(*tbl));
-                tbl->next_key_id  = 1U;
-                tbl->next_priv_id = VSHM_PRIV_ID_BASE;
-                u_atomic_store32_rel(&tbl->magic, VSHM_SHM_MAGIC);
-            }
-            if (lfd >= 0) {
-                vshm_flock_retry(lfd, U_LOCK_UN);
-                raw_syscall(U_NR_close, lfd, 0, 0, 0, 0, 0);
-            }
-            g_shm_tbl = tbl;
-        }
+        __atomic_store_n(&g_shm_tbl, cand, __ATOMIC_RELEASE);
+        tbl = cand;
+    } else {
+        dup_unmap = cand;
     }
     vshm_local_unlock(saved_mask);
+
+    if (dup_unmap != NULL && map_sz > 0U) {
+        raw_syscall(U_NR_munmap, (long)(uintptr_t)dup_unmap, (long)map_sz, 0, 0, 0, 0);
+    }
     return tbl;
 }
 
-static __attribute__((noinline)) vshm_sem_table_t *vshm_ensure_sem_table(void) {
-    vshm_sem_table_t *tbl = g_sem_tbl;
+__attribute__((noinline)) vshm_sem_table_t *vshm_ensure_sem_table(void) {
+    vshm_sem_table_t *tbl = __atomic_load_n(&g_sem_tbl, __ATOMIC_ACQUIRE);
     if (tbl != NULL) {
         return tbl;
     }
 
+    int lfd = -1;
+    size_t map_sz = 0U;
+    vshm_sem_table_t *cand = (vshm_sem_table_t *)vshm_map_shared_table(
+        ".sem_table.bin", sizeof(vshm_sem_table_t), &lfd, &map_sz);
+    if (cand == NULL) {
+        return __atomic_load_n(&g_sem_tbl, __ATOMIC_ACQUIRE);
+    }
+    if (u_atomic_load32_acq(&cand->magic) != VSHM_SEM_MAGIC) {
+        u_memset(cand, 0, sizeof(*cand));
+        cand->next_id = 1U;
+        u_atomic_store32_rel(&cand->magic, VSHM_SEM_MAGIC);
+    }
+    if (lfd >= 0) {
+        vshm_flock_retry(lfd, U_LOCK_UN);
+        raw_syscall(U_NR_close, lfd, 0, 0, 0, 0, 0);
+    }
+
+    vshm_sem_table_t *dup_unmap = NULL;
     uint64_t saved_mask;
     vshm_local_lock(&saved_mask);
-    tbl = g_sem_tbl;
+    tbl = __atomic_load_n(&g_sem_tbl, __ATOMIC_ACQUIRE);
     if (tbl == NULL) {
-        int lfd = -1;
-        tbl = (vshm_sem_table_t *)vshm_map_shared_table_locked(".sem_table.bin",
-                                                               sizeof(vshm_sem_table_t),
-                                                               &lfd);
-        if (tbl != NULL) {
-            if (u_atomic_load32_acq(&tbl->magic) != VSHM_SEM_MAGIC) {
-                u_memset(tbl, 0, sizeof(*tbl));
-                tbl->next_id = 1U;
-                u_atomic_store32_rel(&tbl->magic, VSHM_SEM_MAGIC);
-            }
-            if (lfd >= 0) {
-                vshm_flock_retry(lfd, U_LOCK_UN);
-                raw_syscall(U_NR_close, lfd, 0, 0, 0, 0, 0);
-            }
-            g_sem_tbl = tbl;
-        }
+        __atomic_store_n(&g_sem_tbl, cand, __ATOMIC_RELEASE);
+        tbl = cand;
+    } else {
+        dup_unmap = cand;
     }
     vshm_local_unlock(saved_mask);
+
+    if (dup_unmap != NULL && map_sz > 0U) {
+        raw_syscall(U_NR_munmap, (long)(uintptr_t)dup_unmap, (long)map_sz, 0, 0, 0, 0);
+    }
     return tbl;
 }
 
@@ -694,6 +484,7 @@ static vshm_seg_t *vshm_find_seg_locked(vshm_shm_table_t *tbl, int shmid) {
 }
 
 static vshm_seg_t *vshm_find_key_locked(vshm_shm_table_t *tbl, int32_t key) {
+    if (key == (int32_t)U_IPC_PRIVATE) return NULL;
     for (int i = 0; i < VSHM_MAX_SEGS; i++) {
         if (tbl->segs[i].in_use && !tbl->segs[i].removed && tbl->segs[i].key == key) {
             return &tbl->segs[i];
@@ -851,9 +642,10 @@ static void vshm_dec_pid_att_locked(vshm_shm_table_t *tbl, int shmid, int32_t pi
 }
 
 long vshm_shmget(long key, long size, long shmflg) {
-    if (size < 0) {
+    if (size < 0 || vshm_bad_key(key)) {
         return -U_EINVAL;
     }
+    int32_t key32 = (int32_t)key;
 
     vshm_shm_table_t *tbl = vshm_ensure_shm_table();
     if (!tbl) {
@@ -870,8 +662,8 @@ long vshm_shmget(long key, long size, long shmflg) {
     u_shared_futex_lock(&tbl->lock_owner, &saved_mask);
     vshm_sweep_shm_locked(tbl);
 
-    if (key != U_IPC_PRIVATE) {
-        vshm_seg_t *existing = vshm_find_key_locked(tbl, (int32_t)key);
+    if (key32 != (int32_t)U_IPC_PRIVATE) {
+        vshm_seg_t *existing = vshm_find_key_locked(tbl, key32);
         if (existing != NULL) {
             if ((shmflg & U_IPC_CREAT) && (shmflg & U_IPC_EXCL)) {
                 u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
@@ -918,7 +710,7 @@ long vshm_shmget(long key, long size, long shmflg) {
         return -U_ENOMEM;
     }
 
-    int shmid = vshm_alloc_shmid_locked(tbl, (key == U_IPC_PRIVATE) ? 1 : 0);
+    int shmid = vshm_alloc_shmid_locked(tbl, (key32 == (int32_t)U_IPC_PRIVATE) ? 1 : 0);
     if (shmid < 0) {
         u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
         return (long)shmid;
@@ -952,7 +744,7 @@ long vshm_shmget(long key, long size, long shmflg) {
     slot->in_use  = 1U;
     slot->removed = 0U;
     slot->shmid   = shmid;
-    slot->key     = (int32_t)key;
+    slot->key     = key32;
     slot->size    = (uint64_t)size;
     slot->cpid    = pid;
     slot->lpid    = pid;
@@ -984,7 +776,7 @@ static void vshm_unpin_att_on_err(vshm_shm_table_t *tbl, int shmid, int32_t pid)
 }
 
 long vshm_shmat(long shmid, long shmaddr, long shmflg) {
-    if (shmid <= 0) {
+    if (vshm_bad_id(shmid)) {
         return -U_EINVAL;
     }
 
@@ -995,9 +787,15 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
 
     size_t pg = g_state.page_size ? g_state.page_size : 4096U;
     long req_addr = shmaddr;
+    if (req_addr == 0 && (shmflg & U_SHM_REMAP)) {
+        return -U_EINVAL;
+    }
     if (req_addr != 0) {
         if (shmflg & U_SHM_RND) {
             req_addr = (long)((uint64_t)req_addr & ~((uint64_t)pg - 1ULL));
+            if (req_addr == 0) {
+                return -U_EINVAL;
+            }
         } else if (((uint64_t)req_addr & ((uint64_t)pg - 1ULL)) != 0ULL) {
             return -U_EINVAL;
         }
@@ -1033,6 +831,14 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
     vshm_inc_pid_att_locked(tbl, (int)shmid, pid);
     u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
 
+    size_t map_sz = (seg_size > 0ULL) ? (size_t)seg_size : pg;
+    size_t aligned_sz = (map_sz + pg - 1U) & ~(pg - 1U);
+    if (aligned_sz < map_sz ||
+        (req_addr != 0 && sigsys_range_overlaps_internal((uintptr_t)req_addr, aligned_sz))) {
+        vshm_unpin_att_on_err(tbl, (int)shmid, pid);
+        return -U_EINVAL;
+    }
+
     char path[200];
     int perr = vshm_build_path((int)shmid, path, sizeof(path));
     if (perr < 0) {
@@ -1048,11 +854,15 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
         return (fd == -U_ENOENT) ? -U_EINVAL : fd;
     }
 
-    /* Acquire shared flock(LOCK_SH) on backing fd so forked children keep segment pinned
-     * automatically in the kernel even if parent detaches or exits! */
-    vshm_flock_retry((int)fd, U_LOCK_SH | U_LOCK_NB);
+    /* Acquire blocking shared flock(LOCK_SH) on backing fd so concurrent LOCK_EX
+     * probes can never silently drop our pin while forked children remain attached. */
+    long flr = vshm_flock_retry((int)fd, U_LOCK_SH);
+    if (flr < 0 && flr != -U_ENOSYS && flr != -U_EOPNOTSUPP) {
+        raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+        vshm_unpin_att_on_err(tbl, (int)shmid, pid);
+        return flr;
+    }
 
-    size_t map_sz = (seg_size > 0ULL) ? (size_t)seg_size : pg;
     long prot = rdonly ? U_PROT_READ : (U_PROT_READ | U_PROT_WRITE);
     if (shmflg & U_SHM_EXEC) {
         prot |= U_PROT_EXEC;
@@ -1101,23 +911,59 @@ long vshm_shmat(long shmid, long shmaddr, long shmflg) {
 
     int64_t now = vshm_now_sec();
     int recorded = 0;
-    vshm_local_lock(&saved_mask);
-    for (int i = 0; i < VSHM_MAX_ATTACH; i++) {
-        if (!g_shm_attach[i].in_use) {
-            g_shm_attach[i].in_use    = 1;
-            g_shm_attach[i].shmid     = (int)shmid;
-            g_shm_attach[i].owner_pid = pid;
-            g_shm_attach[i].lock_fd   = lock_fd;
-            g_shm_attach[i].addr      = (uint64_t)addr;
-            g_shm_attach[i].size      = map_sz;
-            if (lock_fd >= 0) {
-                g_active_lock_fds++;
+    uint64_t new_s = (uint64_t)(uintptr_t)addr, new_e = new_s + (uint64_t)aligned_sz;
+    for (;;) {
+        int evict_shmid[16], evict_fd[16], n_evict = 0;
+        int32_t evict_owner[16];
+        vshm_local_lock(&saved_mask);
+        if (req_addr != 0 && (shmflg & U_SHM_REMAP)) {
+            for (int i = 0; i < VSHM_MAX_ATTACH && n_evict < 16; i++) {
+                if (!g_shm_attach[i].in_use) continue;
+                uint64_t os = g_shm_attach[i].addr;
+                uint64_t oe = os + (uint64_t)((g_shm_attach[i].size + pg - 1U) & ~(pg - 1U));
+                if (os < new_e && new_s < oe) {
+                    if (g_shm_attach[i].lock_fd >= 0) {
+                        u_atomic_store32_rel(&g_shm_lock_fds[i], 0U);
+                        uint32_t cur = u_atomic_load32_acq(&g_active_lock_fds);
+                        if (cur > 0U) {
+                            u_atomic_store32_rel(&g_active_lock_fds, cur - 1U);
+                        }
+                    }
+                    evict_shmid[n_evict] = g_shm_attach[i].shmid;
+                    evict_fd[n_evict]    = g_shm_attach[i].lock_fd;
+                    evict_owner[n_evict] = g_shm_attach[i].owner_pid;
+                    n_evict++;
+                    g_shm_attach[i].in_use = 0;
+                }
             }
-            recorded = 1;
+        }
+        if (n_evict == 0) {
+            for (int i = 0; i < VSHM_MAX_ATTACH; i++) {
+                if (!g_shm_attach[i].in_use) {
+                    g_shm_attach[i].in_use    = 1;
+                    g_shm_attach[i].shmid     = (int)shmid;
+                    g_shm_attach[i].owner_pid = pid;
+                    g_shm_attach[i].lock_fd   = lock_fd;
+                    g_shm_attach[i].addr      = (uint64_t)(uintptr_t)addr;
+                    g_shm_attach[i].size      = map_sz;
+                    if (lock_fd >= 0) {
+                        u_atomic_store32_rel(&g_shm_lock_fds[i], (uint32_t)lock_fd + 1U);
+                        u_atomic_store32_rel(&g_active_lock_fds,
+                                             u_atomic_load32_acq(&g_active_lock_fds) + 1U);
+                    }
+                    recorded = 1;
+                    break;
+                }
+            }
+            vshm_local_unlock(saved_mask);
             break;
         }
+        vshm_local_unlock(saved_mask);
+        for (int i = 0; i < n_evict; i++) {
+            if (evict_fd[i] >= 0) raw_syscall(U_NR_close, evict_fd[i], 0, 0, 0, 0, 0);
+            if (evict_owner[i] == pid) vshm_unpin_att_on_err(tbl, evict_shmid[i], pid);
+        }
     }
-    vshm_local_unlock(saved_mask);
 
     if (!recorded) {
         raw_syscall(U_NR_munmap, addr, (long)map_sz, 0, 0, 0, 0);
@@ -1151,15 +997,19 @@ long vshm_shmdt(long shmaddr) {
 
     vshm_local_lock(&saved_mask);
     for (int i = 0; i < VSHM_MAX_ATTACH; i++) {
-        if (g_shm_attach[i].in_use && g_shm_attach[i].addr == (uint64_t)shmaddr) {
+        if (g_shm_attach[i].in_use && g_shm_attach[i].addr == (uint64_t)(uintptr_t)shmaddr) {
             map_sz    = g_shm_attach[i].size;
             shmid     = g_shm_attach[i].shmid;
             owner_pid = g_shm_attach[i].owner_pid;
             lock_fd   = g_shm_attach[i].lock_fd;
             g_shm_attach[i].lock_fd = -1;
             g_shm_attach[i].in_use  = 0;
-            if (lock_fd >= 0 && g_active_lock_fds > 0U) {
-                g_active_lock_fds--;
+            u_atomic_store32_rel(&g_shm_lock_fds[i], 0U);
+            if (lock_fd >= 0) {
+                uint32_t cur = u_atomic_load32_acq(&g_active_lock_fds);
+                if (cur > 0U) {
+                    u_atomic_store32_rel(&g_active_lock_fds, cur - 1U);
+                }
             }
             found = 1;
             break;
@@ -1203,22 +1053,20 @@ long vshm_shmdt(long shmaddr) {
     return (ur < 0) ? ur : 0;
 }
 
-/* Protect active vshm lock_fds from guest close()/close_range()/dup2()/dup3(). */
+/* Protect active vshm lock_fds from guest close()/close_range()/dup2()/dup3()
+ * via lock-free atomic snapshot (async-signal-safe for svc_fast_bridge/sigsys_handler). */
 int vshm_is_lock_fd(int fd) {
-    if (fd < 0 || !(g_state.cfg.flags & ULEXEC_FLAG_VSHM) || g_active_lock_fds == 0U) {
+    if (fd < 0 || !(g_state.cfg.flags & ULEXEC_FLAG_VSHM) ||
+        u_atomic_load32_acq(&g_active_lock_fds) == 0U) {
         return 0;
     }
-    uint64_t saved_mask;
-    int found = 0;
-    vshm_local_lock(&saved_mask);
+    uint32_t target = (uint32_t)fd + 1U;
     for (int i = 0; i < VSHM_MAX_ATTACH; i++) {
-        if (g_shm_attach[i].in_use && g_shm_attach[i].lock_fd == fd) {
-            found = 1;
-            break;
+        if (u_atomic_load32_acq(&g_shm_lock_fds[i]) == target) {
+            return 1;
         }
     }
-    vshm_local_unlock(saved_mask);
-    return found;
+    return 0;
 }
 
 int vshm_has_attachments(void) {
@@ -1230,7 +1078,8 @@ int vshm_has_attachments(void) {
 
 int vshm_collect_lock_fds(unsigned int first, unsigned int last,
                           unsigned int *out_fds, int cap) {
-    if (!(g_state.cfg.flags & ULEXEC_FLAG_VSHM) || g_active_lock_fds == 0U ||
+    if (!(g_state.cfg.flags & ULEXEC_FLAG_VSHM) ||
+        u_atomic_load32_acq(&g_active_lock_fds) == 0U ||
         !out_fds || cap <= 0) {
         return 0;
     }
@@ -1309,11 +1158,14 @@ void vshm_on_execve_cleanup(void) {
 
 long vshm_shmctl(long shmid, long cmd, long buf) {
     long real_cmd = cmd & ~U_IPC_64;
+#if defined(__arm__)
+    int is_ipc64 = (cmd & U_IPC_64) ? 1 : 0;
+#endif
     if (real_cmd == U_SHM_STAT || real_cmd == U_SHM_STAT_ANY) {
         if (shmid < 0 || shmid >= (long)VSHM_MAX_SEGS) {
             return -U_EINVAL;
         }
-    } else if (shmid <= 0) {
+    } else if (vshm_bad_id(shmid)) {
         return -U_EINVAL;
     }
 
@@ -1359,9 +1211,16 @@ long vshm_shmctl(long shmid, long cmd, long buf) {
             return -U_EFAULT;
         }
         u_shmid64_ds_t in;
-        u_memcpy(&in, (const void *)(uintptr_t)buf, sizeof(in));
-        if (in.shm_perm.uid == 0xffffffffU || in.shm_perm.gid == 0xffffffffU) {
-            return -U_EINVAL;
+        u_memset(&in, 0, sizeof(in));
+#if defined(__arm__)
+        if (!is_ipc64) {
+            int oerr = vshm_arm_copy_old_set((uintptr_t)buf, sizeof(u_shmid_old_ds_t), &in.shm_perm);
+            if (oerr < 0) return (long)oerr;
+        } else
+#endif
+        {
+            if (u_safe_copy_from_user(&in, (uintptr_t)buf, sizeof(in)) < 0) return -U_EFAULT;
+            if (in.shm_perm.uid == 0xffffffffU || in.shm_perm.gid == 0xffffffffU) return -U_EINVAL;
         }
 
         u_shared_futex_lock(&tbl->lock_owner, &saved_mask);
@@ -1441,899 +1300,26 @@ long vshm_shmctl(long shmid, long cmd, long buf) {
         ds.shm_cpid       = vshm_to_vpid(snap.cpid);
         ds.shm_lpid       = vshm_to_vpid(snap.lpid);
 
-        u_memcpy((void *)(uintptr_t)buf, &ds, sizeof(ds));
+#if defined(__arm__)
+        if (!is_ipc64) {
+            u_shmid_old_ds_t ods;
+            u_memset(&ods, 0, sizeof(ods));
+            vshm_pack_old_perm(&ods.shm_perm, &ds.shm_perm);
+            ods.shm_segsz = (int32_t)snap.size; ods.shm_atime = (int32_t)snap.atime;
+            ods.shm_dtime = (int32_t)snap.dtime; ods.shm_ctime = (int32_t)snap.ctime;
+            ods.shm_cpid = (uint16_t)ds.shm_cpid; ods.shm_lpid = (uint16_t)ds.shm_lpid;
+            ods.shm_nattch = (uint16_t)((nattch > 0xffffULL) ? 0xffffU : nattch);
+            if (u_safe_copy_to_user((uintptr_t)buf, &ods, sizeof(ods)) < 0) return -U_EFAULT;
+            return (real_cmd == U_IPC_STAT) ? 0L : (long)snap.shmid;
+        }
+#endif
+        if (u_safe_copy_to_user((uintptr_t)buf, &ds, sizeof(ds)) < 0) {
+            return -U_EFAULT;
+        }
         return (real_cmd == U_IPC_STAT) ? 0L : (long)snap.shmid;
     }
 
     return -U_EINVAL;
-}
-
-/* =========================================================================
- * SysV Semaphore Emulation — Shared File-Backed, Futex Blocking & SEM_UNDO
- * ========================================================================= */
-
-static vshm_semset_t *vshm_find_sem_by_id_locked(vshm_sem_table_t *tbl, int semid) {
-    for (int i = 0; i < VSHM_MAX_SEMSETS; i++) {
-        if (tbl->sets[i].in_use && tbl->sets[i].semid == semid) {
-            return &tbl->sets[i];
-        }
-    }
-    return NULL;
-}
-
-/* Sweep dead-PID SEM_UNDO entries, applying adjustments and waking affected sets. */
-static void vshm_sweep_dead_undos_locked(vshm_sem_table_t *tbl, uint32_t *woke_mask) {
-    int32_t checked_dead[16];
-    int     n_dead = 0;
-    int32_t checked_alive[16];
-    int     n_alive = 0;
-
-    for (int i = 0; i < VSHM_MAX_UNDOS; i++) {
-        if (!tbl->undos[i].in_use) {
-            continue;
-        }
-        int32_t pid = tbl->undos[i].pid;
-        int is_dead = -1;
-        for (int k = 0; k < n_dead; k++) {
-            if (checked_dead[k] == pid) { is_dead = 1; break; }
-        }
-        if (is_dead < 0) {
-            for (int k = 0; k < n_alive; k++) {
-                if (checked_alive[k] == pid) { is_dead = 0; break; }
-            }
-        }
-        if (is_dead < 0) {
-            is_dead = vshm_pid_is_dead(pid);
-            if (is_dead && n_dead < 16) checked_dead[n_dead++] = pid;
-            else if (!is_dead && n_alive < 16) checked_alive[n_alive++] = pid;
-        }
-        if (!is_dead) {
-            continue;
-        }
-
-        /* Apply undo adjustment if target semaphore set still exists. */
-        int32_t  sid = tbl->undos[i].semid;
-        uint16_t num = tbl->undos[i].sem_num;
-        int16_t  adj = tbl->undos[i].adj;
-        tbl->undos[i].in_use = 0U;
-        tbl->undos[i].adj    = 0;
-
-        for (int s = 0; s < VSHM_MAX_SEMSETS; s++) {
-            if (tbl->sets[s].in_use && tbl->sets[s].semid == sid &&
-                (int32_t)num < tbl->sets[s].nsems) {
-                int32_t nv = tbl->sets[s].vals[num] + (int32_t)adj;
-                if (nv < 0) nv = 0;
-                if (nv > VSHM_SEMVMX) nv = VSHM_SEMVMX;
-                tbl->sets[s].vals[num] = nv;
-                u_atomic_add32_acqrel(&tbl->sets[s].seq, 1U);
-                if (woke_mask != NULL && s < 32) {
-                    *woke_mask |= (1U << (uint32_t)s);
-                }
-                break;
-            }
-        }
-    }
-}
-
-static void vshm_wake_sem_mask(vshm_sem_table_t *tbl, uint32_t woke_mask) {
-    for (int s = 0; s < VSHM_MAX_SEMSETS && woke_mask != 0U; s++) {
-        if (woke_mask & (1U << (uint32_t)s)) {
-            raw_syscall(U_NR_futex, (long)(uintptr_t)&tbl->sets[s].seq,
-                        U_FUTEX_WAKE, 0x7fffffffL, 0, 0, 0);
-            woke_mask &= ~(1U << (uint32_t)s);
-        }
-    }
-}
-
-static void vshm_clear_undos_for_sem_locked(vshm_sem_table_t *tbl, int semid, int semnum_or_all) {
-    for (int i = 0; i < VSHM_MAX_UNDOS; i++) {
-        if (tbl->undos[i].in_use && tbl->undos[i].semid == semid) {
-            if (semnum_or_all < 0 || (int)tbl->undos[i].sem_num == semnum_or_all) {
-                tbl->undos[i].in_use = 0U;
-                tbl->undos[i].adj    = 0;
-            }
-        }
-    }
-}
-
-/* Sweep dead waiter threads (SIGKILLed during semop wait) so ncnt/zcnt never leak. */
-static void vshm_sweep_dead_waiters_locked(vshm_sem_table_t *tbl) {
-    for (int i = 0; i < VSHM_MAX_WAITERS; i++) {
-        if (!tbl->waiters[i].in_use) {
-            continue;
-        }
-        if (vshm_tid_is_dead(tbl->waiters[i].pid, tbl->waiters[i].tid)) {
-            tbl->waiters[i].in_use = 0U;
-        }
-    }
-}
-
-static void vshm_clear_waiters_for_sem_locked(vshm_sem_table_t *tbl, int semid) {
-    for (int i = 0; i < VSHM_MAX_WAITERS; i++) {
-        if (tbl->waiters[i].in_use && tbl->waiters[i].semid == semid) {
-            tbl->waiters[i].in_use = 0U;
-        }
-    }
-}
-
-static int vshm_register_waiter_locked(vshm_sem_table_t *tbl, int semid,
-                                       int32_t pid, int32_t tid,
-                                       uint16_t sem_num, int is_zero) {
-    int slot = -1;
-    for (int i = 0; i < VSHM_MAX_WAITERS; i++) {
-        if (!tbl->waiters[i].in_use) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        vshm_sweep_dead_waiters_locked(tbl);
-        for (int i = 0; i < VSHM_MAX_WAITERS; i++) {
-            if (!tbl->waiters[i].in_use) {
-                slot = i;
-                break;
-            }
-        }
-    }
-    if (slot >= 0) {
-        tbl->waiters[slot].in_use  = 1U;
-        tbl->waiters[slot].semid   = semid;
-        tbl->waiters[slot].pid     = pid;
-        tbl->waiters[slot].tid     = tid;
-        tbl->waiters[slot].sem_num = sem_num;
-        tbl->waiters[slot].is_zero = is_zero ? 1U : 0U;
-    }
-    return slot;
-}
-
-static uint32_t vshm_count_waiters_locked(vshm_sem_table_t *tbl, int semid,
-                                          uint16_t sem_num, int is_zero) {
-    vshm_sweep_dead_waiters_locked(tbl);
-    uint32_t cnt = 0U;
-    for (int i = 0; i < VSHM_MAX_WAITERS; i++) {
-        if (tbl->waiters[i].in_use &&
-            tbl->waiters[i].semid == semid &&
-            tbl->waiters[i].sem_num == sem_num &&
-            (int)tbl->waiters[i].is_zero == (is_zero ? 1 : 0)) {
-            cnt++;
-        }
-    }
-    return cnt;
-}
-
-/* Check or apply SEM_UNDO adjustment for (semid, pid, sem_num, delta).
- * If commit == 0: only checks range & capacity. Returns 0 on ok, negative errno on error. */
-static int vshm_undo_adjust_locked(vshm_sem_table_t *tbl, int semid, int32_t pid,
-                                   uint16_t sem_num, int32_t delta, int commit) {
-    if (delta == 0) {
-        return 0;
-    }
-    int free_idx = -1;
-    for (int i = 0; i < VSHM_MAX_UNDOS; i++) {
-        if (tbl->undos[i].in_use &&
-            tbl->undos[i].semid == semid &&
-            tbl->undos[i].pid == pid &&
-            tbl->undos[i].sem_num == sem_num) {
-            int32_t nv = (int32_t)tbl->undos[i].adj + delta;
-            if (nv < -VSHM_SEMVMX || nv > VSHM_SEMVMX) {
-                return -U_ERANGE;
-            }
-            if (commit) {
-                if (nv == 0) {
-                    tbl->undos[i].in_use = 0U;
-                    tbl->undos[i].adj    = 0;
-                } else {
-                    tbl->undos[i].adj = (int16_t)nv;
-                }
-            }
-            return 0;
-        }
-        if (free_idx < 0 && !tbl->undos[i].in_use) {
-            free_idx = i;
-        }
-    }
-    if (delta < -VSHM_SEMVMX || delta > VSHM_SEMVMX) {
-        return -U_ERANGE;
-    }
-    if (free_idx < 0) {
-        return -U_ENOMEM;
-    }
-    if (commit) {
-        tbl->undos[free_idx].in_use  = 1U;
-        tbl->undos[free_idx].semid   = semid;
-        tbl->undos[free_idx].pid     = pid;
-        tbl->undos[free_idx].sem_num = sem_num;
-        tbl->undos[free_idx].adj     = (int16_t)delta;
-    }
-    return 0;
-}
-
-long vshm_semget(long key, long nsems, long semflg) {
-    if (nsems < 0 || nsems > VSHM_MAX_NSEMS) {
-        return -U_EINVAL;
-    }
-
-    vshm_sem_table_t *tbl = vshm_ensure_sem_table();
-    if (!tbl) {
-        return -U_ENOMEM;
-    }
-
-    int64_t  now = vshm_now_sec();
-    uint32_t caller_euid = 0U, caller_egid = 0U;
-    vshm_get_euid_egid(&caller_euid, &caller_egid);
-    uint32_t raw_mode = (uint32_t)(semflg & 0777L);
-    uint64_t saved_mask;
-    uint32_t woke_mask = 0U;
-
-    u_shared_futex_lock(&tbl->lock_owner, &saved_mask);
-    vshm_sweep_dead_undos_locked(tbl, &woke_mask);
-
-    if (key != U_IPC_PRIVATE) {
-        for (int i = 0; i < VSHM_MAX_SEMSETS; i++) {
-            if (tbl->sets[i].in_use && tbl->sets[i].key == (int32_t)key) {
-                if ((semflg & U_IPC_CREAT) && (semflg & U_IPC_EXCL)) {
-                    u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-                    vshm_wake_sem_mask(tbl, woke_mask);
-                    return -U_EEXIST;
-                }
-                if (nsems > 0 && nsems > tbl->sets[i].nsems) {
-                    u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-                    vshm_wake_sem_mask(tbl, woke_mask);
-                    return -U_EINVAL;
-                }
-                uint32_t req = ((raw_mode >> 6) | (raw_mode >> 3) | raw_mode) & 7U;
-                if (vshm_ipc_check_perm(tbl->sets[i].uid, tbl->sets[i].gid,
-                                        tbl->sets[i].cuid, tbl->sets[i].cgid,
-                                        tbl->sets[i].mode,
-                                        caller_euid, caller_egid, req) < 0) {
-                    u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-                    vshm_wake_sem_mask(tbl, woke_mask);
-                    return -U_EACCES;
-                }
-                long id = (long)tbl->sets[i].semid;
-                u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-                vshm_wake_sem_mask(tbl, woke_mask);
-                return id;
-            }
-        }
-        if (!(semflg & U_IPC_CREAT)) {
-            u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-            vshm_wake_sem_mask(tbl, woke_mask);
-            return -U_ENOENT;
-        }
-    }
-
-    if (nsems <= 0) {
-        u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-        vshm_wake_sem_mask(tbl, woke_mask);
-        return -U_EINVAL;
-    }
-
-    vshm_semset_t *slot = NULL;
-    for (int i = 0; i < VSHM_MAX_SEMSETS; i++) {
-        if (!tbl->sets[i].in_use) {
-            slot = &tbl->sets[i];
-            break;
-        }
-    }
-    if (slot == NULL) {
-        u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-        vshm_wake_sem_mask(tbl, woke_mask);
-        return -U_ENOMEM;
-    }
-
-    uint32_t next_id = tbl->next_id++;
-    if (next_id == 0U || next_id > 0x7fffffffU) {
-        next_id = 1U;
-        tbl->next_id = 2U;
-    }
-    /* Avoid colliding with an active semid if sequence wrapped. */
-    while (vshm_find_sem_by_id_locked(tbl, (int)next_id) != NULL) {
-        next_id++;
-        if (next_id == 0U || next_id > 0x7fffffffU) {
-            next_id = 1U;
-        }
-    }
-    tbl->next_id = next_id + 1U;
-
-    uint32_t old_seq = slot->seq;
-    u_memset(slot, 0, sizeof(*slot));
-    slot->in_use = 1U;
-    slot->semid  = (int32_t)next_id;
-    slot->key    = (int32_t)key;
-    slot->nsems  = (int32_t)nsems;
-    slot->mode   = raw_mode;
-    slot->uid    = caller_euid;
-    slot->gid    = caller_egid;
-    slot->cuid   = caller_euid;
-    slot->cgid   = caller_egid;
-    slot->ctime  = now;
-    slot->seq    = old_seq + 1U;
-
-    long id = (long)slot->semid;
-    u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-    vshm_wake_sem_mask(tbl, woke_mask);
-    return id;
-}
-
-long vshm_semctl(long semid, long semnum, long cmd, long arg) {
-    long real_cmd = cmd & ~U_IPC_64;
-    if (real_cmd == U_SEM_STAT || real_cmd == U_SEM_STAT_ANY) {
-        if (semid < 0 || semid >= (long)VSHM_MAX_SEMSETS) {
-            return -U_EINVAL;
-        }
-    } else if (semid <= 0) {
-        return -U_EINVAL;
-    }
-
-    vshm_sem_table_t *tbl = vshm_ensure_sem_table();
-    if (!tbl) {
-        return -U_ENOMEM;
-    }
-
-    uint32_t caller_euid = 0U, caller_egid = 0U;
-    vshm_get_euid_egid(&caller_euid, &caller_egid);
-
-    long     ret = -U_EINVAL;
-    uint64_t saved_mask;
-    uint32_t woke_mask = 0U;
-    volatile uint32_t *wake_seq = NULL;
-
-    u_shared_futex_lock(&tbl->lock_owner, &saved_mask);
-    vshm_sweep_dead_undos_locked(tbl, &woke_mask);
-
-    vshm_semset_t *set = (real_cmd == U_SEM_STAT || real_cmd == U_SEM_STAT_ANY)
-                             ? (tbl->sets[semid].in_use ? &tbl->sets[semid] : NULL)
-                             : vshm_find_sem_by_id_locked(tbl, (int)semid);
-    if (set == NULL) {
-        u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-        vshm_wake_sem_mask(tbl, woke_mask);
-        return -U_EINVAL;
-    }
-
-    switch (real_cmd) {
-    case U_IPC_RMID:
-        if (!vshm_ipc_is_owner_or_root(set->uid, set->cuid, caller_euid)) {
-            ret = -U_EPERM;
-        } else {
-            vshm_clear_undos_for_sem_locked(tbl, (int)set->semid, -1);
-            vshm_clear_waiters_for_sem_locked(tbl, (int)set->semid);
-            set->in_use = 0U;
-            u_atomic_add32_acqrel(&set->seq, 1U);
-            wake_seq = &set->seq;
-            ret = 0;
-        }
-        break;
-
-    case U_IPC_SET:
-        if (arg == 0) {
-            ret = -U_EFAULT;
-        } else {
-            u_semid64_ds_t in;
-            u_memcpy(&in, (const void *)(uintptr_t)arg, sizeof(in));
-            if (in.sem_perm.uid == 0xffffffffU || in.sem_perm.gid == 0xffffffffU) {
-                ret = -U_EINVAL;
-            } else if (!vshm_ipc_is_owner_or_root(set->uid, set->cuid, caller_euid)) {
-                ret = -U_EPERM;
-            } else {
-                set->uid   = in.sem_perm.uid;
-                set->gid   = in.sem_perm.gid;
-                set->mode  = (uint32_t)in.sem_perm.mode & 0777U;
-                set->ctime = vshm_now_sec();
-                ret = 0;
-            }
-        }
-        break;
-
-    case U_IPC_STAT:
-    case U_SEM_STAT:
-    case U_SEM_STAT_ANY:
-        if (real_cmd != U_SEM_STAT_ANY &&
-            vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 4U) < 0) {
-            ret = -U_EACCES;
-        } else if (arg == 0) {
-            ret = -U_EFAULT;
-        } else {
-            u_semid64_ds_t ds;
-            u_memset(&ds, 0, sizeof(ds));
-            ds.sem_perm.key  = set->key;
-            ds.sem_perm.uid  = set->uid;
-            ds.sem_perm.gid  = set->gid;
-            ds.sem_perm.cuid = set->cuid;
-            ds.sem_perm.cgid = set->cgid;
-#if defined(__arm__)
-            ds.sem_perm.mode  = (uint16_t)(set->mode & 0777U);
-            ds.sem_otime      = (uint32_t)((uint64_t)set->otime & 0xffffffffULL);
-            ds.sem_otime_high = (uint32_t)((uint64_t)set->otime >> 32);
-            ds.sem_ctime      = (uint32_t)((uint64_t)set->ctime & 0xffffffffULL);
-            ds.sem_ctime_high = (uint32_t)((uint64_t)set->ctime >> 32);
-            ds.sem_nsems      = (uint32_t)set->nsems;
-#else
-            ds.sem_perm.mode  = set->mode & 0777U;
-            ds.sem_otime      = set->otime;
-            ds.sem_ctime      = set->ctime;
-            ds.sem_nsems      = (uint64_t)set->nsems;
-#endif
-            u_memcpy((void *)(uintptr_t)arg, &ds, sizeof(ds));
-            ret = (real_cmd == U_IPC_STAT) ? 0L : (long)set->semid;
-        }
-        break;
-
-    case U_GETPID:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 4U) < 0) {
-            ret = -U_EACCES;
-        } else if (semnum < 0 || semnum >= set->nsems) {
-            ret = -U_EINVAL;
-        } else {
-            ret = (long)vshm_to_vpid(set->last_pid);
-        }
-        break;
-
-    case U_GETVAL:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 4U) < 0) {
-            ret = -U_EACCES;
-        } else if (semnum < 0 || semnum >= set->nsems) {
-            ret = -U_EINVAL;
-        } else {
-            ret = (long)set->vals[semnum];
-        }
-        break;
-
-    case U_SETVAL:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 2U) < 0) {
-            ret = -U_EACCES;
-        } else if (semnum < 0 || semnum >= set->nsems) {
-            ret = -U_EINVAL;
-        } else {
-            int val = (int)arg;
-            if (val < 0 || val > VSHM_SEMVMX) {
-                ret = -U_ERANGE;
-            } else {
-                set->vals[semnum] = val;
-                set->ctime = vshm_now_sec();
-                vshm_clear_undos_for_sem_locked(tbl, (int)set->semid, (int)semnum);
-                u_atomic_add32_acqrel(&set->seq, 1U);
-                wake_seq = &set->seq;
-                ret = 0;
-            }
-        }
-        break;
-
-    case U_GETALL:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 4U) < 0) {
-            ret = -U_EACCES;
-        } else if (arg == 0) {
-            ret = -U_EFAULT;
-        } else {
-            uint16_t *arr = (uint16_t *)(uintptr_t)arg;
-            for (int i = 0; i < set->nsems; i++) {
-                arr[i] = (uint16_t)set->vals[i];
-            }
-            ret = 0;
-        }
-        break;
-
-    case U_SETALL:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 2U) < 0) {
-            ret = -U_EACCES;
-        } else if (arg == 0) {
-            ret = -U_EFAULT;
-        } else {
-            const uint16_t *arr = (const uint16_t *)(uintptr_t)arg;
-            int bad = 0;
-            for (int i = 0; i < set->nsems; i++) {
-                if ((int)arr[i] > VSHM_SEMVMX) {
-                    bad = 1;
-                    break;
-                }
-            }
-            if (bad) {
-                ret = -U_ERANGE;
-            } else {
-                for (int i = 0; i < set->nsems; i++) {
-                    set->vals[i] = (int32_t)arr[i];
-                }
-                set->ctime = vshm_now_sec();
-                vshm_clear_undos_for_sem_locked(tbl, (int)set->semid, -1);
-                u_atomic_add32_acqrel(&set->seq, 1U);
-                wake_seq = &set->seq;
-                ret = 0;
-            }
-        }
-        break;
-
-    case U_GETNCNT:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 4U) < 0) {
-            ret = -U_EACCES;
-        } else if (semnum < 0 || semnum >= set->nsems) {
-            ret = -U_EINVAL;
-        } else {
-            ret = (long)vshm_count_waiters_locked(tbl, (int)set->semid, (uint16_t)semnum, 0);
-        }
-        break;
-
-    case U_GETZCNT:
-        if (vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                                set->mode, caller_euid, caller_egid, 4U) < 0) {
-            ret = -U_EACCES;
-        } else if (semnum < 0 || semnum >= set->nsems) {
-            ret = -U_EINVAL;
-        } else {
-            ret = (long)vshm_count_waiters_locked(tbl, (int)set->semid, (uint16_t)semnum, 1);
-        }
-        break;
-
-    default:
-        ret = -U_EINVAL;
-        break;
-    }
-
-    u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-    if (wake_seq != NULL) {
-        raw_syscall(U_NR_futex, (long)(uintptr_t)wake_seq,
-                    U_FUTEX_WAKE, 0x7fffffffL, 0, 0, 0);
-    }
-    vshm_wake_sem_mask(tbl, woke_mask);
-    return ret;
-}
-
-static __attribute__((noinline)) int vshm_semop_check_perm_locked(
-    const vshm_semset_t *set,
-    const u_sembuf_t    *ops,
-    long                 nsops
-) {
-    uint32_t caller_euid = 0U, caller_egid = 0U;
-    vshm_get_euid_egid(&caller_euid, &caller_egid);
-    uint32_t req_rwx = 0U;
-    for (long i = 0; i < nsops; i++) {
-        req_rwx |= (ops[i].sem_op != 0) ? 2U : 4U;
-    }
-    return vshm_ipc_check_perm(set->uid, set->gid, set->cuid, set->cgid,
-                               set->mode, caller_euid, caller_egid, req_rwx);
-}
-
-/* Internal semtimedop core with 64-bit monotonic deadline support. */
-static long vshm_semtimedop_core(long semid, long sops_ptr, long nsops,
-                                 int has_timeout, int64_t rel_sec, int64_t rel_nsec) {
-    if (semid <= 0 || nsops <= 0) {
-        return -U_EINVAL;
-    }
-    if (nsops > VSHM_MAX_SEMOPS) {
-        return -U_ERANGE;
-    }
-    if (sops_ptr == 0) {
-        return -U_EFAULT;
-    }
-    if (has_timeout) {
-        if (rel_sec < 0 || rel_nsec < 0 || rel_nsec >= 1000000000LL) {
-            return -U_EINVAL;
-        }
-    }
-
-    vshm_sem_table_t *tbl = vshm_ensure_sem_table();
-    if (!tbl) {
-        return -U_ENOMEM;
-    }
-
-    int64_t dl_sec = 0, dl_nsec = 0;
-    if (has_timeout) {
-        int64_t now_s = 0, now_ns = 0;
-        vshm_now_mono(&now_s, &now_ns);
-        dl_sec  = now_s + rel_sec;
-        dl_nsec = now_ns + rel_nsec;
-        if (dl_nsec >= 1000000000LL) {
-            dl_sec++;
-            dl_nsec -= 1000000000LL;
-        }
-    }
-
-    const u_sembuf_t *ops = (const u_sembuf_t *)(uintptr_t)sops_ptr;
-    int32_t pid = (int32_t)u_host_pid();
-    int32_t tid = (int32_t)u_host_tid();
-
-    for (uint32_t attempt = 0; ; attempt++) {
-        uint64_t saved_mask;
-        uint32_t woke_mask = 0U;
-        u_shared_futex_lock(&tbl->lock_owner, &saved_mask);
-        vshm_sweep_dead_undos_locked(tbl, &woke_mask);
-
-        vshm_semset_t *set = vshm_find_sem_by_id_locked(tbl, (int)semid);
-        if (set == NULL) {
-            u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-            vshm_wake_sem_mask(tbl, woke_mask);
-            return (attempt == 0U) ? -U_EINVAL : -U_EIDRM;
-        }
-
-        if (attempt == 0U && vshm_semop_check_perm_locked(set, ops, nsops) < 0) {
-            u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-            vshm_wake_sem_mask(tbl, woke_mask);
-            return -U_EACCES;
-        }
-
-        /* Validate all semaphore indices first. */
-        for (long i = 0; i < nsops; i++) {
-            if ((int32_t)ops[i].sem_num >= set->nsems) {
-                u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-                vshm_wake_sem_mask(tbl, woke_mask);
-                return -U_EINVAL;
-            }
-        }
-
-        /* Try applying atomically; roll back on block, overflow, or undo error. */
-        long failed_idx = -1;
-        long fail_err   = 0;
-        int  nowait     = 0;
-        int  any_change = 0;
-
-        for (long i = 0; i < nsops; i++) {
-            uint16_t num = ops[i].sem_num;
-            int16_t  op  = ops[i].sem_op;
-            int16_t  flg = ops[i].sem_flg;
-
-            if (op > 0) {
-                int32_t nv = set->vals[num] + (int32_t)op;
-                if (nv > VSHM_SEMVMX) {
-                    failed_idx = i;
-                    fail_err   = -U_ERANGE;
-                    break;
-                }
-                set->vals[num] = nv;
-                any_change = 1;
-            } else if (op < 0) {
-                int32_t nv = set->vals[num] + (int32_t)op;
-                if (nv < 0) {
-                    failed_idx = i;
-                    fail_err   = -U_EAGAIN;
-                    nowait     = (flg & U_IPC_NOWAIT) ? 1 : 0;
-                    break;
-                }
-                set->vals[num] = nv;
-                any_change = 1;
-            } else {
-                if (set->vals[num] != 0) {
-                    failed_idx = i;
-                    fail_err   = -U_EAGAIN;
-                    nowait     = (flg & U_IPC_NOWAIT) ? 1 : 0;
-                    break;
-                }
-            }
-        }
-
-        /* Cumulative multi-op SEM_UNDO dry-run validation!
-         * Aggregate cumulative deltas per unique sem_num across the entire batch,
-         * verify EVERY cumulative adj stays within [-SEMVMX, +SEMVMX], AND verify
-         * total net new undo slots fit in tbl->undos[] BEFORE committing. */
-        uint16_t undo_nums[VSHM_MAX_SEMOPS];
-        int32_t  undo_deltas[VSHM_MAX_SEMOPS];
-        uint8_t  undo_frees[VSHM_MAX_SEMOPS];
-        int      n_undo_uniq = 0;
-
-        if (failed_idx < 0) {
-            for (long i = 0; i < nsops; i++) {
-                if ((ops[i].sem_flg & U_SEM_UNDO) && ops[i].sem_op != 0) {
-                    uint16_t num = ops[i].sem_num;
-                    int32_t  del = -(int32_t)ops[i].sem_op;
-                    int found_k = -1;
-                    for (int k = 0; k < n_undo_uniq; k++) {
-                        if (undo_nums[k] == num) {
-                            found_k = k;
-                            break;
-                        }
-                    }
-                    if (found_k >= 0) {
-                        undo_deltas[found_k] += del;
-                    } else {
-                        undo_nums[n_undo_uniq]   = num;
-                        undo_deltas[n_undo_uniq] = del;
-                        undo_frees[n_undo_uniq]  = 0U;
-                        n_undo_uniq++;
-                    }
-                }
-            }
-
-            if (n_undo_uniq > 0) {
-                int free_slots = 0;
-                for (int u = 0; u < VSHM_MAX_UNDOS; u++) {
-                    if (!tbl->undos[u].in_use) {
-                        free_slots++;
-                    }
-                }
-                int need_slots = 0;
-                for (int k = 0; k < n_undo_uniq; k++) {
-                    if (undo_deltas[k] == 0) {
-                        continue;
-                    }
-                    int existing = -1;
-                    for (int u = 0; u < VSHM_MAX_UNDOS; u++) {
-                        if (tbl->undos[u].in_use &&
-                            tbl->undos[u].semid == (int32_t)semid &&
-                            tbl->undos[u].pid == pid &&
-                            tbl->undos[u].sem_num == undo_nums[k]) {
-                            existing = u;
-                            break;
-                        }
-                    }
-                    if (existing >= 0) {
-                        int32_t nv = (int32_t)tbl->undos[existing].adj + undo_deltas[k];
-                        if (nv < -VSHM_SEMVMX || nv > VSHM_SEMVMX) {
-                            failed_idx = nsops;
-                            fail_err   = -U_ERANGE;
-                            break;
-                        }
-                        if (nv == 0) {
-                            undo_frees[k] = 1U;
-                            free_slots++;
-                        }
-                    } else {
-                        if (undo_deltas[k] < -VSHM_SEMVMX || undo_deltas[k] > VSHM_SEMVMX) {
-                            failed_idx = nsops;
-                            fail_err   = -U_ERANGE;
-                            break;
-                        }
-                        need_slots++;
-                    }
-                }
-                if (failed_idx < 0 && need_slots > free_slots) {
-                    failed_idx = nsops;
-                    fail_err   = -U_ENOMEM;
-                }
-            }
-        }
-
-        if (failed_idx < 0) {
-            /* Commit frees first (nv == 0) so slots are recycled before allocations,
-             * and propagate any unexpected error defensively. */
-            int commit_err = 0;
-            int committed = 0;
-            for (int pass = 0; pass < 2 && commit_err == 0; pass++) {
-                for (int k = 0; k < n_undo_uniq; k++) {
-                    if (undo_deltas[k] == 0) continue;
-                    if ((pass == 0 && !undo_frees[k]) || (pass == 1 && undo_frees[k])) continue;
-                    int uerr = vshm_undo_adjust_locked(tbl, (int)semid, pid,
-                                                       undo_nums[k], undo_deltas[k], 1);
-                    if (uerr < 0) {
-                        commit_err = uerr;
-                        break;
-                    }
-                    committed++;
-                }
-            }
-            if (commit_err < 0) {
-                /* Roll back any already-committed undo entries and semaphore values. */
-                int undone = 0;
-                for (int pass = 0; pass < 2 && undone < committed; pass++) {
-                    for (int k = 0; k < n_undo_uniq && undone < committed; k++) {
-                        if (undo_deltas[k] == 0) continue;
-                        if ((pass == 0 && !undo_frees[k]) || (pass == 1 && undo_frees[k])) continue;
-                        vshm_undo_adjust_locked(tbl, (int)semid, pid,
-                                                undo_nums[k], -undo_deltas[k], 1);
-                        undone++;
-                    }
-                }
-                failed_idx = nsops;
-                fail_err   = (long)commit_err;
-            }
-        }
-
-        if (failed_idx < 0) {
-            set->last_pid = pid;
-            set->otime    = vshm_now_sec();
-            volatile uint32_t *wake_seq = NULL;
-            if (any_change) {
-                u_atomic_add32_acqrel(&set->seq, 1U);
-                wake_seq = &set->seq;
-            }
-            u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-            if (wake_seq != NULL) {
-                raw_syscall(U_NR_futex, (long)(uintptr_t)wake_seq,
-                            U_FUTEX_WAKE, 0x7fffffffL, 0, 0, 0);
-            }
-            vshm_wake_sem_mask(tbl, woke_mask);
-            return 0;
-        }
-
-        /* Roll back partial updates from 0..failed_idx-1. */
-        for (long j = failed_idx - 1; j >= 0; j--) {
-            if (ops[j].sem_op != 0) {
-                set->vals[ops[j].sem_num] -= (int32_t)ops[j].sem_op;
-            }
-        }
-
-        if (fail_err != -U_EAGAIN || nowait) {
-            u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-            vshm_wake_sem_mask(tbl, woke_mask);
-            return fail_err;
-        }
-
-        /* Compute remaining time before sleeping. */
-        u_timespec_t wts;
-        wts.tv_sec  = 0;
-        wts.tv_nsec = 50000000L; /* 50 ms periodic wakeup for dead-PID SEM_UNDO sweep */
-
-        if (has_timeout) {
-            int64_t now_s = 0, now_ns = 0;
-            vshm_now_mono(&now_s, &now_ns);
-            int64_t rem_s  = dl_sec - now_s;
-            int64_t rem_ns = dl_nsec - now_ns;
-            if (rem_ns < 0) {
-                rem_s--;
-                rem_ns += 1000000000LL;
-            }
-            if (rem_s < 0 || (rem_s == 0 && rem_ns <= 0)) {
-                u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-                vshm_wake_sem_mask(tbl, woke_mask);
-                return -U_EAGAIN;
-            }
-            if (rem_s == 0 && rem_ns < 50000000LL) {
-                wts.tv_nsec = (long)rem_ns;
-            }
-        }
-
-        uint32_t wait_seq  = u_atomic_load32_acq(&set->seq);
-        uint16_t block_num = ops[failed_idx].sem_num;
-        int      wait_zero = (ops[failed_idx].sem_op == 0) ? 1 : 0;
-        volatile uint32_t *seq_ptr = &set->seq;
-
-        int wslot = vshm_register_waiter_locked(tbl, (int)semid, pid, tid,
-                                                block_num, wait_zero);
-
-        u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-        vshm_wake_sem_mask(tbl, woke_mask);
-
-        /* Real kernel futex wait (shared across processes via MAP_SHARED). */
-        long fr = raw_syscall(U_NR_futex, (long)(uintptr_t)seq_ptr,
-                              U_FUTEX_WAIT, (long)wait_seq,
-                              (long)(uintptr_t)&wts, 0, 0);
-        if (fr == -U_ENOSYS) {
-            u_timespec_t nts = {0, (wts.tv_nsec < 2000000L) ? wts.tv_nsec : 2000000L};
-            fr = raw_syscall(U_NR_nanosleep, (long)(uintptr_t)&nts, 0, 0, 0, 0, 0);
-        }
-
-        /* Clear waiter registration. */
-        if (wslot >= 0) {
-            u_shared_futex_lock(&tbl->lock_owner, &saved_mask);
-            if (tbl->waiters[wslot].in_use &&
-                tbl->waiters[wslot].pid == pid &&
-                tbl->waiters[wslot].tid == tid) {
-                tbl->waiters[wslot].in_use = 0U;
-            }
-            u_shared_futex_unlock(&tbl->lock_owner, saved_mask);
-        }
-
-        if (fr == -U_EINTR) {
-            return -U_EINTR;
-        }
-    }
-}
-
-long vshm_semtimedop(long semid, long sops, long nsops, long timeout_ptr) {
-    if (timeout_ptr != 0) {
-        u_timespec_t ts;
-        u_memcpy(&ts, (const void *)(uintptr_t)timeout_ptr, sizeof(ts));
-        return vshm_semtimedop_core(semid, sops, nsops, 1,
-                                    (int64_t)ts.tv_sec, (int64_t)ts.tv_nsec);
-    }
-    return vshm_semtimedop_core(semid, sops, nsops, 0, 0, 0);
-}
-
-long vshm_semtimedop_time64(long semid, long sops, long nsops, long timeout64_ptr) {
-    if (timeout64_ptr != 0) {
-        u_timespec64_t ts64;
-        u_memcpy(&ts64, (const void *)(uintptr_t)timeout64_ptr, sizeof(ts64));
-        return vshm_semtimedop_core(semid, sops, nsops, 1, ts64.tv_sec, ts64.tv_nsec);
-    }
-    return vshm_semtimedop_core(semid, sops, nsops, 0, 0, 0);
-}
-
-long vshm_semop(long semid, long sops, long nsops) {
-    return vshm_semtimedop(semid, sops, nsops, 0);
 }
 
 int vshm_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
@@ -2342,14 +1328,14 @@ int vshm_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
     }
     int n = 0;
     size_t pg = g_state.page_size ? g_state.page_size : 4096U;
-    vshm_shm_table_t *stbl = g_shm_tbl;
+    vshm_shm_table_t *stbl = __atomic_load_n(&g_shm_tbl, __ATOMIC_ACQUIRE);
     if (stbl != NULL && n < cap) {
         size_t sz = (sizeof(vshm_shm_table_t) + pg - 1U) & ~(pg - 1U);
         out[n].start = (uintptr_t)stbl;
         out[n].end   = (uintptr_t)stbl + sz;
         n++;
     }
-    vshm_sem_table_t *mtbl = g_sem_tbl;
+    vshm_sem_table_t *mtbl = __atomic_load_n(&g_sem_tbl, __ATOMIC_ACQUIRE);
     if (mtbl != NULL && n < cap) {
         size_t sz = (sizeof(vshm_sem_table_t) + pg - 1U) & ~(pg - 1U);
         out[n].start = (uintptr_t)mtbl;

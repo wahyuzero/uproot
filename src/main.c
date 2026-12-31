@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-#include "ulexec.h"
+#include "main_internal.h"
 
 /* Weak definition in .bss: cleanly defers to util.c if util.c defines g_state,
  * or supplies the single storage definition if util.c does not. */
@@ -122,7 +122,7 @@ static void uproot_kill_subreaper_descendants(long sup_pid) {
     if (sup_pid <= 1) {
         return;
     }
-    for (int pass = 0; pass < 8; pass++) {
+    for (int pass = 0; pass < 40; pass++) {
         int killed = 0;
         long dfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)"/proc",
                                U_O_RDONLY | U_O_DIRECTORY | U_O_CLOEXEC, 0, 0, 0);
@@ -157,7 +157,8 @@ static void uproot_kill_subreaper_descendants(long sup_pid) {
                     }
                     pid = pid * 10L + (long)(*c - '0');
                 }
-                if (!all_digits || pid <= 1 || pid == sup_pid) {
+                if (!all_digits || pid <= 1 || pid == sup_pid ||
+                    (g_uproot_gpud_pid > 0 && pid == g_uproot_gpud_pid)) {
                     continue;
                 }
                 if (uproot_read_proc_ppid(pid) == sup_pid) {
@@ -168,17 +169,25 @@ static void uproot_kill_subreaper_descendants(long sup_pid) {
             }
         }
         raw_syscall(U_NR_close, dfd, 0, 0, 0, 0, 0);
+        long last_zp = -U_ECHILD;
+        int reaped_other = 0;
         for (;;) {
             int zst = 0;
             long zp = raw_syscall(U_NR_wait4, -1, (long)(uintptr_t)&zst, U_WNOHANG, 0, 0, 0);
+            last_zp = zp;
             if (zp <= 0) {
                 break;
             }
+            if (g_uproot_gpud_pid > 0 && zp == g_uproot_gpud_pid) {
+                g_uproot_gpud_pid = 0;
+            } else {
+                reaped_other++;
+            }
         }
-        if (killed == 0) {
+        if (killed == 0 && (last_zp < 0 || (reaped_other == 0 && g_uproot_gpud_pid > 0))) {
             break;
         }
-        long ts[2] = { 0L, 5000000L }; /* 5 ms for reparenting of grandchildren */
+        long ts[2] = { 0L, 5000000L }; /* 5 ms for reparenting/exit of descendants */
         raw_syscall(U_NR_nanosleep, (long)(uintptr_t)ts, 0, 0, 0, 0, 0);
     }
 }
@@ -378,10 +387,7 @@ static void run_subreaper_supervisor(void) {
         }
     }
 
-    if (g_uproot_cleanup_dir[0] != '\0') {
-        uproot_rm_tree_path(g_uproot_cleanup_dir);
-        g_uproot_cleanup_dir[0] = '\0';
-    }
+    uproot_cleanup_runtime_dirs(g_uproot_cleanup_dir);
 
     int low7 = guest_status & 0x7f;
     if (low7 == 0) {
@@ -439,7 +445,7 @@ static void write_stdout_str(const char *s) {
     }
 }
 
-static int uproot_write_all(long fd, const void *buf, size_t len) {
+int uproot_write_all(long fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
     while (off < len) {
@@ -456,7 +462,7 @@ static int uproot_write_all(long fd, const void *buf, size_t len) {
     return 0;
 }
 
-static int uproot_realpath(const char *path, char *out, size_t out_sz) {
+int uproot_realpath(const char *path, char *out, size_t out_sz) {
     if (!path || path[0] == '\0' || !out || out_sz < 2) {
         return -U_EINVAL;
     }
@@ -469,10 +475,14 @@ static int uproot_realpath(const char *path, char *out, size_t out_sz) {
     u_memcpy(fd_path, "/proc/self/fd/", 14);
     u_fmt_int((int)fd, fd_path + 14, sizeof(fd_path) - 14);
     long n = raw_syscall(U_NR_readlinkat, U_AT_FDCWD, (long)(uintptr_t)fd_path,
-                         (long)(uintptr_t)out, (long)(out_sz - 1U), 0, 0);
+                         (long)(uintptr_t)out, (long)out_sz, 0, 0);
     raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
     if (n <= 0) {
         return (n < 0) ? (int)n : -U_ENOENT;
+    }
+    if ((size_t)n >= out_sz) {
+        out[0] = '\0';
+        return -U_ENAMETOOLONG;
     }
     out[n] = '\0';
     return 0;
@@ -524,7 +534,11 @@ static int uproot_has_mount_dst(const char *dst_norm) {
 
 static void uproot_add_mount(const char *src, const char *dst, uint32_t flags) {
     char dst_norm[256];
-    if (uproot_norm_vpath(dst, dst_norm, sizeof(dst_norm)) < 0) {
+    int nrc = uproot_norm_vpath(dst, dst_norm, sizeof(dst_norm));
+    if (nrc == -U_ENAMETOOLONG) {
+        u_die("uproot: -b/--bind path too long (max 255 bytes)\n", 1);
+    }
+    if (nrc < 0) {
         return;
     }
     if (uproot_has_mount_dst(dst_norm)) {
@@ -534,6 +548,9 @@ static void uproot_add_mount(const char *src, const char *dst, uint32_t flags) {
         u_die("uproot: too many -b/--bind mounts (max 32)\n", 1);
     }
     ulexec_mount_t *m = &g_state.cfg.mounts[g_state.cfg.mount_count];
+    if (u_strlen(src) >= sizeof(m->src) || u_strlen(dst_norm) >= sizeof(m->dst)) {
+        u_die("uproot: -b/--bind path too long (max 255 bytes)\n", 1);
+    }
     u_strcpy_safe(m->src, sizeof(m->src), src);
     u_strcpy_safe(m->dst, sizeof(m->dst), dst_norm);
     m->flags = flags;
@@ -543,6 +560,9 @@ static void uproot_add_mount(const char *src, const char *dst, uint32_t flags) {
 
 static void uproot_add_bind_spec(const char *spec, int ignore_missing, int debug_on) {
     char buf[600];
+    if (u_strlen(spec) >= sizeof(buf)) {
+        u_die("uproot: -b/--bind spec too long\n", 1);
+    }
     u_strcpy_safe(buf, sizeof(buf), spec);
     char *c1 = NULL;
     char *c2 = NULL;
@@ -569,8 +589,11 @@ static void uproot_add_bind_spec(const char *spec, int ignore_missing, int debug
         }
     }
     char resolved[256];
-    if (uproot_realpath(raw_src, resolved, sizeof(resolved)) == 0) {
+    int rrc = uproot_realpath(raw_src, resolved, sizeof(resolved));
+    if (rrc == 0) {
         uproot_add_mount(resolved, dst, flags);
+    } else if (rrc == -U_ENAMETOOLONG) {
+        u_die("uproot: -b/--bind path too long (max 255 bytes)\n", 1);
     } else if (ignore_missing) {
         if (debug_on) {
             u_log("uproot: ignoring missing bind source: ");
@@ -584,7 +607,7 @@ static void uproot_add_bind_spec(const char *spec, int ignore_missing, int debug
     }
 }
 
-static void uproot_join2(const char *a, const char *b, char *out, size_t sz) {
+void uproot_join2(const char *a, const char *b, char *out, size_t sz) {
     size_t alen = u_strlen(a);
     size_t blen = u_strlen(b);
     if (alen + 1U + blen + 1U > sz) {
@@ -659,11 +682,12 @@ static void uproot_print_help(void) {
         "      --cpu-pin=<spec>           Pin guest to big|little|mid|prime or CPU list (e.g. 0-3, 6,7)\n"
         "      --max-procs=<N>            Anti-PPK cap on guest processes (1..256; never blocks pthreads)\n"
         "      --bg, --low-prio           Run guest at nice +10, IOPRIO_CLASS_IDLE, SCHED_BATCH\n"
-        "      --gpu[=auto|gles|uproot|memfd|turnip|panvk|drm|virgl|venus|off]\n"
-        "                                 Enable GPU acceleration (Phase 6 ICD/bypass or Phase 7 virtual /dev/dri/renderD128)\n"
+        "      --gpu[=auto|gles|uproot|memfd|turnip|panvk|drm|virgl|venus|kgsl|off]\n"
+        "                                 Enable GPU acceleration (Phase 6 ICD/bypass, Phase 7 virtual DRM, or sidecar-less KGSL)\n"
         "      --gpu-sock=<path>          Connect to an existing uproot-gpud UNIX socket\n"
         "      --gpu-lib=<path>           Custom host path to libEGL_uproot.so.0 guest ICD\n"
         "      --gpu-vk-icd=<path>        Optional host path to libvulkan_uproot.so guest ICD\n"
+        "      --gpu-dir=<dir>            Custom host directory for uproot-gpud and guest GPU .so\n"
         "      --no-recvmsg-trap          Skip seccomp trapping recvmsg/recvmmsg (fast I/O)\n"
         "      --no-fast-svc              Disable AArch64 load-time svc #0 fast-path\n"
         "  -v, --verbose[=<lvl>]          Enable ulexec debug logging (lvl <= 0 disables)\n"
@@ -1058,101 +1082,6 @@ static uint64_t uproot_resolve_cpu_pin(const char *spec) {
     return (res != 0ULL) ? res : online;
 }
 
-static void uproot_parse_limits_env(const char *s) {
-    if (!s || s[0] == '\0') {
-        return;
-    }
-    const char *p = s;
-    int neg = 0;
-    if (*p == '-') {
-        neg = 1;
-        p++;
-    }
-    int32_t oom = 0;
-    while (*p >= '0' && *p <= '9') {
-        if (oom < 10000) oom = oom * 10 + (int32_t)(*p - '0');
-        p++;
-    }
-    if (neg) oom = -oom;
-    g_state.lmkd_min_oom_adj = oom;
-    if (*p == ',') p++;
-
-    uint64_t vals[6] = { 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
-    for (int fi = 0; fi < 6 && *p != '\0'; fi++) {
-        uint64_t v = 0ULL;
-        while (*p >= '0' && *p <= '9') {
-            uint64_t d = (uint64_t)(*p - '0');
-            if (v <= (UINT64_MAX - d) / 10ULL) {
-                v = v * 10ULL + d;
-            }
-            p++;
-        }
-        vals[fi] = v;
-        while (*p != '\0' && *p != ',') p++;
-        if (*p == ',') p++;
-    }
-    g_state.lmkd_fake_ram  = vals[0];
-    g_state.lmkd_hard_ram  = vals[1];
-    g_state.lmkd_fake_cpus = (uint32_t)vals[2];
-    g_state.lmkd_cpu_mask  = vals[3];
-    g_state.lmkd_max_procs = (uint32_t)vals[4];
-    g_state.lmkd_bg_prio   = (vals[5] != 0ULL) ? 1U : 0U;
-
-    if (g_state.lmkd_fake_ram > 0ULL && g_state.mem_limit == 0ULL) {
-        g_state.mem_limit = g_state.lmkd_fake_ram;
-    }
-    if (g_state.lmkd_fake_cpus > 0U && g_state.nano_cpus == 0ULL) {
-        g_state.nano_cpus = (uint64_t)g_state.lmkd_fake_cpus * 1000000000ULL;
-    }
-    if (g_state.lmkd_max_procs > 0U && g_state.pids_limit == 0ULL) {
-        g_state.pids_limit = (uint64_t)g_state.lmkd_max_procs;
-    }
-}
-
-/* Phase 6.5: Parse propagated _TDOCKER_GPU=<hex_flags>,<egl_lib>,<sock>,<vk_icd>. */
-static void uproot_parse_gpu_env(const char *s) {
-    if (!s || s[1] != ',') {
-        return;
-    }
-    uint8_t flags = 0U;
-    if (s[0] >= '1' && s[0] <= '9') {
-        flags = (uint8_t)(s[0] - '0');
-    } else if (s[0] >= 'a' && s[0] <= 'f') {
-        flags = (uint8_t)(10 + (s[0] - 'a'));
-    } else if (s[0] >= 'A' && s[0] <= 'F') {
-        flags = (uint8_t)(10 + (s[0] - 'A'));
-    } else {
-        return;
-    }
-    const char *p = s + 2;
-    char *dsts[3] = { g_state.gpu_egl_lib, g_state.gpu_sock, g_state.gpu_vk_icd };
-    size_t szs[3] = {
-        sizeof(g_state.gpu_egl_lib),
-        sizeof(g_state.gpu_sock),
-        sizeof(g_state.gpu_vk_icd)
-    };
-    for (int f = 0; f < 3; f++) {
-        const char *seg = p;
-        while (*p != '\0' && *p != ',') {
-            p++;
-        }
-        size_t len = (size_t)(p - seg);
-        if (len > 0U && len < szs[f]) {
-            u_memcpy(dsts[f], seg, len);
-            dsts[f][len] = '\0';
-        } else {
-            dsts[f][0] = '\0';
-        }
-        if (*p == ',') {
-            p++;
-        }
-    }
-    if (((flags & 4U) != 0U && g_state.gpu_sock[0] == '/') ||
-        (g_state.gpu_egl_lib[0] == '/' && g_state.gpu_sock[0] == '/')) {
-        g_state.gpu_enabled = flags;
-    }
-}
-
 static int uproot_is_reg_file(const char *path, int need_exec) {
     if (!path || path[0] != '/') {
         return 0;
@@ -1189,6 +1118,26 @@ static int uproot_probe_gpu_asset(
             uproot_is_reg_file(cand, need_exec) && u_strlen(cand) < out_sz) {
             u_strcpy_safe(out, out_sz, cand);
             return 1;
+        }
+        return 0;
+    }
+    if (g_state.gpu_dir[0] == '/') {
+        const char *grels[2] = { rel2, rel1 };
+        size_t gl = u_strlen(g_state.gpu_dir);
+        for (int k = 0; k < 2; k++) {
+            if (!grels[k]) continue;
+            size_t rl = u_strlen(grels[k]);
+            if (gl + 1U + rl + 1U <= sizeof(cand)) {
+                u_memcpy(cand, g_state.gpu_dir, gl);
+                cand[gl] = '/';
+                u_memcpy(cand + gl + 1U, grels[k], rl + 1U);
+                char real[512];
+                if (uproot_realpath(cand, real, sizeof(real)) == 0 &&
+                    uproot_is_reg_file(real, need_exec) && u_strlen(real) < out_sz) {
+                    u_strcpy_safe(out, out_sz, real);
+                    return 1;
+                }
+            }
         }
         return 0;
     }
@@ -1311,10 +1260,12 @@ static int uproot_probe_elf_interp(const char *rel) {
         u_memcpy(&phoff, hdr + 32, 8U);
         u_memcpy(&phentsize, hdr + 54, 2U);
         u_memcpy(&phnum, hdr + 56, 2U);
-        if (phentsize >= 56U) {
+        if (phentsize >= 56U && phoff <= (uint64_t)nr) {
             for (uint16_t i = 0U; i < phnum; i++) {
-                uint64_t off = phoff + (uint64_t)i * (uint64_t)phentsize;
-                if (off + 40ULL > (uint64_t)nr) break;
+                uint64_t step = (uint64_t)i * (uint64_t)phentsize;
+                if (step > (uint64_t)nr - phoff) break;
+                uint64_t off = phoff + step;
+                if ((uint64_t)nr - off < 40ULL) break;
                 uint32_t ptype = 0U;
                 u_memcpy(&ptype, hdr + off, 4U);
                 if (ptype == 3U /* PT_INTERP */) {
@@ -1329,10 +1280,12 @@ static int uproot_probe_elf_interp(const char *rel) {
         u_memcpy(&ph32, hdr + 28, 4U);
         u_memcpy(&phentsize, hdr + 42, 2U);
         u_memcpy(&phnum, hdr + 44, 2U);
-        if (phentsize >= 32U) {
+        if (phentsize >= 32U && (uint64_t)ph32 <= (uint64_t)nr) {
             for (uint16_t i = 0U; i < phnum; i++) {
-                uint64_t off = (uint64_t)ph32 + (uint64_t)i * (uint64_t)phentsize;
-                if (off + 20ULL > (uint64_t)nr) break;
+                uint64_t step = (uint64_t)i * (uint64_t)phentsize;
+                if (step > (uint64_t)nr - (uint64_t)ph32) break;
+                uint64_t off = (uint64_t)ph32 + step;
+                if ((uint64_t)nr - off < 20ULL) break;
                 uint32_t ptype = 0U;
                 u_memcpy(&ptype, hdr + off, 4U);
                 if (ptype == 3U /* PT_INTERP */) {
@@ -1350,7 +1303,7 @@ static int uproot_probe_elf_interp(const char *rel) {
     if (isz > 4ULL && isz < 128ULL) {
         char ibuf[128];
         long got = 0;
-        if (ioff + isz <= (uint64_t)nr) {
+        if (ioff <= (uint64_t)nr && isz <= (uint64_t)nr - ioff) {
             u_memcpy(ibuf, hdr + ioff, (size_t)isz);
             got = (long)isz;
         } else {
@@ -1615,16 +1568,43 @@ void uproot_setup_gpu_sidecar(
     const char *opt_sock,
     const char *opt_lib,
     const char *opt_vk,
+    const char *opt_dir,
     char      **host_envp,
     int         debug_on
 ) {
     /* gpu_mode: 0=off, 1=auto, 2=memfd, 3=gles/uproot(no bypass), 4=turnip, 5=panvk,
-     *           6=drm(virgl+venus), 7=virgl, 8=venus */
+     *           6=drm(virgl+venus), 7=virgl, 8=venus, 9=kgsl(sidecar-less virtual DRM) */
     s_gpu_auto_zink = 0;
     s_gpu_auto_vaapi = 0;
     s_gpu_vk_icd_env[0] = '\0';
+    g_state.gpu_dir[0] = '\0';
     if (gpu_mode == 0) {
         return;
+    }
+    if (gpu_mode == 9) {
+        g_state.gpu_egl_lib[0] = '\0';
+        g_state.gpu_vk_icd[0]  = '\0';
+        g_state.gpu_sock[0]    = '\0';
+        g_state.gpu_enabled    = ULEXEC_GPU_F_KGSL;
+        return;
+    }
+
+    const char *dir_src = (opt_dir && opt_dir[0] != '\0') ? opt_dir : NULL;
+    if (!dir_src && host_envp) {
+        for (char **ep = host_envp; *ep != NULL; ep++) {
+            if (u_strncmp(*ep, "UPROOT_GPU_DIR=", 15) == 0 && (*ep)[15] != '\0') {
+                dir_src = (*ep) + 15;
+                break;
+            }
+        }
+    }
+    if (dir_src) {
+        char gdir_real[256];
+        if (uproot_realpath(dir_src, gdir_real, sizeof(gdir_real)) != 0 || gdir_real[0] != '/') {
+            u_log("uproot: --gpu-dir/UPROOT_GPU_DIR invalid, using software rendering\n");
+            return;
+        }
+        u_strcpy_safe(g_state.gpu_dir, sizeof(g_state.gpu_dir), gdir_real);
     }
 
     char bin_dir[ULEXEC_MAX_PATH];
@@ -1970,9 +1950,10 @@ void uproot_setup_gpu_sidecar(
                 u_strcpy_safe(env_upper + 18, sizeof(env_upper) - 18U, g_state.cfg.upper_dir);
                 genv[ge++] = env_upper;
             }
-            if (bin_dir[0] == '/') {
+            const char *gpud_bdir = (g_state.gpu_dir[0] == '/') ? g_state.gpu_dir : bin_dir;
+            if (gpud_bdir[0] == '/') {
                 u_memcpy(env_bindir, "UPROOT_GPUD_BINDIR=", 19U);
-                u_strcpy_safe(env_bindir + 19, sizeof(env_bindir) - 19U, bin_dir);
+                u_strcpy_safe(env_bindir + 19, sizeof(env_bindir) - 19U, gpud_bdir);
                 genv[ge++] = env_bindir;
             }
             genv[ge++] = is_musl ? "UPROOT_GPUD_LIBC=musl" : "UPROOT_GPUD_LIBC=glibc";
@@ -2121,7 +2102,7 @@ static void uproot_apply_lmkd_guest_limits(void) {
     }
 }
 
-static void uproot_copy_slice(char *dst, size_t cap, const char *src, size_t len) {
+void uproot_copy_slice(char *dst, size_t cap, const char *src, size_t len) {
     if (!dst || cap == 0U) {
         return;
     }
@@ -2180,31 +2161,6 @@ static void uproot_apply_kernel_release_spec(const char *spec, const char **io_h
     }
 }
 
-static void uproot_parse_uts_env(const char *val) {
-    char *targets[4] = {
-        g_state.virt_uts_sysname,
-        g_state.virt_uts_version,
-        g_state.virt_uts_machine,
-        g_state.virt_uts_domainname
-    };
-    const char *p = val;
-    for (int f = 0; f < 4; f++) {
-        const char *seg = p;
-        while (*p != '\0' && *p != '\\') {
-            p++;
-        }
-        uproot_copy_slice(targets[f], ULEXEC_MAX_UTS, seg, (size_t)(p - seg));
-        if (*p == '\\') {
-            p++;
-        } else {
-            for (int r = f + 1; r < 4; r++) {
-                targets[r][0] = '\0';
-            }
-            break;
-        }
-    }
-}
-
 static int uproot_is_port_spec(const char *s) {
     if (!s || *s < '0' || *s > '9') {
         return 0;
@@ -2224,25 +2180,6 @@ static int uproot_is_port_spec(const char *s) {
         p++;
     }
     return (*p == '\0') ? 1 : 0;
-}
-
-static int uproot_add_port_map(uint16_t guest_port, uint16_t host_port) {
-    if (guest_port == 0U || host_port == 0U) {
-        return -1;
-    }
-    for (uint32_t i = 0U; i < g_state.port_map_count && i < ULEXEC_MAX_PORT_MAPS; i++) {
-        if (g_state.port_maps[i].guest_port == guest_port) {
-            g_state.port_maps[i].host_port = host_port;
-            return 0;
-        }
-    }
-    if (g_state.port_map_count >= ULEXEC_MAX_PORT_MAPS) {
-        return -1;
-    }
-    g_state.port_maps[g_state.port_map_count].guest_port = guest_port;
-    g_state.port_maps[g_state.port_map_count].host_port  = host_port;
-    g_state.port_map_count++;
-    return 0;
 }
 
 static void uproot_parse_port_map_spec(const char *spec) {
@@ -2268,315 +2205,6 @@ static void uproot_parse_port_map_spec(const char *spec) {
     if (uproot_add_port_map((uint16_t)gp, (uint16_t)hp) < 0) {
         u_die("uproot: too many -p/--port mappings (max 16)\n", 1);
     }
-}
-
-static void uproot_parse_port_map_env(const char *val) {
-    if (!val || val[0] == '\0') {
-        return;
-    }
-    g_state.port_map_count = 0U;
-    const char *p = val;
-    while (*p != '\0' && g_state.port_map_count < ULEXEC_MAX_PORT_MAPS) {
-        uint32_t gp = 0U, hp = 0U;
-        if (*p < '0' || *p > '9') {
-            break;
-        }
-        while (*p >= '0' && *p <= '9') {
-            gp = gp * 10U + (uint32_t)(*p - '0');
-            if (gp > 65535U) gp = 65536U;
-            p++;
-        }
-        if (*p != ':') {
-            break;
-        }
-        p++;
-        if (*p < '0' || *p > '9') {
-            break;
-        }
-        while (*p >= '0' && *p <= '9') {
-            hp = hp * 10U + (uint32_t)(*p - '0');
-            if (hp > 65535U) hp = 65536U;
-            p++;
-        }
-        if (gp >= 1U && gp <= 65535U && hp >= 1U && hp <= 65535U) {
-            (void)uproot_add_port_map((uint16_t)gp, (uint16_t)hp);
-        }
-        if (*p == ',') {
-            p++;
-        } else {
-            break;
-        }
-    }
-}
-
-static void uproot_parse_nofile_env(const char *val) {
-    if (!val || val[0] == '\0') {
-        return;
-    }
-    const char *colon = NULL;
-    for (const char *p = val; *p != '\0'; p++) {
-        if (*p == ':') {
-            colon = p;
-            break;
-        }
-    }
-    if (!colon || colon == val || colon[1] == '\0') {
-        return;
-    }
-    char cur_s[32];
-    size_t clen = (size_t)(colon - val);
-    if (clen >= sizeof(cur_s)) {
-        return;
-    }
-    u_memcpy(cur_s, val, clen);
-    cur_s[clen] = '\0';
-    uint64_t cur = 0ULL;
-    uint64_t max = 0ULL;
-    if (u_strcmp(cur_s, "inf") == 0) {
-        cur = U_RLIM64_INFINITY;
-    } else if (u_parse_u64(cur_s, &cur) != 0) {
-        return;
-    }
-    if (u_strcmp(colon + 1, "inf") == 0) {
-        max = U_RLIM64_INFINITY;
-    } else if (u_parse_u64(colon + 1, &max) != 0) {
-        return;
-    }
-    if (cur > max) {
-        cur = max;
-    }
-    g_state.virt_nofile_cur    = cur;
-    g_state.virt_nofile_max    = max;
-    g_state.virt_nofile_active = 1U;
-}
-
-static void uproot_parse_vns_env(const char *val) {
-    if (!val || val[0] == '\0') {
-        return;
-    }
-    uint64_t vals[26];
-    u_memset(vals, 0, sizeof(vals));
-    const char *s = val;
-    int got = 0;
-    for (int i = 0; i < 26 && *s != '\0'; i++) {
-        uint64_t v = 0ULL;
-        int any = 0;
-        while (*s >= '0' && *s <= '9') {
-            v = v * 10ULL + (uint64_t)(*s - '0');
-            any = 1;
-            s++;
-        }
-        if (!any) {
-            break;
-        }
-        vals[i] = v;
-        got++;
-        if (*s == ',') {
-            s++;
-        } else {
-            break;
-        }
-    }
-    if (got < 10) {
-        return;
-    }
-    g_state.virt_ns_mask = (uint32_t)vals[0];
-    g_state.virt_ns_seq  = (uint32_t)vals[1];
-    for (int i = 0; i < 8; i++) {
-        g_state.virt_ns_gen[i] = (uint32_t)vals[2 + i];
-    }
-    if (got >= 17) {
-        g_state.virt_uid_map_set    = (uint8_t)(vals[10] ? 1U : 0U);
-        g_state.virt_gid_map_set    = (uint8_t)(vals[11] ? 1U : 0U);
-        g_state.virt_setgroups_deny = (uint8_t)(vals[12] ? 1U : 0U);
-        g_state.virt_pid_ns_pending = (uint8_t)(vals[13] ? 1U : 0U);
-        g_state.virt_pid_ns_parent  = (int32_t)(uint32_t)vals[14];
-        g_state.virt_cap_bnd_custom = (uint8_t)(vals[15] ? 1U : 0U);
-        g_state.virt_cap_bnd        = vals[16];
-    }
-    if (got >= 23) {
-        g_state.virt_uid_map_in  = (uint32_t)vals[17];
-        g_state.virt_uid_map_out = (uint32_t)vals[18];
-        g_state.virt_uid_map_len = (uint32_t)vals[19];
-        g_state.virt_gid_map_in  = (uint32_t)vals[20];
-        g_state.virt_gid_map_out = (uint32_t)vals[21];
-        g_state.virt_gid_map_len = (uint32_t)vals[22];
-    }
-    if (got >= 25) {
-        g_state.init_virt_uid    = (uint32_t)vals[23];
-        g_state.dev_full_oob_bpf = (uint8_t)(vals[24] ? 1U : 0U);
-    }
-    if (got >= 26) {
-        g_state.ovl_dir_oob_lseek_bpf = (uint8_t)(vals[25] ? 1U : 0U);
-    }
-}
-
-static void uproot_parse_caps_env(const char *val) {
-    if (!val || val[0] == '\0') {
-        return;
-    }
-    const char *s = val;
-    uint64_t inh = 0ULL, amb = 0ULL;
-    while (*s >= '0' && *s <= '9') {
-        inh = inh * 10ULL + (uint64_t)(*s - '0');
-        s++;
-    }
-    if (*s == ',') {
-        s++;
-        while (*s >= '0' && *s <= '9') {
-            amb = amb * 10ULL + (uint64_t)(*s - '0');
-            s++;
-        }
-    }
-    g_state.virt_cap_inh = inh;
-    g_state.virt_cap_amb = amb;
-    if (inh != 0ULL || amb != 0ULL) {
-        uint64_t def_caps = g_state.virt_cap_bnd_custom
-                            ? g_state.virt_cap_bnd : sigsys_default_cap_mask();
-        int has_virt = ((g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) ||
-                        (g_state.virt_ns_mask & U_CLONE_NEWUSER)) ? 1 : 0;
-        g_state.virt_cap_prm     = (has_virt && (g_state.virt_uid == 0U || g_state.virt_euid == 0U))
-                                   ? def_caps : amb;
-        g_state.virt_cap_eff     = (has_virt && g_state.virt_euid == 0U)
-                                   ? g_state.virt_cap_prm : amb;
-        g_state.virt_caps_custom = 1U;
-    }
-}
-
-static void uproot_parse_chroot_env(const char *val) {
-    if (!val || (val[0] != '0' && val[0] != '1') || val[1] != '/') {
-        return;
-    }
-    const char *vp = val + 1;
-    size_t vlen = u_strlen(vp);
-    while (vlen > 1U && vp[vlen - 1U] == '/') {
-        vlen--;
-    }
-    if (vlen > 1U && vlen < sizeof(g_state.virt_chroot_vpath)) {
-        u_memcpy(g_state.virt_chroot_vpath, vp, vlen);
-        g_state.virt_chroot_vpath[vlen] = '\0';
-        g_state.virt_chroot_len         = vlen;
-        g_state.virt_chroot_active      = 1U;
-        g_state.virt_chroot_is_fdinfo   = (val[0] == '1') ? 1U : 0U;
-    }
-}
-
-static void uproot_parse_ovl_lowers_env(const char *val) {
-    if (!val || val[0] == '\0') {
-        return;
-    }
-    /* cfg.rootfs is L0; _TDOCKER_OVL_LOWERS carries L1:L2:...:L{N-1}. */
-    u_strcpy_safe(g_state.ovl_lowers[0], sizeof(g_state.ovl_lowers[0]), g_state.cfg.rootfs);
-    g_state.ovl_lower_lens[0] = u_strlen(g_state.ovl_lowers[0]);
-    uint32_t cnt = 1U;
-    const char *p = val;
-    while (*p != '\0' && cnt < ULEXEC_MAX_OVL_LOWERS) {
-        const char *s = p;
-        while (*p != '\0' && *p != ':') {
-            p++;
-        }
-        size_t len = (size_t)(p - s);
-        if (len > 0U && s[0] == '/' && len < ULEXEC_MAX_PATH) {
-            u_memcpy(g_state.ovl_lowers[cnt], s, len);
-            g_state.ovl_lowers[cnt][len] = '\0';
-            while (len > 1U && g_state.ovl_lowers[cnt][len - 1U] == '/') {
-                g_state.ovl_lowers[cnt][--len] = '\0';
-            }
-            g_state.ovl_lower_lens[cnt] = len;
-            cnt++;
-        }
-        if (*p == ':') {
-            p++;
-        }
-    }
-    g_state.ovl_lower_count = cnt;
-}
-
-static void uproot_init_fd_band(int is_chain, int has_fd_high_env, int fd_high_env, int raw_cfg_fd) {
-    uint64_t rlim[2] = { 1024ULL, 1024ULL };
-    long gr = raw_syscall(U_NR_prlimit64, 0, U_RLIMIT_NOFILE, 0,
-                          (long)(uintptr_t)rlim, 0, 0);
-
-    if (is_chain) {
-        if (has_fd_high_env) {
-            g_state.fd_band_high = fd_high_env ? 1U : 0U;
-        } else if (raw_cfg_fd == 4095) {
-            g_state.fd_band_high = 1U;
-        } else {
-            g_state.fd_band_high = 0U;
-        }
-        if (gr == 0) {
-            uint64_t floor = ULEXEC_FD_BAND_FLOOR;
-            if (rlim[0] < floor && rlim[1] >= floor) {
-                uint64_t want[2] = { floor, rlim[1] };
-                if (raw_syscall(U_NR_prlimit64, 0, U_RLIMIT_NOFILE,
-                                (long)(uintptr_t)want, 0, 0, 0) == 0) {
-                    rlim[0] = floor;
-                }
-            }
-            if (!g_state.virt_nofile_active) {
-                g_state.virt_nofile_cur = rlim[0];
-                g_state.virt_nofile_max = rlim[1];
-            } else if (g_state.virt_nofile_cur >= rlim[0] &&
-                       g_state.virt_nofile_max >= rlim[1]) {
-                g_state.virt_nofile_active = 0U;
-            }
-        }
-        return;
-    }
-
-    if (gr != 0) {
-        /* Conservative fallback if prlimit64 unexpectedly failed. */
-        g_state.fd_band_high       = 0U;
-        g_state.virt_nofile_active = 0U;
-        g_state.virt_nofile_cur    = 1024ULL;
-        g_state.virt_nofile_max    = 1024ULL;
-        return;
-    }
-
-    uint64_t orig_cur = rlim[0];
-    uint64_t orig_max = rlim[1];
-    if (orig_max >= ULEXEC_FD_BAND_FLOOR_HIGH) {
-        if (rlim[0] < ULEXEC_FD_BAND_FLOOR_HIGH) {
-            uint64_t want[2] = { ULEXEC_FD_BAND_FLOOR_HIGH, orig_max };
-            if (raw_syscall(U_NR_prlimit64, 0, U_RLIMIT_NOFILE,
-                            (long)(uintptr_t)want, 0, 0, 0) == 0) {
-                rlim[0] = ULEXEC_FD_BAND_FLOOR_HIGH;
-            }
-        }
-        if (rlim[0] >= ULEXEC_FD_BAND_FLOOR_HIGH) {
-            g_state.fd_band_high = 1U;
-            if (orig_cur < 1024ULL) {
-                /* Preserve explicit small soft limit set by caller (e.g. ulimit -Sn 64). */
-                g_state.virt_nofile_cur    = orig_cur;
-                g_state.virt_nofile_max    = orig_max;
-                g_state.virt_nofile_active = 1U;
-            } else {
-                g_state.virt_nofile_cur    = rlim[0];
-                g_state.virt_nofile_max    = rlim[1];
-                g_state.virt_nofile_active = 0U;
-            }
-            return;
-        }
-    }
-
-    /* Host hard RLIMIT_NOFILE < 4096 (e.g. constrained container hard=1024):
-     * dynamically fall back to classic [632..999] band. */
-    g_state.fd_band_high = 0U;
-    if (rlim[0] < ULEXEC_FD_BAND_FLOOR_LOW && orig_max >= ULEXEC_FD_BAND_FLOOR_LOW) {
-        uint64_t want[2] = { ULEXEC_FD_BAND_FLOOR_LOW, orig_max };
-        if (raw_syscall(U_NR_prlimit64, 0, U_RLIMIT_NOFILE,
-                        (long)(uintptr_t)want, 0, 0, 0) == 0) {
-            rlim[0] = ULEXEC_FD_BAND_FLOOR_LOW;
-            g_state.virt_nofile_cur    = orig_cur;
-            g_state.virt_nofile_max    = orig_max;
-            g_state.virt_nofile_active = 1U;
-            return;
-        }
-    }
-    g_state.virt_nofile_cur    = rlim[0];
-    g_state.virt_nofile_max    = rlim[1];
-    g_state.virt_nofile_active = 0U;
 }
 
 static int uproot_match_long_val(
@@ -2680,6 +2308,30 @@ static void uproot_env_set(char **dst, size_t *count, size_t cap, char *kv) {
     }
 }
 
+static int uproot_relocate_cfg_fd(int cfd) {
+    if (cfd == ULEXEC_CFG_FD_TARGET) {
+        return cfd;
+    }
+    /* Do not clobber an inherited host FD already open at ULEXEC_CFG_FD_TARGET. */
+    if (raw_syscall(U_NR_fcntl, ULEXEC_CFG_FD_TARGET, U_F_GETFD, 0, 0, 0, 0) < 0) {
+        long dr = raw_syscall(U_NR_dup3, cfd, ULEXEC_CFG_FD_TARGET, 0, 0, 0, 0);
+        if (dr >= 0) {
+            raw_syscall(U_NR_close, cfd, 0, 0, 0, 0, 0);
+            return ULEXEC_CFG_FD_TARGET;
+        }
+    } else {
+        if (cfd > ULEXEC_CFG_FD_TARGET) {
+            return cfd;
+        }
+        long dr = raw_syscall(U_NR_fcntl, cfd, U_F_DUPFD, ULEXEC_CFG_FD_TARGET + 1, 0, 0, 0);
+        if (dr >= 0) {
+            raw_syscall(U_NR_close, cfd, 0, 0, 0, 0, 0);
+            return (int)dr;
+        }
+    }
+    return cfd;
+}
+
 static void uproot_setup_standalone(
     int         argc,
     char      **argv,
@@ -2702,6 +2354,7 @@ static void uproot_setup_standalone(
     size_t      n_bind_specs    = 0;
     char       *extra_envs[64];
     size_t      n_extra_envs    = 0;
+    int         extra_env_warned = 0;
     int         fake_root       = 0;
     int         has_change_id   = 0;
     uint32_t    cid_uid         = 0U;
@@ -2723,6 +2376,7 @@ static void uproot_setup_standalone(
     const char *raw_gpu_sock       = NULL;
     const char *raw_gpu_lib        = NULL;
     const char *raw_gpu_vk_icd     = NULL;
+    const char *raw_gpu_dir        = NULL;
 
     u_memset(&g_state.cfg, 0, sizeof(g_state.cfg));
     g_state.cfg.magic   = ULEXEC_MAGIC;
@@ -2871,6 +2525,9 @@ static void uproot_setup_standalone(
             } else if (uproot_match_long_val(arg, "--env", 5, argc, argv, &i, &val)) {
                 if (n_extra_envs < 64U) {
                     extra_envs[n_extra_envs++] = val;
+                } else if (!extra_env_warned) {
+                    u_log("uproot: warning: too many -e/--env entries (max 64), ignoring extra\n");
+                    extra_env_warned = 1;
                 }
             } else if (uproot_match_long_val(arg, "--upper", 7, argc, argv, &i, &val)) {
                 raw_upper = val;
@@ -2947,11 +2604,13 @@ static void uproot_setup_standalone(
                     gpu_mode = 7;
                 } else if (u_strcmp(gv, "venus") == 0) {
                     gpu_mode = 8;
+                } else if (u_strcmp(gv, "kgsl") == 0) {
+                    gpu_mode = 9;
                 } else if (u_strcmp(gv, "auto") == 0 ||
                            u_strcmp(gv, "1") == 0 || u_strcmp(gv, "on") == 0) {
                     gpu_mode = 1;
                 } else {
-                    u_die("uproot: invalid --gpu mode (expected auto|gles|uproot|memfd|turnip|panvk|drm|virgl|venus|off)\n", 1);
+                    u_die("uproot: invalid --gpu mode (expected auto|gles|uproot|memfd|turnip|panvk|drm|virgl|venus|kgsl|off)\n", 1);
                 }
                 i++;
             } else if (uproot_match_long_val(arg, "--gpu-sock", 10, argc, argv, &i, &val)) {
@@ -2963,6 +2622,8 @@ static void uproot_setup_standalone(
                 raw_gpu_lib = val;
             } else if (uproot_match_long_val(arg, "--gpu-vk-icd", 12, argc, argv, &i, &val)) {
                 raw_gpu_vk_icd = val;
+            } else if (uproot_match_long_val(arg, "--gpu-dir", 9, argc, argv, &i, &val)) {
+                raw_gpu_dir = val;
             } else {
                 u_log("uproot: unknown option: ");
                 u_log(arg);
@@ -3062,6 +2723,9 @@ static void uproot_setup_standalone(
                 } else if (opt == 'e') {
                     if (n_extra_envs < 64U) {
                         extra_envs[n_extra_envs++] = val;
+                    } else if (!extra_env_warned) {
+                        u_log("uproot: warning: too many -e/--env entries (max 64), ignoring extra\n");
+                        extra_env_warned = 1;
                     }
                 }
                 break;
@@ -3272,78 +2936,16 @@ static void uproot_setup_standalone(
         }
     }
 
-    /* Prepare isolated runtime dirs under UPROOT_TMP_DIR -> PROOT_TMP_DIR -> TMPDIR ->
-     * $PREFIX/tmp -> /tmp, with devshm strictly outside shm_dir. */
-    const char *env_uproot_tmp = NULL;
-    const char *env_proot_tmp  = NULL;
-    const char *env_tmpdir     = NULL;
-    for (char **p = envp; *p != NULL; p++) {
-        if (u_strncmp(*p, "UPROOT_TMP_DIR=", 15) == 0 && (*p)[15] == '/') {
-            env_uproot_tmp = *p + 15;
-        } else if (u_strncmp(*p, "PROOT_TMP_DIR=", 14) == 0 && (*p)[14] == '/') {
-            env_proot_tmp = *p + 14;
-        } else if (u_strncmp(*p, "TMPDIR=", 7) == 0 && (*p)[7] == '/') {
-            env_tmpdir = *p + 7;
-        }
-    }
-    const char *tmp_base = env_uproot_tmp ? env_uproot_tmp
-                         : (env_proot_tmp ? env_proot_tmp : env_tmpdir);
-    char tmp_probe[256];
-    if (tmp_base == NULL || uproot_realpath(tmp_base, tmp_probe, sizeof(tmp_probe)) < 0) {
-        if (uproot_realpath("/data/data/com.termux/files/usr/tmp", tmp_probe, sizeof(tmp_probe)) == 0) {
-            tmp_base = tmp_probe;
-        } else {
-            tmp_base = "/tmp";
-        }
-    } else {
-        tmp_base = tmp_probe;
-    }
-
-    long pid = raw_syscall(U_NR_getpid, 0, 0, 0, 0, 0, 0);
-    char pid_str[24];
-    u_fmt_int((int)(pid > 0 ? pid : 1), pid_str, sizeof(pid_str));
-    char leaf[48];
-    u_memcpy(leaf, "up_", 3);
-    u_strcpy_safe(leaf + 3, sizeof(leaf) - 3, pid_str);
-
-    uproot_join2(tmp_base, leaf, g_uproot_cleanup_dir, sizeof(g_uproot_cleanup_dir));
-    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)g_uproot_cleanup_dir, 0700, 0, 0, 0);
-
-    char dir_sock[256];
-    char dir_shm[256];
     char dir_devshm[256];
-    uproot_join2(g_uproot_cleanup_dir, "s", dir_sock, sizeof(dir_sock));
-    uproot_join2(g_uproot_cleanup_dir, "m", dir_shm, sizeof(dir_shm));
-    uproot_join2(g_uproot_cleanup_dir, "d", dir_devshm, sizeof(dir_devshm));
-    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_sock, 0700, 0, 0, 0);
-    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_shm, 0700, 0, 0, 0);
-    raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 0777, 0, 0, 0);
-    if (raw_syscall(U_NR_fchmodat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 01777, 0, 0, 0) < 0) {
-        raw_syscall(U_NR_fchmodat, U_AT_FDCWD, (long)(uintptr_t)dir_devshm, 0777, 0, 0, 0);
-    }
-
-    u_strcpy_safe(g_state.cfg.sock_dir, sizeof(g_state.cfg.sock_dir), dir_sock);
-    u_strcpy_safe(g_state.cfg.shm_dir, sizeof(g_state.cfg.shm_dir), dir_shm);
-    uproot_join2(dir_shm, ".vown.bin", g_uproot_vown_fallback, sizeof(g_uproot_vown_fallback));
-
-    if (ephemeral) {
-        char dir_ephem[512];
-        uproot_join2(g_uproot_cleanup_dir, "u", dir_ephem, sizeof(dir_ephem));
-        if (raw_syscall(U_NR_mkdirat, U_AT_FDCWD, (long)(uintptr_t)dir_ephem, 0700, 0, 0, 0) < 0) {
-            u_die("uproot: failed to create ephemeral upperdir\n", 1);
-        }
-        if (uproot_realpath(dir_ephem, g_state.cfg.upper_dir,
-                            sizeof(g_state.cfg.upper_dir)) < 0) {
-            u_strcpy_safe(g_state.cfg.upper_dir, sizeof(g_state.cfg.upper_dir), dir_ephem);
-        }
-        g_state.cfg.flags |= ULEXEC_FLAG_OVERLAYFS;
-        g_state.upper_dir_len = u_strlen(g_state.cfg.upper_dir);
-    }
+    uproot_setup_runtime_dirs(envp, ephemeral,
+                              g_uproot_cleanup_dir, sizeof(g_uproot_cleanup_dir),
+                              dir_devshm, sizeof(dir_devshm),
+                              g_uproot_vown_fallback, sizeof(g_uproot_vown_fallback));
 
     /* Phase 6.5: Spawn host uproot-gpud sidecar (if --gpu requested) BEFORE creating cfg_fd. */
     if (gpu_mode != 0) {
         uproot_setup_gpu_sidecar(gpu_mode, raw_gpu_sock, raw_gpu_lib, raw_gpu_vk_icd,
-                                 envp, debug_on);
+                                 raw_gpu_dir, envp, debug_on);
     }
 
     uproot_add_mount("/dev", "/dev", 0U);
@@ -3372,9 +2974,7 @@ static void uproot_setup_standalone(
     if (!has_resolv) {
         char host_resolv[256];
         uproot_join2(g_uproot_cleanup_dir, "resolv.conf", host_resolv, sizeof(host_resolv));
-        long rfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)host_resolv,
-                               U_O_WRONLY | U_O_CREAT | U_O_TRUNC | U_O_CLOEXEC,
-                               0644, 0, 0);
+        long rfd = uproot_open_runtime_file_excl("resolv.conf", U_O_WRONLY, 0644);
         if (rfd >= 0) {
             static const char k_dns[] = "nameserver 8.8.8.8\nnameserver 1.1.1.1\n";
             uproot_write_all(rfd, k_dns, sizeof(k_dns) - 1U);
@@ -3383,17 +2983,6 @@ static void uproot_setup_standalone(
         }
     }
 
-    /* Serialize g_state.cfg into an inheritable FD so execve() children receive _TDOCKER_CFG_FD=999. */
-    long cfd = raw_syscall(U_NR_memfd_create, (long)(uintptr_t)"uproot_cfg", 0, 0, 0, 0, 0);
-    if (cfd < 0) {
-        char cfg_tmp[256];
-        uproot_join2(g_uproot_cleanup_dir, "cfg.bin", cfg_tmp, sizeof(cfg_tmp));
-        cfd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)cfg_tmp,
-                          U_O_RDWR | U_O_CREAT | U_O_TRUNC, 0600, 0, 0);
-        if (cfd >= 0) {
-            raw_syscall(U_NR_unlinkat, U_AT_FDCWD, (long)(uintptr_t)cfg_tmp, 0, 0, 0, 0);
-        }
-    }
     /* Pre-canonicalize sock_dir/shm_dir/mounts so --guest-exec skips vfs_init_mounts(). */
     {
         char real[ULEXEC_MAX_PATH];
@@ -3432,17 +3021,50 @@ static void uproot_setup_standalone(
             g_state.cfg.flags |= ULEXEC_FLAG_CANONICAL_PATHS;
         }
     }
-    if (cfd < 0 || uproot_write_all(cfd, &g_state.cfg, sizeof(g_state.cfg)) < 0) {
-        u_die("uproot: failed to create config descriptor\n", 127);
+
+    /* Generate per-session SVC3 cache key (appended after ABI v3 cfg in cfg_fd). */
+    if (raw_syscall(U_NR_getrandom, (long)(uintptr_t)g_state.svc_cache_key,
+                    (long)sizeof(g_state.svc_cache_key), 0, 0, 0, 0) != (long)sizeof(g_state.svc_cache_key)) {
+        uint64_t p = (uint64_t)raw_syscall(U_NR_getpid, 0, 0, 0, 0, 0, 0);
+        g_state.svc_cache_key[0] = (uint64_t)(uintptr_t)&g_state ^ (p * 0x9e3779b97f4a7c15ULL);
+        g_state.svc_cache_key[1] = (uint64_t)(uintptr_t)&p ^ 0xbf58476d1ce4e5b9ULL;
     }
-    raw_syscall(U_NR_lseek, cfd, 0, 0, 0, 0, 0);
-    if (cfd != ULEXEC_CFG_FD_TARGET) {
-        long dr = raw_syscall(U_NR_dup3, cfd, ULEXEC_CFG_FD_TARGET, 0, 0, 0, 0);
-        if (dr >= 0) {
+    if ((g_state.svc_cache_key[0] | g_state.svc_cache_key[1]) == 0ULL) g_state.svc_cache_key[0] = 0x53564333ULL;
+
+    /* Serialize g_state.cfg into an inheritable, immutable FD so execve() children receive _TDOCKER_CFG_FD=999. */
+    long cfd = raw_syscall(U_NR_memfd_create, (long)(uintptr_t)"uproot_cfg",
+                           (long)U_MFD_ALLOW_SEALING, 0, 0, 0, 0);
+    if (cfd >= 0) {
+        if (uproot_write_all(cfd, &g_state.cfg, sizeof(g_state.cfg)) < 0 ||
+            uproot_write_all(cfd, g_state.svc_cache_key, sizeof(g_state.svc_cache_key)) < 0 ||
+            raw_syscall(U_NR_fcntl, cfd, U_F_ADD_SEALS,
+                        U_F_SEAL_SHRINK | U_F_SEAL_GROW | U_F_SEAL_WRITE | U_F_SEAL_SEAL,
+                        0, 0, 0) != 0) {
             raw_syscall(U_NR_close, cfd, 0, 0, 0, 0, 0);
-            cfd = ULEXEC_CFG_FD_TARGET;
+            cfd = -1;
         }
     }
+    if (cfd < 0) {
+        /* VERIFY-ON-DEVICE(android-old-kernel): verify cfg.bin O_RDONLY reopen fallback when memfd_create(MFD_ALLOW_SEALING) or F_ADD_SEALS is unavailable. */
+        cfd = uproot_open_runtime_file_excl("cfg.bin", U_O_RDWR, 0600);
+        if (cfd < 0 || uproot_write_all(cfd, &g_state.cfg, sizeof(g_state.cfg)) < 0 ||
+            uproot_write_all(cfd, g_state.svc_cache_key, sizeof(g_state.svc_cache_key)) < 0) {
+            if (cfd >= 0) {
+                raw_syscall(U_NR_close, cfd, 0, 0, 0, 0, 0);
+            }
+            uproot_unlink_runtime_file("cfg.bin");
+            u_die("uproot: failed to create config descriptor\n", 127);
+        }
+        long ro_fd = uproot_open_runtime_file_ro("cfg.bin");
+        uproot_unlink_runtime_file("cfg.bin");
+        raw_syscall(U_NR_close, cfd, 0, 0, 0, 0, 0);
+        if (ro_fd < 0) {
+            u_die("uproot: failed to seal config descriptor\n", 127);
+        }
+        cfd = ro_fd;
+    }
+    raw_syscall(U_NR_lseek, cfd, 0, 0, 0, 0, 0);
+    cfd = uproot_relocate_cfg_fd((int)cfd);
     raw_syscall(U_NR_fcntl, cfd, U_F_SETFD, 0, 0, 0, 0);
     g_state.cfg_fd = (int)cfd;
 
@@ -3467,6 +3089,9 @@ static void uproot_setup_standalone(
         if (keep_env) {
             if (u_strncmp(*p, "LD_PRELOAD=", 11) == 0 ||
                 u_strncmp(*p, "LD_LIBRARY_PATH=", 16) == 0 ||
+                u_strncmp(*p, "LD_AUDIT=", 9) == 0 ||
+                u_strncmp(*p, "GCONV_PATH=", 11) == 0 ||
+                u_strncmp(*p, "ANDROID_", 8) == 0 ||
                 u_strncmp(*p, "PREFIX=", 7) == 0 ||
                 u_strncmp(*p, "TMPDIR=", 7) == 0 ||
                 u_strncmp(*p, "TERMUX_", 7) == 0 ||
@@ -3569,6 +3194,19 @@ static void uproot_setup_standalone(
             }
         }
     }
+    if (gpu_mode == 2) {
+        int has_force_memfd = 0;
+        for (size_t mi = 0; mi < ei; mi++) {
+            if (u_strncmp(s_standalone_envp[mi], "UPROOT_GPU_FORCE_MEMFD=", 23) == 0) {
+                has_force_memfd = 1;
+                break;
+            }
+        }
+        if (!has_force_memfd) {
+            static char s_gpu_force_memfd[] = "UPROOT_GPU_FORCE_MEMFD=1";
+            uproot_env_set(s_standalone_envp, &ei, 512, s_gpu_force_memfd);
+        }
+    }
     s_standalone_envp[ei] = NULL;
     *out_envp = s_standalone_envp;
 }
@@ -3612,6 +3250,17 @@ static void read_config_from_fd(int fd) {
         /* ABI v2 backward compatibility: upper_dir stays zeroed, OverlayFS disabled. */
         g_state.cfg.flags &= ~ULEXEC_FLAG_OVERLAYFS;
         g_state.cfg.upper_dir[0] = '\0';
+    }
+    if (u_sys_pread64(fd, g_state.svc_cache_key, sizeof(g_state.svc_cache_key),
+                      (uint64_t)sizeof(g_state.cfg)) != (long)sizeof(g_state.svc_cache_key)) {
+        struct u_stat cst;
+        if (raw_syscall(U_NR_fstat, fd, (long)(uintptr_t)&cst, 0, 0, 0, 0) == 0) {
+            g_state.svc_cache_key[0] = (uint64_t)cst.st_dev ^ ((uint64_t)cst.st_ino * 0x9e3779b97f4a7c15ULL) ^ 0x53564333ULL;
+            g_state.svc_cache_key[1] = (uint64_t)cst.st_mtime ^ ((uint64_t)cst.st_mtime_nsec * 0xbf58476d1ce4e5b9ULL);
+        } else {
+            g_state.svc_cache_key[0] = 0x53564333a5a55a5aULL;
+            g_state.svc_cache_key[1] = 0x9e3779b97f4a7c15ULL;
+        }
     }
 
     /* Defensive NUL-termination of fixed-size config strings. */
@@ -3765,232 +3414,31 @@ void ulexec_main(uintptr_t *initial_sp) {
     }
 
     /* 2. Scan envp for internal _TDOCKER_* variables. */
-    int raw_cfg_fd  = -1;
-    int exec_fd     = -1;
-    int bpf_active  = 0;
-    int has_bpf_env = 0;
-    int is_chain    = 0;
-    int no_reaper   = 0;
-    int no_recvmsg  = 0;
-    int no_fast_svc = 0;
-    int vshm_att    = 0;
-    int has_fd_high_env = 0;
-    int fd_high_env     = 0;
-    const char *host_exe_env = NULL;
-    const char *cg_fds_env   = NULL;
-    const char *execfn_env   = NULL;
-    const char *ovllow_env   = NULL;
-    const char *vns_env      = NULL;
-    const char *chroot_env   = NULL;
-    int         ibpf_fd      = -1;
-    uint32_t    vmnt_ns_id   = 0U;
-    const char *limits_env   = NULL;
-    const char *gpu_env      = NULL;
-    const char *caps_env     = NULL;
-    size_t cfg_plen     = u_strlen(ULEXEC_ENV_CFG_FD);
-    size_t bpf_plen     = u_strlen(ULEXEC_ENV_BPF_ACTIVE);
-    size_t cred_plen    = u_strlen(ULEXEC_ENV_CRED);
-    size_t groups_plen  = u_strlen(ULEXEC_ENV_GROUPS);
-    size_t pid_plen     = u_strlen(ULEXEC_ENV_INIT_PID);
-    size_t sup_plen     = u_strlen(ULEXEC_ENV_SUP_PID);
-    size_t chain_plen   = u_strlen(ULEXEC_ENV_CHAIN);
-    size_t noreap_plen  = u_strlen(ULEXEC_ENV_NO_REAPER);
-    size_t memlim_plen  = u_strlen(ULEXEC_ENV_MEM_LIMIT);
-    size_t ncpu_plen    = u_strlen(ULEXEC_ENV_NANO_CPUS);
-    size_t pidlim_plen  = u_strlen(ULEXEC_ENV_PIDS_LIMIT);
-    size_t hostexe_plen = u_strlen(ULEXEC_ENV_HOST_EXE);
-    size_t vshmatt_plen = u_strlen(ULEXEC_ENV_VSHM_ATT);
-    size_t hostnm_plen  = u_strlen(ULEXEC_ENV_HOSTNAME);
-    size_t execfd_plen  = u_strlen(ULEXEC_ENV_EXEC_FD);
-    size_t cgfds_plen   = u_strlen(ULEXEC_ENV_CG_FDS);
-    size_t execfn_plen  = u_strlen(ULEXEC_ENV_EXECFN);
-    size_t nnp_plen     = u_strlen(ULEXEC_ENV_NNP);
-    size_t secure_plen  = u_strlen(ULEXEC_ENV_SECURE);
-    size_t uts_plen     = u_strlen(ULEXEC_ENV_UTS);
-    size_t pmap_plen    = u_strlen(ULEXEC_ENV_PORT_MAP);
-    size_t fdhigh_plen  = u_strlen(ULEXEC_ENV_FD_HIGH);
-    size_t nofile_plen  = u_strlen(ULEXEC_ENV_NOFILE);
-    size_t ovllow_plen  = u_strlen(ULEXEC_ENV_OVL_LOWERS);
-    size_t vns_plen     = u_strlen(ULEXEC_ENV_VNS);
-    size_t chroot_plen  = u_strlen(ULEXEC_ENV_CHROOT);
-    size_t ibpf_plen    = u_strlen(ULEXEC_ENV_INNER_BPF);
-    size_t vmnt_plen    = u_strlen(ULEXEC_ENV_VMNT);
-    size_t limits_plen  = u_strlen(ULEXEC_ENV_LIMITS);
-    size_t gpu_plen     = u_strlen(ULEXEC_ENV_GPU);
-    size_t caps_plen    = u_strlen(ULEXEC_ENV_CAPS);
-    size_t env_count    = 0;
-
-    for (char **p = envp; *p != NULL; p++) {
-        env_count++;
-        if (u_strncmp(*p, ULEXEC_ENV_CFG_FD, cfg_plen) == 0) {
-            int parsed = -1;
-            if (u_parse_int(*p + cfg_plen, &parsed) == 0 && parsed >= 0) {
-                raw_cfg_fd = parsed;
-            }
-        } else if (u_strcmp(*p, "TDOCKER_NO_RECVMSG_TRAP=1") == 0 ||
-                   u_strcmp(*p, "UPROOT_NO_RECVMSG_TRAP=1") == 0) {
-            no_recvmsg = 1;
-        } else if (u_strcmp(*p, "UPROOT_NO_FAST_SVC=1") == 0 ||
-                   u_strcmp(*p, "TDOCKER_NO_FAST_SVC=1") == 0) {
-            no_fast_svc = 1;
-        } else if (u_strncmp(*p, ULEXEC_ENV_BPF_ACTIVE, bpf_plen) == 0) {
-            has_bpf_env = 1;
-            if ((*p)[bpf_plen] == '1') {
-                bpf_active = 1;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_CHAIN, chain_plen) == 0) {
-            if ((*p)[chain_plen] == '1') {
-                is_chain = 1;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_NO_REAPER, noreap_plen) == 0) {
-            if ((*p)[noreap_plen] == '1') {
-                no_reaper = 1;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_INIT_PID, pid_plen) == 0) {
-            int parsed_pid = 0;
-            if (u_parse_int(*p + pid_plen, &parsed_pid) == 0 && parsed_pid > 0) {
-                g_state.init_pid = (int32_t)parsed_pid;
-                g_init_pid       = parsed_pid;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_SUP_PID, sup_plen) == 0) {
-            int parsed_sup = 0;
-            if (u_parse_int(*p + sup_plen, &parsed_sup) == 0 && parsed_sup > 1) {
-                g_state.supervisor_pid = (int32_t)parsed_sup;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_MEM_LIMIT, memlim_plen) == 0) {
-            uint64_t parsed_u64 = 0ULL;
-            if (u_parse_u64(*p + memlim_plen, &parsed_u64) == 0) {
-                g_state.mem_limit = parsed_u64;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_NANO_CPUS, ncpu_plen) == 0) {
-            uint64_t parsed_u64 = 0ULL;
-            if (u_parse_u64(*p + ncpu_plen, &parsed_u64) == 0) {
-                g_state.nano_cpus = parsed_u64;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_PIDS_LIMIT, pidlim_plen) == 0) {
-            uint64_t parsed_u64 = 0ULL;
-            if (u_parse_u64(*p + pidlim_plen, &parsed_u64) == 0) {
-                g_state.pids_limit = parsed_u64;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_HOST_EXE, hostexe_plen) == 0) {
-            host_exe_env = *p + hostexe_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_VSHM_ATT, vshmatt_plen) == 0) {
-            if ((*p)[vshmatt_plen] == '1') {
-                vshm_att = 1;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_HOSTNAME, hostnm_plen) == 0) {
-            u_strcpy_safe(g_state.virt_hostname, sizeof(g_state.virt_hostname),
-                          *p + hostnm_plen);
-        } else if (u_strncmp(*p, ULEXEC_ENV_EXEC_FD, execfd_plen) == 0) {
-            int parsed_efd = -1;
-            if (u_parse_int(*p + execfd_plen, &parsed_efd) == 0 && parsed_efd >= 0) {
-                exec_fd = parsed_efd;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_CG_FDS, cgfds_plen) == 0) {
-            cg_fds_env = *p + cgfds_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_EXECFN, execfn_plen) == 0) {
-            execfn_env = *p + execfn_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_NNP, nnp_plen) == 0) {
-            if ((*p)[nnp_plen] == '1') {
-                g_state.virt_no_new_privs = 1U;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_SECURE, secure_plen) == 0) {
-            if ((*p)[secure_plen] == '1') {
-                g_state.virt_secure = 1U;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_UTS, uts_plen) == 0) {
-            uproot_parse_uts_env(*p + uts_plen);
-        } else if (u_strncmp(*p, ULEXEC_ENV_PORT_MAP, pmap_plen) == 0) {
-            uproot_parse_port_map_env(*p + pmap_plen);
-        } else if (u_strncmp(*p, ULEXEC_ENV_FD_HIGH, fdhigh_plen) == 0) {
-            has_fd_high_env = 1;
-            fd_high_env = ((*p)[fdhigh_plen] == '1') ? 1 : 0;
-        } else if (u_strncmp(*p, ULEXEC_ENV_NOFILE, nofile_plen) == 0) {
-            uproot_parse_nofile_env(*p + nofile_plen);
-        } else if (u_strncmp(*p, ULEXEC_ENV_OVL_LOWERS, ovllow_plen) == 0) {
-            ovllow_env = *p + ovllow_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_VNS, vns_plen) == 0) {
-            vns_env = *p + vns_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_CHROOT, chroot_plen) == 0) {
-            chroot_env = *p + chroot_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_INNER_BPF, ibpf_plen) == 0) {
-            int parsed_ibpf = -1;
-            if (u_parse_int(*p + ibpf_plen, &parsed_ibpf) == 0 && parsed_ibpf >= 0) {
-                ibpf_fd = parsed_ibpf;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_VMNT, vmnt_plen) == 0) {
-            uint64_t parsed_vns = 0ULL;
-            if (u_parse_u64(*p + vmnt_plen, &parsed_vns) == 0) {
-                vmnt_ns_id = (uint32_t)parsed_vns;
-            }
-        } else if (u_strncmp(*p, ULEXEC_ENV_LIMITS, limits_plen) == 0) {
-            limits_env = *p + limits_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_GPU, gpu_plen) == 0) {
-            gpu_env = *p + gpu_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_CAPS, caps_plen) == 0) {
-            caps_env = *p + caps_plen;
-        } else if (u_strncmp(*p, ULEXEC_ENV_CRED, cred_plen) == 0) {
-            const char *s = *p + cred_plen;
-            uint32_t vals[6] = {0, 0, 0, 0, 0, 0};
-            for (int i = 0; i < 6 && *s != '\0'; i++) {
-                uint64_t v = 0;
-                while (*s >= '0' && *s <= '9') {
-                    v = v * 10ULL + (uint64_t)(*s - '0');
-                    if (v > 0xffffffffULL) {
-                        v = 0xffffffffULL;
-                    }
-                    s++;
-                }
-                vals[i] = (uint32_t)v;
-                while (*s != '\0' && *s != ',') {
-                    s++;
-                }
-                if (*s == ',') s++;
-            }
-            g_state.virt_uid  = vals[0];
-            g_state.virt_euid = vals[1];
-            g_state.virt_suid = vals[2];
-            g_state.virt_gid  = vals[3];
-            g_state.virt_egid = vals[4];
-            g_state.virt_sgid = vals[5];
-        } else if (u_strncmp(*p, ULEXEC_ENV_GROUPS, groups_plen) == 0) {
-            const char *s = *p + groups_plen;
-            uint32_t ng = 0U;
-            while (*s != '\0' && ng < ULEXEC_MAX_VIRT_GROUPS) {
-                while (*s == ',' || *s == ' ' || *s == '\t') {
-                    s++;
-                }
-                if (*s == '\0') {
-                    break;
-                }
-                if (*s < '0' || *s > '9') {
-                    while (*s != '\0' && *s != ',') {
-                        s++;
-                    }
-                    continue;
-                }
-                uint64_t v = 0ULL;
-                while (*s >= '0' && *s <= '9') {
-                    v = v * 10ULL + (uint64_t)(*s - '0');
-                    if (v > 0xffffffffULL) {
-                        v = 0xffffffffULL;
-                    }
-                    s++;
-                }
-                g_state.virt_groups[ng++] = (uint32_t)v;
-                while (*s != '\0' && *s != ',') {
-                    s++;
-                }
-                if (*s == ',') {
-                    s++;
-                }
-            }
-            g_state.virt_ngroups    = ng;
-            g_state.virt_groups_set = 1U;
-        }
-    }
-    g_state.virt_fsuid = g_state.virt_euid;
-    g_state.virt_fsgid = g_state.virt_egid;
+    ulexec_env_scan_t es;
+    uproot_scan_env(envp, uproot_is_explicit_standalone_argv(argc, argv), &es);
+    int         raw_cfg_fd      = es.raw_cfg_fd;
+    int         exec_fd         = es.exec_fd;
+    int         bpf_active      = es.bpf_active;
+    int         has_bpf_env     = es.has_bpf_env;
+    int         is_chain        = es.is_chain;
+    int         no_reaper       = es.no_reaper;
+    int         no_recvmsg      = es.no_recvmsg;
+    int         no_fast_svc     = es.no_fast_svc;
+    int         vshm_att        = es.vshm_att;
+    int         has_fd_high_env = es.has_fd_high_env;
+    int         fd_high_env     = es.fd_high_env;
+    const char *host_exe_env    = es.host_exe_env;
+    const char *cg_fds_env      = es.cg_fds_env;
+    const char *execfn_env      = es.execfn_env;
+    const char *ovllow_env      = es.ovllow_env;
+    const char *vns_env         = es.vns_env;
+    const char *chroot_env      = es.chroot_env;
+    int         ibpf_fd         = es.ibpf_fd;
+    uint32_t    vmnt_ns_id      = es.vmnt_ns_id;
+    const char *limits_env      = es.limits_env;
+    const char *gpu_env         = es.gpu_env;
+    const char *caps_env        = es.caps_env;
+    size_t      env_count       = 0;
 
     /* 2b. Runtime Capability Probing for Dynamic High-FD Band [3712..4095] vs [632..999]. */
     uproot_init_fd_band(is_chain, has_fd_high_env, fd_high_env, raw_cfg_fd);
@@ -4011,21 +3459,15 @@ void ulexec_main(uintptr_t *initial_sp) {
         g_state.bpf_active = bpf_active;
 
         /* 3. Relocate config fd to ULEXEC_CFG_FD_TARGET without O_CLOEXEC. */
-        if (raw_cfg_fd != ULEXEC_CFG_FD_TARGET) {
-            long dr = raw_syscall(U_NR_dup3, raw_cfg_fd, ULEXEC_CFG_FD_TARGET, 0, 0, 0, 0);
-            if (dr < 0) {
-                g_state.cfg_fd = raw_cfg_fd;
-            } else {
-                raw_syscall(U_NR_close, raw_cfg_fd, 0, 0, 0, 0, 0);
-                g_state.cfg_fd = ULEXEC_CFG_FD_TARGET;
-            }
-        } else {
-            g_state.cfg_fd = ULEXEC_CFG_FD_TARGET;
-        }
+        g_state.cfg_fd = uproot_relocate_cfg_fd(raw_cfg_fd);
         /* Ensure FD_CLOEXEC is clear on non-chained initial launch (handle_execve already
          * cleared it before chained execve). */
         if (!is_chain || raw_cfg_fd != ULEXEC_CFG_FD_TARGET) {
             raw_syscall(U_NR_fcntl, g_state.cfg_fd, U_F_SETFD, 0, 0, 0, 0);
+        }
+        if (!is_chain) {
+            (void)raw_syscall(U_NR_fcntl, g_state.cfg_fd, U_F_ADD_SEALS,
+                              U_F_SEAL_SHRINK | U_F_SEAL_GROW | U_F_SEAL_WRITE | U_F_SEAL_SEAL, 0, 0, 0);
         }
 
         /* 4. Load & validate binary config. */
@@ -4083,6 +3525,8 @@ void ulexec_main(uintptr_t *initial_sp) {
             g_state.init_pid == 0) {
             run_subreaper_supervisor();
         }
+        /* Guest child must not retain supervisor's host runtime directory FDs. */
+        uproot_close_runtime_dirfds_in_child();
         /* Wave 3A #27: Apply host-enforced limits ONLY to the guest child
          * (after subreaper supervisor fork so supervisor remains at oom_score_adj=0!). */
         uproot_apply_lmkd_guest_limits();
@@ -4110,26 +3554,18 @@ void ulexec_main(uintptr_t *initial_sp) {
         }
     }
 
+    if (vns_env) {
+        uproot_parse_vns_env(vns_env);
+    }
     if (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) {
         vown_init();
-        if ((is_chain &&
-             (g_state.virt_secure ||
-              g_state.virt_uid != 0U || g_state.virt_euid != 0U ||
-              g_state.virt_gid != 0U || g_state.virt_egid != 0U)) ||
-            (g_uproot_standalone &&
-             (g_state.virt_uid != 0U || g_state.virt_euid != 0U ||
-              g_state.virt_gid != 0U || g_state.virt_egid != 0U))) {
-            sigsys_refresh_self_vcred();
-        }
+        sigsys_refresh_self_vcred();
     }
     if (cg_fds_env && (g_state.cfg.flags & ULEXEC_FLAG_VPROC)) {
         vproc_init_cg_dirs_from_env(cg_fds_env);
     }
     if (ibpf_fd >= 0) {
         seccomp_chain_import_memfd(ibpf_fd);
-    }
-    if (vns_env) {
-        uproot_parse_vns_env(vns_env);
     }
     if (caps_env) {
         uproot_parse_caps_env(caps_env);
@@ -4144,6 +3580,7 @@ void ulexec_main(uintptr_t *initial_sp) {
         uproot_parse_gpu_env(gpu_env);
     }
     vmnt_init(vmnt_ns_id);
+    vfs_cache_init_gen_shm();
     if (g_state.lmkd_max_procs > 0U) {
         lmkd_procs_init();
     }
@@ -4509,37 +3946,7 @@ void ulexec_main(uintptr_t *initial_sp) {
     char **clean_envp = ptr_pool + need_argv;
     size_t ei = 0;
     for (char **p = active_envp; *p != NULL; p++) {
-        if (u_strncmp(*p, ULEXEC_ENV_CFG_FD, cfg_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_BPF_ACTIVE, bpf_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_CRED, cred_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_GROUPS, groups_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_INIT_PID, pid_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_SUP_PID, sup_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_CHAIN, chain_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_NO_REAPER, noreap_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_MEM_LIMIT, memlim_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_NANO_CPUS, ncpu_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_PIDS_LIMIT, pidlim_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_HOST_EXE, hostexe_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_VSHM_ATT, vshmatt_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_HOSTNAME, hostnm_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_EXEC_FD, execfd_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_CG_FDS, cgfds_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_EXECFN, execfn_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_NNP, nnp_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_SECURE, secure_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_UTS, uts_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_PORT_MAP, pmap_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_FD_HIGH, fdhigh_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_NOFILE, nofile_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_OVL_LOWERS, ovllow_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_VNS, vns_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_CHROOT, chroot_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_INNER_BPF, ibpf_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_VMNT, vmnt_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_LIMITS, limits_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_GPU, gpu_plen) == 0 ||
-            u_strncmp(*p, ULEXEC_ENV_CAPS, caps_plen) == 0) {
+        if (uproot_is_internal_env(*p)) {
             continue;
         }
         clean_envp[ei++] = *p;

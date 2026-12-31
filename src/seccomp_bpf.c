@@ -32,7 +32,11 @@
 #define U_BPF_RET  0x06
 
 #define U_SECCOMP_RET_ALLOW             0x7fff0000U
+#define U_SECCOMP_RET_ERRNO             0x00050000U
+#define U_SECCOMP_RET_ENOSYS            (U_SECCOMP_RET_ERRNO | (uint32_t)U_ENOSYS)
+#define U_SECCOMP_RET_EBADF             (U_SECCOMP_RET_ERRNO | (uint32_t)U_EBADF)
 #define U_SECCOMP_RET_TRAP              (0x00030000U | UPROOT_TRAP_TAG)
+#define U_X32_SYSCALL_BIT               0x40000000U
 #define U_SECCOMP_SET_MODE_FILTER       1L
 #define U_SECCOMP_MODE_FILTER           2L
 #define U_PR_GET_KEEPCAPS               7L
@@ -42,6 +46,7 @@
 #define U_PR_CAPBSET_READ               23L
 #define U_PR_CAPBSET_DROP               24L
 #define U_PR_SET_NO_NEW_PRIVS           38L
+#define U_PR_GET_NO_NEW_PRIVS           39L
 #define U_PR_CAP_AMBIENT                47L
 #define U_PR_SET_SYSCALL_USER_DISPATCH  59L
 #define U_PR_SYS_DISPATCH_ON            1L
@@ -54,8 +59,11 @@
 #define U_OFF_ARG1_LO  24U
 #define U_OFF_ARG2_LO  32U
 #define U_OFF_ARG3_LO  40U
+#define U_OFF_ARG3_HI  44U
 #define U_OFF_ARG4_LO  48U
 #define U_OFF_ARG4_HI  52U
+#define U_OFF_ARG5_LO  56U
+#define U_OFF_ARG5_HI  60U
 
 #define U_SIGSYS       31U
 
@@ -124,6 +132,22 @@ static int bpf_emit(u_sock_filter_t *insns, size_t *n, size_t cap, u_sock_filter
     return 0;
 }
 
+/* Trap `nr` ONLY when the 64-bit pointer arg at (arg_lo_off, arg_hi_off) is non-NULL. */
+static int bpf_emit_nr_arg_nonzero_trap(u_sock_filter_t *insns, size_t *n, size_t cap,
+                                        uint32_t nr, uint32_t arg_lo_off, uint32_t arg_hi_off) {
+    if (*n + 7U > cap) {
+        return -U_EINVAL;
+    }
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, nr, 0, 6);
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, arg_lo_off);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, 0U, 0, 2);
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, arg_hi_off);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, 0U, 1, 0);
+    insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
+    insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    return 0;
+}
+
 /* Trap `nr` when arg at `arg_off` matches `eq_val` and/or lies in [lo, hi]. */
 static int bpf_emit_nr_arg_match(u_sock_filter_t *insns, size_t *n, size_t cap,
                                  uint32_t nr, uint32_t arg_off,
@@ -151,6 +175,56 @@ static int bpf_emit_nr_arg_match(u_sock_filter_t *insns, size_t *n, size_t cap,
     insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
     insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
     return 0;
+}
+
+static int bpf_emit_nr_arg_eq_ret(u_sock_filter_t *insns, size_t *n, size_t cap,
+                                  uint32_t nr, uint32_t arg_off, uint32_t eq_val,
+                                  uint32_t ret_action) {
+    if (*n + 5U > cap) return -U_EINVAL;
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, nr, 0, 4);
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, arg_off);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, eq_val, 0, 1);
+    insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, ret_action);
+    insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    return 0;
+}
+
+static int bpf_emit_nr_two_args_eq_ret(u_sock_filter_t *insns, size_t *n, size_t cap,
+                                       uint32_t nr, uint32_t off1, uint32_t off2,
+                                       uint32_t eq_val, uint32_t ret_action) {
+    if (*n + 7U > cap) return -U_EINVAL;
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, nr, 0, 6);
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, off1);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, eq_val, 2, 0);
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, off2);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, eq_val, 0, 1);
+    insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, ret_action);
+    insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    return 0;
+}
+
+/* Block direct guest I/O syscalls targeting the internal config FD with -EBADF. */
+static int bpf_emit_cfg_fd_io_guards(u_sock_filter_t *insns, size_t *n, size_t cap,
+                                     uint32_t cfg_fd_u, int vproc_active) {
+    int err = 0;
+    err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_pread64, U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_readv,   U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_preadv,  U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_preadv2, U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    err |= bpf_emit_nr_two_args_eq_ret(insns, n, cap, U_NR_sendfile, U_OFF_ARG0_LO, U_OFF_ARG1_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+#if defined(__arm__)
+    err |= bpf_emit_nr_two_args_eq_ret(insns, n, cap, U_NR_sendfile64, U_OFF_ARG0_LO, U_OFF_ARG1_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+#endif
+    err |= bpf_emit_nr_two_args_eq_ret(insns, n, cap, U_NR_splice, U_OFF_ARG0_LO, U_OFF_ARG2_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    err |= bpf_emit_nr_two_args_eq_ret(insns, n, cap, U_NR_copy_file_range, U_OFF_ARG0_LO, U_OFF_ARG2_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_fallocate, U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    if (!vproc_active) {
+        err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_writev,   U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+        err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_pwrite64, U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+        err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_pwritev,  U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+        err |= bpf_emit_nr_arg_eq_ret(insns, n, cap, U_NR_pwritev2, U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+    }
+    return err;
 }
 
 static int bpf_emit_nr_two_eq(u_sock_filter_t *insns, size_t *n, size_t cap,
@@ -236,13 +310,25 @@ static int bpf_emit_nr_arg_two_ranges(u_sock_filter_t *insns, size_t *n, size_t 
     return 0;
 }
 
-/* Trap fcntl/fcntl64 only for F_DUPFD / F_DUPFD_CLOEXEC; other cmds stay native. */
-static int bpf_emit_fcntl_dup(u_sock_filter_t *insns, size_t *n, size_t cap, uint32_t nr) {
-    if (*n + 6U > cap) {
+/* Trap fcntl/fcntl64 for internal FD band [VSHM..CFG_FD] (any cmd), cfg_fd OOB,
+ * or F_DUPFD / F_DUPFD_CLOEXEC; normal guest FDs (< VSHM_FD_BASE) stay native. */
+static int bpf_emit_fcntl_dup(u_sock_filter_t *insns, size_t *n, size_t cap, uint32_t nr,
+                              int has_cfg_fd, uint32_t cfg_fd_u) {
+    int cfg_fd_oob = (has_cfg_fd &&
+                      (cfg_fd_u < (uint32_t)ULEXEC_VSHM_FD_BASE ||
+                       cfg_fd_u > (uint32_t)ULEXEC_CFG_FD_TARGET)) ? 1 : 0;
+    size_t need = cfg_fd_oob ? 10U : 9U;
+    if (*n + need > cap) {
         return -U_EINVAL;
     }
-    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, nr, 0, 5);
-    insns[(*n)++] = bpf_stmt(U_BPF_LD | U_BPF_W | U_BPF_ABS, U_OFF_ARG1_LO);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, nr, 0, (uint8_t)(need - 1U));
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARG0_LO);
+    if (cfg_fd_oob) {
+        insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, cfg_fd_u, 5, 0);
+    }
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, (uint32_t)ULEXEC_VSHM_FD_BASE, 0, 1);
+    insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JGT | U_BPF_K, (uint32_t)ULEXEC_CFG_FD_TARGET, 0, 3);
+    insns[(*n)++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARG1_LO);
     insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, (uint32_t)U_F_DUPFD, 1, 0);
     insns[(*n)++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, (uint32_t)U_F_DUPFD_CLOEXEC, 0, 1);
     insns[(*n)++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
@@ -477,6 +563,7 @@ int seccomp_install_bpf(void) {
         U_NR_tgkill,
         U_NR_rt_sigqueueinfo,
         U_NR_rt_tgsigqueueinfo,
+        U_NR_rt_sigsuspend,
 #if defined(__x86_64__) || defined(__arm__)
         U_NR_vfork,
 #endif
@@ -513,6 +600,16 @@ int seccomp_install_bpf(void) {
         U_NR_capget,
         U_NR_capset,
         U_NR_chroot,
+        U_NR_pidfd_getfd,
+        U_NR_sigaltstack,
+        U_NR_mseal,
+        U_NR_mq_open,
+#ifdef U_NR_memfd_secret
+        U_NR_memfd_secret,
+#endif
+#if defined(__x86_64__) || defined(__arm__)
+        U_NR_fork,
+#endif
     };
 
     static const uint32_t uname_traps[] = {
@@ -574,7 +671,9 @@ int seccomp_install_bpf(void) {
     int ovl_active      = vfs_overlay_active();
     int vproc_active    = (g_state.cfg.flags & ULEXEC_FLAG_VPROC) ? 1 : 0;
     int link2sym_active = (g_state.cfg.flags & ULEXEC_FLAG_LINK2SYM) ? 1 : 0;
+    int ino_active      = (link2sym_active || ovl_active) ? 1 : 0;
     int want_peercred   = ((g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT) || g_state.init_pid > 0) ? 1 : 0;
+    int has_cfg_fd      = (g_state.cfg_fd >= 0) ? 1 : 0;
 
     uint32_t trap_nrs[SECCOMP_MAX_TRAPS];
     size_t n_traps = 0;
@@ -604,7 +703,9 @@ int seccomp_install_bpf(void) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, net_traps,
                                  sizeof(net_traps) / sizeof(net_traps[0]));
     }
-    if (want_peercred) {
+    if (want_peercred || has_cfg_fd || ovl_active ||
+        (g_state.cfg.flags & ULEXEC_FLAG_VSHM) || g_state.gpu_enabled != 0U ||
+        g_state.cfg.rootfs[0] != '\0') {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, cred_msg_traps,
                                  sizeof(cred_msg_traps) / sizeof(cred_msg_traps[0]));
     }
@@ -620,7 +721,7 @@ int seccomp_install_bpf(void) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, vproc_traps,
                                  sizeof(vproc_traps) / sizeof(vproc_traps[0]));
     }
-    if (link2sym_active) {
+    if (ino_active) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, ino_traps,
                                  sizeof(ino_traps) / sizeof(ino_traps[0]));
     }
@@ -632,16 +733,11 @@ int seccomp_install_bpf(void) {
     if (g_state.lmkd_cpu_mask != 0ULL) {
         static const uint32_t aff_set_trap[] = { U_NR_sched_setaffinity };
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, aff_set_trap, 1U);
-    } else if (g_state.lmkd_fake_cpus > 0U) {
+    }
+    if (g_state.lmkd_fake_cpus > 0U) {
         static const uint32_t aff_get_trap[] = { U_NR_sched_getaffinity };
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, aff_get_trap, 1U);
     }
-#if defined(__x86_64__) || defined(__arm__)
-    if (g_state.lmkd_max_procs > 0U || (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT)) {
-        static const uint32_t fork_trap[] = { U_NR_fork };
-        bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, fork_trap, 1U);
-    }
-#endif
     if (bpf_err != 0 || n_traps > 255U) {
         return -U_EINVAL;
     }
@@ -665,13 +761,18 @@ int seccomp_install_bpf(void) {
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_end, 1, 0);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
 
-    /* 1b. Verify seccomp_data.arch matches native AUDIT_ARCH_* before matching nr. */
+    /* 1b. Reject non-native compat archs (e.g. int 0x80 / AArch32) with -ENOSYS. */
+    /* VERIFY-ON-DEVICE(x86_64,armv7l): confirm compat/x32 ABI rejection on live x86_64 and armv7l kernels. */
     insns[n++] = bpf_stmt(U_BPF_LD | U_BPF_W | U_BPF_ABS, U_OFF_ARCH);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_AUDIT_ARCH, 1, 0);
-    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
 
-    /* 2. Load syscall number into accumulator A. */
+    /* 2. Load syscall number into accumulator A; reject x86_64 x32 ABI bit. */
     insns[n++] = bpf_stmt(U_BPF_LD | U_BPF_W | U_BPF_ABS, U_OFF_NR);
+#if defined(__x86_64__)
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, U_X32_SYSCALL_BIT, 0, 1);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
+#endif
 
     /* 3. Always trap rt_sigaction (cold startup path):
      *    - Blocks overriding SIGSYS handler (a0 == 31)
@@ -690,13 +791,28 @@ int seccomp_install_bpf(void) {
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
 
+    /* 3c. Conditional temporary-sigmask waits: trap ppoll/epoll_pwait/pselect6 ONLY when
+     *     sigmask != NULL so SIGSYS stays unmasked and SIGSEGV/SIGBUS latch activates
+     *     while leaving poll()/epoll_wait()/select() (NULL sigmask) at native speed. */
+    bpf_err |= bpf_emit_nr_arg_nonzero_trap(insns, &n, SECCOMP_MAX_INSNS,
+                                            U_NR_ppoll, U_OFF_ARG3_LO, U_OFF_ARG3_HI);
+    bpf_err |= bpf_emit_nr_arg_nonzero_trap(insns, &n, SECCOMP_MAX_INSNS,
+                                            U_NR_epoll_pwait, U_OFF_ARG4_LO, U_OFF_ARG4_HI);
+    bpf_err |= bpf_emit_nr_arg_nonzero_trap(insns, &n, SECCOMP_MAX_INSNS,
+                                            U_NR_pselect6, U_OFF_ARG5_LO, U_OFF_ARG5_HI);
+#if defined(__arm__)
+    bpf_err |= bpf_emit_nr_arg_nonzero_trap(insns, &n, SECCOMP_MAX_INSNS,
+                                            U_NR_ppoll_time64, U_OFF_ARG3_LO, U_OFF_ARG3_HI);
+    bpf_err |= bpf_emit_nr_arg_nonzero_trap(insns, &n, SECCOMP_MAX_INSNS,
+                                            U_NR_pselect6_time64, U_OFF_ARG5_LO, U_OFF_ARG5_HI);
+#endif
+
     /* 4. Conditional hot-path checks: protect cfg_fd (999), lazy root_dir_fd (998),
      *    upper_dir_fd (997), vshm lock_fds (900..963), and overlay dir_fds/merged_fds
      *    (700..899) while letting regular guest close(fd < 700) and lseek(fd < 700)
      *    run natively. */
     int vnet_active = (g_state.cfg.flags & (ULEXEC_FLAG_NET_REMAP | ULEXEC_FLAG_UNIX_REMAP)) ? 1 : 0;
     int vshm_active = (g_state.cfg.flags & ULEXEC_FLAG_VSHM) ? 1 : 0;
-    int has_cfg_fd  = (g_state.cfg_fd >= 0) ? 1 : 0;
     uint32_t cfg_fd_u = has_cfg_fd ? (uint32_t)g_state.cfg_fd : 0U;
 
     int close_has_eq    = has_cfg_fd;
@@ -707,9 +823,9 @@ int seccomp_install_bpf(void) {
         /* High-FD dual-tier mode:
          *  Low tier  [960..1023]: select()-safe INO [960..975], NL [976..991], CG [992..1023]
          *  High tier [3712..4095]: overflow INO/NL/CG + OVL_DIR/MERGED + VSHM + OVL_LOWER + EXEC/UPPER/ROOT/CFG */
-        uint32_t lo1 = link2sym_active ? (uint32_t)ULEXEC_INO_LO_BASE : (uint32_t)ULEXEC_NL_LO_BASE;
+        uint32_t lo1 = ino_active      ? (uint32_t)ULEXEC_INO_LO_BASE : (uint32_t)ULEXEC_NL_LO_BASE;
         uint32_t hi1 = vproc_active    ? (uint32_t)ULEXEC_CG_LO_END   : (uint32_t)ULEXEC_NL_LO_END;
-        uint32_t lo2 = link2sym_active ? (uint32_t)ULEXEC_INO_FD_BASE : (uint32_t)ULEXEC_NL_FD_BASE;
+        uint32_t lo2 = ino_active      ? (uint32_t)ULEXEC_INO_FD_BASE : (uint32_t)ULEXEC_NL_FD_BASE;
         uint32_t hi2 = (uint32_t)ULEXEC_CFG_FD_TARGET;
         if (has_cfg_fd && cfg_fd_u >= lo2 && cfg_fd_u <= hi2) {
             close_has_eq = 0;
@@ -718,9 +834,9 @@ int seccomp_install_bpf(void) {
                                               U_OFF_ARG0_LO, lo1, hi1, lo2, hi2,
                                               close_has_eq, close_eq);
     } else {
-        uint32_t fd_band_lo = link2sym_active ? (uint32_t)ULEXEC_INO_FD_BASE
-                                              : (vproc_active ? (uint32_t)ULEXEC_CG_FD_BASE
-                                                              : (uint32_t)ULEXEC_NL_FD_BASE);
+        uint32_t fd_band_lo = ino_active ? (uint32_t)ULEXEC_INO_FD_BASE
+                                         : (vproc_active ? (uint32_t)ULEXEC_CG_FD_BASE
+                                                         : (uint32_t)ULEXEC_NL_FD_BASE);
         if (ovl_active) {
             close_lo = fd_band_lo;
             close_hi = (uint32_t)ULEXEC_CFG_FD_TARGET;
@@ -734,13 +850,13 @@ int seccomp_install_bpf(void) {
             if (has_cfg_fd && cfg_fd_u == (uint32_t)ULEXEC_CFG_FD_TARGET) {
                 close_has_eq = 0;
                 close_lo     = vshm_active ? (uint32_t)ULEXEC_VSHM_FD_BASE
-                                           : (((g_state.gpu_enabled & 12U) != 0U)
+                                           : (((g_state.gpu_enabled & ULEXEC_GPU_VDRM_MASK) != 0U)
                                               ? (uint32_t)ULEXEC_VDRM_FD_BASE
                                               : (uint32_t)ULEXEC_UPPER_FD_TARGET);
                 close_hi     = (uint32_t)ULEXEC_CFG_FD_TARGET;
             } else {
                 close_lo = vshm_active ? (uint32_t)ULEXEC_VSHM_FD_BASE
-                                       : (((g_state.gpu_enabled & 12U) != 0U)
+                                       : (((g_state.gpu_enabled & ULEXEC_GPU_VDRM_MASK) != 0U)
                                           ? (uint32_t)ULEXEC_VDRM_FD_BASE
                                           : (uint32_t)ULEXEC_UPPER_FD_TARGET);
                 close_hi = (uint32_t)ULEXEC_ROOT_FD_TARGET;
@@ -765,24 +881,31 @@ int seccomp_install_bpf(void) {
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_CG_LO_BASE,
                                                   (uint32_t)ULEXEC_CG_LO_END,
-                                                  lseek_lo, lseek_hi, 0, 0U);
+                                                  lseek_lo, lseek_hi, has_cfg_fd, cfg_fd_u);
 #if defined(__arm__)
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR__llseek,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_CG_LO_BASE,
                                                   (uint32_t)ULEXEC_CG_LO_END,
-                                                  lseek_lo, lseek_hi, 0, 0U);
+                                                  lseek_lo, lseek_hi, has_cfg_fd, cfg_fd_u);
 #endif
         } else {
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_lseek,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, lseek_lo, lseek_hi);
 #if defined(__arm__)
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR__llseek,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, lseek_lo, lseek_hi);
 #endif
         }
+    } else if (has_cfg_fd) {
+        bpf_err |= bpf_emit_nr_arg_eq_ret(insns, &n, SECCOMP_MAX_INSNS, U_NR_lseek,
+                                          U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+#if defined(__arm__)
+        bpf_err |= bpf_emit_nr_arg_eq_ret(insns, &n, SECCOMP_MAX_INSNS, U_NR__llseek,
+                                          U_OFF_ARG0_LO, cfg_fd_u, U_SECCOMP_RET_EBADF);
+#endif
     }
 
     /* Always trap dup/dup2/dup3/fcntl(F_DUPFD*) to protect internal FDs and enforce
@@ -802,10 +925,13 @@ int seccomp_install_bpf(void) {
     bpf_err |= bpf_emit(insns, &n, SECCOMP_MAX_INSNS,
                         bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP));
 #endif
-    bpf_err |= bpf_emit_fcntl_dup(insns, &n, SECCOMP_MAX_INSNS, U_NR_fcntl);
+    bpf_err |= bpf_emit_fcntl_dup(insns, &n, SECCOMP_MAX_INSNS, U_NR_fcntl, has_cfg_fd, cfg_fd_u);
 #if defined(__arm__)
-    bpf_err |= bpf_emit_fcntl_dup(insns, &n, SECCOMP_MAX_INSNS, U_NR_fcntl64);
+    bpf_err |= bpf_emit_fcntl_dup(insns, &n, SECCOMP_MAX_INSNS, U_NR_fcntl64, has_cfg_fd, cfg_fd_u);
 #endif
+    if (has_cfg_fd) {
+        bpf_err |= bpf_emit_cfg_fd_io_guards(insns, &n, SECCOMP_MAX_INSNS, cfg_fd_u, vproc_active);
+    }
 
     /* #4 Dynamic High-FD Band: Trap ONLY RLIMIT_NOFILE(7) on prlimit64/getrlimit/setrlimit
      * so kernel RLIMIT_NOFILE stays >= ULEXEC_FD_BAND_FLOOR while guest sees exact limits. */
@@ -914,7 +1040,7 @@ int seccomp_install_bpf(void) {
                                               (uint32_t)ULEXEC_NL_LO_BASE, (uint32_t)ULEXEC_NL_LO_END,
                                               (uint32_t)ULEXEC_NL_FD_BASE, (uint32_t)ULEXEC_NL_FD_END,
                                               0, 0U);
-        if (!want_peercred) {
+        if (!want_peercred && !has_cfg_fd) {
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_sendmsg,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_NL_LO_BASE, (uint32_t)ULEXEC_NL_LO_END,
@@ -930,7 +1056,7 @@ int seccomp_install_bpf(void) {
                                          U_OFF_ARG0_LO, 0, 0U,
                                          1, (uint32_t)ULEXEC_NL_FD_BASE,
                                          (uint32_t)ULEXEC_NL_FD_END);
-        if (!want_peercred) {
+        if (!want_peercred && !has_cfg_fd) {
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_sendmsg,
                                              U_OFF_ARG0_LO, 0, 0U,
                                              1, (uint32_t)ULEXEC_NL_FD_BASE,
@@ -1009,94 +1135,103 @@ int seccomp_install_bpf(void) {
                                          (uint32_t)ULEXEC_NL_FD_END);
     }
 
-    /* 4b2. Trap read() ONLY for inotify (when link2sym_active) and netlink FD bands;
+    /* 4b2. Trap read() ONLY for inotify (when ino_active) and netlink FD bands;
      *      trap write*() ONLY for virtual /dev/full (vproc) and netlink FD bands. */
     if (g_state.fd_band_high) {
-        uint32_t rlo1 = link2sym_active ? (uint32_t)ULEXEC_INO_LO_BASE : (uint32_t)ULEXEC_NL_LO_BASE;
-        uint32_t rlo2 = link2sym_active ? (uint32_t)ULEXEC_INO_FD_BASE : (uint32_t)ULEXEC_NL_FD_BASE;
+        uint32_t rlo1 = ino_active ? (uint32_t)ULEXEC_INO_LO_BASE : (uint32_t)ULEXEC_NL_LO_BASE;
+        uint32_t rlo2 = ino_active ? (uint32_t)ULEXEC_INO_FD_BASE : (uint32_t)ULEXEC_NL_FD_BASE;
         bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_read,
                                               U_OFF_ARG0_LO,
                                               rlo1, (uint32_t)ULEXEC_NL_LO_END,
                                               rlo2, (uint32_t)ULEXEC_NL_FD_END,
-                                              0, 0U);
+                                              has_cfg_fd, cfg_fd_u);
         uint32_t whi1 = vproc_active ? (uint32_t)ULEXEC_CG_LO_END : (uint32_t)ULEXEC_NL_LO_END;
         uint32_t whi2 = vproc_active ? (uint32_t)ULEXEC_CG_FD_END : (uint32_t)ULEXEC_NL_FD_END;
         bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_write,
                                               U_OFF_ARG0_LO,
                                               (uint32_t)ULEXEC_NL_LO_BASE, whi1,
                                               (uint32_t)ULEXEC_NL_FD_BASE, whi2,
-                                              0, 0U);
+                                              has_cfg_fd, cfg_fd_u);
         if (vproc_active) {
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_writev,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_NL_LO_BASE, whi1,
-                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, 0, 0U);
+                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, has_cfg_fd, cfg_fd_u);
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_pwrite64,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_NL_LO_BASE, whi1,
-                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, 0, 0U);
+                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, has_cfg_fd, cfg_fd_u);
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_pwritev,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_NL_LO_BASE, whi1,
-                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, 0, 0U);
+                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, has_cfg_fd, cfg_fd_u);
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_pwritev2,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_NL_LO_BASE, whi1,
-                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, 0, 0U);
+                                                  (uint32_t)ULEXEC_NL_FD_BASE, whi2, has_cfg_fd, cfg_fd_u);
         }
     } else {
-        if (link2sym_active) {
+        if (ino_active) {
             bpf_err |= bpf_emit_nr_arg_two_ranges(insns, &n, SECCOMP_MAX_INSNS, U_NR_read,
                                                   U_OFF_ARG0_LO,
                                                   (uint32_t)ULEXEC_INO_FD_BASE,
                                                   (uint32_t)ULEXEC_INO_FD_END,
                                                   (uint32_t)ULEXEC_NL_FD_BASE,
                                                   (uint32_t)ULEXEC_NL_FD_END,
-                                                  0, 0U);
+                                                  has_cfg_fd, cfg_fd_u);
         } else {
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_read,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, (uint32_t)ULEXEC_NL_FD_BASE,
                                              (uint32_t)ULEXEC_NL_FD_END);
         }
         uint32_t write_band_lo = vproc_active ? (uint32_t)ULEXEC_CG_FD_BASE
                                               : (uint32_t)ULEXEC_NL_FD_BASE;
         bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_write,
-                                         U_OFF_ARG0_LO, 0, 0U,
+                                         U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                          1, write_band_lo,
                                          (uint32_t)ULEXEC_NL_FD_END);
         if (vproc_active) {
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_writev,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, (uint32_t)ULEXEC_CG_FD_BASE,
                                              (uint32_t)ULEXEC_NL_FD_END);
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_pwrite64,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, (uint32_t)ULEXEC_CG_FD_BASE,
                                              (uint32_t)ULEXEC_NL_FD_END);
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_pwritev,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, (uint32_t)ULEXEC_CG_FD_BASE,
                                              (uint32_t)ULEXEC_NL_FD_END);
             bpf_err |= bpf_emit_nr_arg_match(insns, &n, SECCOMP_MAX_INSNS, U_NR_pwritev2,
-                                             U_OFF_ARG0_LO, 0, 0U,
+                                             U_OFF_ARG0_LO, has_cfg_fd, cfg_fd_u,
                                              1, (uint32_t)ULEXEC_CG_FD_BASE,
                                              (uint32_t)ULEXEC_NL_FD_END);
         }
     }
 
-    /* 4b3. Phase 7 Endgame: when --gpu=drm|virgl|venus is active, trap ioctl()
-     *      for FDs in [ULEXEC_VDRM_FD_BASE..ULEXEC_VDRM_FD_END], falling through
-     *      with A reloaded to U_OFF_NR for SIOCGIF* / TCGETS2 below. Zero BPF
-     *      instructions added when VDRM is inactive! */
-    if ((g_state.gpu_enabled & 12U) != 0U) {
-        if (n + 6U > SECCOMP_MAX_INSNS) {
+    /* 4b3. Trap ioctl() on internal FD band [VSHM..CFG_FD] (includes VDRM,
+     *      VDRM RPC, VSHM locks, overlay lower, upper/root/cfg FDs) so
+     *      untrapped requests like FIONREAD cannot inspect internal FDs,
+     *      falling through with A reloaded to U_OFF_NR for SIOCGIF* / TCGETS2.
+     *      Normal guest FDs (< VSHM_FD_BASE) stay at 100% native speed. */
+    {
+        int cfg_fd_oob = (has_cfg_fd &&
+                          (cfg_fd_u < (uint32_t)ULEXEC_VSHM_FD_BASE ||
+                           cfg_fd_u > (uint32_t)ULEXEC_CFG_FD_TARGET)) ? 1 : 0;
+        size_t need = cfg_fd_oob ? 7U : 6U;
+        if (n + need > SECCOMP_MAX_INSNS) {
             return -U_EINVAL;
         }
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_ioctl, 0, 5);
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_ioctl, 0,
+                              (uint8_t)(need - 1U));
         insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARG0_LO);
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, (uint32_t)ULEXEC_VDRM_FD_BASE, 0, 2);
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGT | U_BPF_K, (uint32_t)ULEXEC_VDRM_FD_END,  1, 0);
+        if (cfg_fd_oob) {
+            insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, cfg_fd_u, 2, 0);
+        }
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, (uint32_t)ULEXEC_VSHM_FD_BASE, 0, 2);
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGT | U_BPF_K, (uint32_t)ULEXEC_CFG_FD_TARGET, 1, 0);
         insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
         insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
     }
@@ -1119,27 +1254,17 @@ int seccomp_install_bpf(void) {
      *     ALL non-thread clone() calls so process counts and child credentials stay
      *     coherent across double-forks and cred drops, while still allowing
      *     CLONE_THREAD pthreads at 100% native kernel speed! */
-    if (g_state.lmkd_max_procs > 0U || (g_state.cfg.flags & ULEXEC_FLAG_FAKE_ROOT)) {
-        if (n + 5U > SECCOMP_MAX_INSNS) {
-            return -U_EINVAL;
-        }
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ  | U_BPF_K, U_NR_clone, 0, 4);
-        insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W    | U_BPF_ABS, U_OFF_ARG0_LO);
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, (uint32_t)U_CLONE_THREAD, 1, 0);
-        insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
-        insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
-    } else {
-        if (n + 6U > SECCOMP_MAX_INSNS) {
-            return -U_EINVAL;
-        }
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ  | U_BPF_K, U_NR_clone, 0, 5);
-        insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W    | U_BPF_ABS, U_OFF_ARG0_LO);
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, (uint32_t)U_CLONE_THREAD, 2, 0);
-        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K,
-                              (uint32_t)(U_CLONE_VM | U_CLONE_VFORK | U_CLONE_FS | U_CLONE_NEW_ALL), 0, 1);
-        insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
-        insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    /* 4c. Always trap non-CLONE_THREAD clone() so on_fork hooks (scratch, vdrm,
+     *     seccomp_chain, vcred, lmkd) run in both fakeroot and non-fakeroot modes,
+     *     while keeping CLONE_THREAD pthreads at 100% native kernel speed! */
+    if (n + 5U > SECCOMP_MAX_INSNS) {
+        return -U_EINVAL;
     }
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ  | U_BPF_K, U_NR_clone, 0, 4);
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W    | U_BPF_ABS, U_OFF_ARG0_LO);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, (uint32_t)U_CLONE_THREAD, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
 
     /* 4d. Trap socket(AF_NETLINK, *, NETLINK_ROUTE [| NETLINK_AUDIT under FAKE_ROOT])
      *     AND socket(AF_INET/AF_INET6, SOCK_RAW, IPPROTO_ICMP/ICMPV6) for #5 non-root ping.
@@ -1190,27 +1315,28 @@ int seccomp_install_bpf(void) {
     /* 4d2. Always trap sandbox/capability prctl ops:
      *   [7..8]   PR_GET_KEEPCAPS / PR_SET_KEEPCAPS
      *   [21..24] PR_GET_SECCOMP / PR_SET_SECCOMP / PR_CAPBSET_READ / PR_CAPBSET_DROP
-     *   38       PR_SET_NO_NEW_PRIVS
+     *   [38..39] PR_SET_NO_NEW_PRIVS / PR_GET_NO_NEW_PRIVS
      *   47       PR_CAP_AMBIENT
      * Hot prctl ops (PR_SET_NAME, PR_GET_NAME, PR_SET_PDEATHSIG, etc.) stay native. */
-    if (n + 10U > SECCOMP_MAX_INSNS) {
+    if (n + 11U > SECCOMP_MAX_INSNS) {
         return -U_EINVAL;
     }
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_prctl, 0, 9);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_prctl, 0, 10);
     insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARG0_LO);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, (uint32_t)U_PR_CAP_AMBIENT,      6, 0);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, (uint32_t)U_PR_SET_NO_NEW_PRIVS, 5, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, (uint32_t)U_PR_CAP_AMBIENT,      4, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, (uint32_t)U_PR_GET_KEEPCAPS,     0, 1);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, (uint32_t)U_PR_GET_NO_NEW_PRIVS, 4, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, (uint32_t)U_PR_GET_KEEPCAPS,     0, 4);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGT | U_BPF_K, (uint32_t)U_PR_SET_KEEPCAPS,     0, 2);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, (uint32_t)U_PR_GET_SECCOMP,      0, 2);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGT | U_BPF_K, (uint32_t)U_PR_CAPBSET_DROP,     1, 0);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
 
-    /* 4e0. Phase 7 Endgame: when --gpu=drm|virgl|venus is active, trap mmap/mmap2
+    /* 4e0. Phase 7 Endgame / KGSL: when --gpu=drm|virgl|venus|kgsl is active, trap mmap/mmap2
      *      when arg4 (fd) is in [ULEXEC_VDRM_FD_BASE..ULEXEC_VDRM_FD_END] so Mesa BO
      *      mappings become zero-copy host memfd/dmabuf mmaps; reload A for 4e below. */
-    if ((g_state.gpu_enabled & 4U) != 0U) {
+    if ((g_state.gpu_enabled & ULEXEC_GPU_MMAP_MASK) != 0U) {
 #if defined(__arm__)
         const uint32_t vdrm_mmap_nr = U_NR_mmap2;
 #else
@@ -1225,6 +1351,24 @@ int seccomp_install_bpf(void) {
         insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGT | U_BPF_K, (uint32_t)ULEXEC_VDRM_FD_END,  1, 0);
         insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
         insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
+    }
+
+    if (has_cfg_fd) {
+#if defined(__arm__)
+        const uint32_t cfg_mmap_nr = U_NR_mmap2;
+#else
+        const uint32_t cfg_mmap_nr = U_NR_mmap;
+#endif
+        if (n + 7U > SECCOMP_MAX_INSNS) {
+            return -U_EINVAL;
+        }
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ  | U_BPF_K, cfg_mmap_nr, 0, 6);
+        insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W    | U_BPF_ABS, U_OFF_ARG4_LO);
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ  | U_BPF_K, cfg_fd_u, 0, 3);
+        insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W    | U_BPF_ABS, U_OFF_ARG3_LO);
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, (uint32_t)U_MAP_ANONYMOUS, 1, 0);
+        insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
+        insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W    | U_BPF_ABS, U_OFF_NR);
     }
 
     /* 4e. Trap ONLY file-backed MAP_PRIVATE PROT_EXEC (non-RWX) mmap/mmap2 on all
@@ -1325,10 +1469,42 @@ int seccomp_detect_and_install(void) {
     return err;
 }
 
-static volatile uint32_t g_dev_full_oob_lock = 0U;
+#define OOB_TID_DEDUP_CAP 32U
+typedef struct {
+    uint32_t pid;
+    uint32_t count;
+    uint32_t tids[OOB_TID_DEDUP_CAP];
+} oob_tid_dedup_t;
 
-/* Lazily stack a tiny .trampoline-whitelisted write* trap ONLY inside processes
- * that duplicate a virtual /dev/full FD outside the outer BPF CG write-trap band
+static int oob_tid_has(oob_tid_dedup_t *d, uint32_t pid, uint32_t tid) {
+    if (d->pid != pid) {
+        d->pid   = pid;
+        d->count = 0U;
+        return 0;
+    }
+    for (uint32_t i = 0U; i < d->count; i++) {
+        if (d->tids[i] == tid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void oob_tid_add(oob_tid_dedup_t *d, uint32_t pid, uint32_t tid) {
+    if (d->pid != pid) {
+        d->pid   = pid;
+        d->count = 0U;
+    }
+    if (d->count < OOB_TID_DEDUP_CAP) {
+        d->tids[d->count++] = tid;
+    }
+}
+
+static volatile uint32_t g_dev_full_oob_lock = 0U;
+static oob_tid_dedup_t   s_dev_full_oob_tids;
+
+/* Lazily stack a tiny .trampoline-whitelisted write* + close trap ONLY inside
+ * processes that duplicate a virtual /dev/full FD outside the outer BPF CG band
  * (e.g. shell redirection dup2/dup3 to fd 1 or F_DUPFD >= 3900). Zero hot-path
  * write(1) overhead for all normal processes that never redirect /dev/full. */
 __attribute__((noinline)) void seccomp_install_dev_full_oob_trap(void) {
@@ -1336,9 +1512,11 @@ __attribute__((noinline)) void seccomp_install_dev_full_oob_trap(void) {
         return;
     }
 
+    uint32_t cur_pid = u_host_pid();
+    uint32_t cur_tid = u_host_tid();
     uint64_t saved_mask = 0ULL;
     u_pid_spin_lock_sig(&g_dev_full_oob_lock, &saved_mask);
-    if (g_state.dev_full_oob_bpf != 0U) {
+    if (g_state.dev_full_oob_bpf != 0U || oob_tid_has(&s_dev_full_oob_tids, cur_pid, cur_tid)) {
         u_pid_spin_unlock_sig(&g_dev_full_oob_lock, saved_mask);
         return;
     }
@@ -1350,7 +1528,7 @@ __attribute__((noinline)) void seccomp_install_dev_full_oob_trap(void) {
     uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
     uint32_t tramp_end  = tramp_lo + tramp_len;
 
-    u_sock_filter_t insns[18];
+    u_sock_filter_t insns[22];
     size_t n = 0U;
 
     /* 1. Whitelist .trampoline so raw_syscall() never recurses. */
@@ -1361,18 +1539,23 @@ __attribute__((noinline)) void seccomp_install_dev_full_oob_trap(void) {
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_end, 1, 0);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
 
-    /* 2. Verify native arch before matching syscall numbers. */
+    /* 2. Reject non-native compat archs and x86_64 x32 ABI with -ENOSYS. */
     insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARCH);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_AUDIT_ARCH, 1, 0);
-    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
 
-    /* 3. Trap write/writev/pwrite64/pwritev/pwritev2 with uProot's trap tag. */
+    /* 3. Trap write/writev/pwrite64/pwritev/pwritev2/close with uProot's trap tag. */
     insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_write,    5, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_writev,   4, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwrite64, 3, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwritev,  2, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwritev2, 1, 0);
+#if defined(__x86_64__)
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, U_X32_SYSCALL_BIT, 0, 1);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
+#endif
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_write,    6, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_writev,   5, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwrite64, 4, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwritev,  3, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_pwritev2, 2, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_close,    1, 0);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
 
@@ -1381,37 +1564,41 @@ __attribute__((noinline)) void seccomp_install_dev_full_oob_trap(void) {
     prog.len    = (uint16_t)n;
     prog.filter = insns;
 
-    /* Try TSYNC first so sibling threads sharing the FD table also enforce ENOSPC;
-     * fall back to thread-local seccomp/prctl if TSYNC is unavailable or divergent. */
+    /* Try TSYNC first; only latch process-global flag when TSYNC succeeds. */
     long r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 1L /* TSYNC */,
                          (long)(uintptr_t)&prog, 0, 0, 0);
-    if (r != 0) {
+    if (r == 0) {
+        g_state.dev_full_oob_bpf = 1U;
+    } else {
         r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 0L,
                         (long)(uintptr_t)&prog, 0, 0, 0);
         if (r == -U_ENOSYS) {
             r = raw_syscall(U_NR_prctl, U_PR_SET_SECCOMP, U_SECCOMP_MODE_FILTER,
                             (long)(uintptr_t)&prog, 0, 0, 0);
         }
-    }
-    if (r == 0) {
-        g_state.dev_full_oob_bpf = 1U;
+        if (r == 0) {
+            oob_tid_add(&s_dev_full_oob_tids, cur_pid, cur_tid);
+        }
     }
     u_pid_spin_unlock_sig(&g_dev_full_oob_lock, saved_mask);
 }
 
 static volatile uint32_t g_ovl_dir_oob_lseek_lock = 0U;
+static oob_tid_dedup_t   s_ovl_dir_oob_tids;
 
-/* Lazily stack a tiny .trampoline-whitelisted lseek/_llseek trap ONLY inside
- * processes that place a tracked OverlayFS directory FD outside the outer BPF
+/* Lazily stack a tiny .trampoline-whitelisted lseek/_llseek + close trap ONLY
+ * inside processes that place a tracked OverlayFS dir FD outside the outer BPF
  * lseek band (e.g. dup2/dup3 to a low FD). Zero overhead for normal processes. */
 __attribute__((noinline)) void seccomp_install_ovl_dir_oob_lseek_trap(void) {
     if (g_state.active_tier != ULEXEC_TIER_BPF || g_state.ovl_dir_oob_lseek_bpf != 0U) {
         return;
     }
 
+    uint32_t cur_pid = u_host_pid();
+    uint32_t cur_tid = u_host_tid();
     uint64_t saved_mask = 0ULL;
     u_pid_spin_lock_sig(&g_ovl_dir_oob_lseek_lock, &saved_mask);
-    if (g_state.ovl_dir_oob_lseek_bpf != 0U) {
+    if (g_state.ovl_dir_oob_lseek_bpf != 0U || oob_tid_has(&s_ovl_dir_oob_tids, cur_pid, cur_tid)) {
         u_pid_spin_unlock_sig(&g_ovl_dir_oob_lseek_lock, saved_mask);
         return;
     }
@@ -1423,7 +1610,7 @@ __attribute__((noinline)) void seccomp_install_ovl_dir_oob_lseek_trap(void) {
     uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
     uint32_t tramp_end  = tramp_lo + tramp_len;
 
-    u_sock_filter_t insns[16];
+    u_sock_filter_t insns[20];
     size_t n = 0U;
 
     /* 1. Whitelist .trampoline so raw_syscall() never recurses. */
@@ -1434,19 +1621,24 @@ __attribute__((noinline)) void seccomp_install_ovl_dir_oob_lseek_trap(void) {
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_end, 1, 0);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
 
-    /* 2. Verify native arch before matching syscall numbers. */
+    /* 2. Reject non-native compat archs and x86_64 x32 ABI with -ENOSYS. */
     insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARCH);
     insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_AUDIT_ARCH, 1, 0);
-    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
 
-    /* 3. Trap lseek (and _llseek on armv7l) with uProot's trap tag. */
+    /* 3. Trap lseek (_llseek on armv7l) and close with uProot's trap tag. */
     insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
-#if defined(__arm__)
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_lseek,   2, 0);
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR__llseek, 1, 0);
-#else
-    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_lseek,   1, 0);
+#if defined(__x86_64__)
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, U_X32_SYSCALL_BIT, 0, 1);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
 #endif
+#if defined(__arm__)
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_lseek,   3, 0);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR__llseek, 2, 0);
+#else
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_lseek,   2, 0);
+#endif
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_NR_close,   1, 0);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
     insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
 
@@ -1457,16 +1649,130 @@ __attribute__((noinline)) void seccomp_install_ovl_dir_oob_lseek_trap(void) {
 
     long r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 1L /* TSYNC */,
                          (long)(uintptr_t)&prog, 0, 0, 0);
-    if (r != 0) {
+    if (r == 0) {
+        g_state.ovl_dir_oob_lseek_bpf = 1U;
+    } else {
         r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 0L,
                         (long)(uintptr_t)&prog, 0, 0, 0);
         if (r == -U_ENOSYS) {
             r = raw_syscall(U_NR_prctl, U_PR_SET_SECCOMP, U_SECCOMP_MODE_FILTER,
                             (long)(uintptr_t)&prog, 0, 0, 0);
         }
-    }
-    if (r == 0) {
-        g_state.ovl_dir_oob_lseek_bpf = 1U;
+        if (r == 0) {
+            oob_tid_add(&s_ovl_dir_oob_tids, cur_pid, cur_tid);
+        }
     }
     u_pid_spin_unlock_sig(&g_ovl_dir_oob_lseek_lock, saved_mask);
+}
+
+static __attribute__((noinline)) void seccomp_apply_oob_nrs_locked(
+    oob_tid_dedup_t   *tids,
+    volatile uint32_t *flag,
+    const uint32_t    *nrs,
+    size_t             count,
+    uint32_t           cur_pid,
+    uint32_t           cur_tid
+) {
+    uint64_t tramp_base = (uint64_t)ULEXEC_TRAMPOLINE_VA;
+    uint32_t tramp_len  = (g_state.page_size >= 4096U && g_state.page_size <= 65536U)
+                          ? (uint32_t)g_state.page_size : 4096U;
+    uint32_t tramp_lo   = (uint32_t)(tramp_base & 0xffffffffULL);
+    uint32_t tramp_hi   = (uint32_t)(tramp_base >> 32);
+    uint32_t tramp_end  = tramp_lo + tramp_len;
+
+    u_sock_filter_t insns[22];
+    size_t n = 0U;
+
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_IP_HI);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, tramp_hi, 0, 4);
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_IP_LO);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_lo, 0, 2);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JGE | U_BPF_K, tramp_end, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_ARCH);
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, U_AUDIT_ARCH, 1, 0);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
+
+    insns[n++] = bpf_stmt(U_BPF_LD  | U_BPF_W   | U_BPF_ABS, U_OFF_NR);
+#if defined(__x86_64__)
+    insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JSET | U_BPF_K, U_X32_SYSCALL_BIT, 0, 1);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ENOSYS);
+#endif
+    for (size_t i = 0U; i < count; i++) {
+        insns[n++] = bpf_jump(U_BPF_JMP | U_BPF_JEQ | U_BPF_K, nrs[i], (uint8_t)(count - i), 0);
+    }
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_ALLOW);
+    insns[n++] = bpf_stmt(U_BPF_RET | U_BPF_K, U_SECCOMP_RET_TRAP);
+
+    u_sock_fprog_t prog;
+    u_memset(&prog, 0, sizeof(prog));
+    prog.len    = (uint16_t)n;
+    prog.filter = insns;
+
+    long r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 1L /* TSYNC */,
+                         (long)(uintptr_t)&prog, 0, 0, 0);
+    if (r == 0) {
+        u_atomic_store32_rel(flag, 1U);
+    } else {
+        r = raw_syscall(U_NR_seccomp, U_SECCOMP_SET_MODE_FILTER, 0L,
+                        (long)(uintptr_t)&prog, 0, 0, 0);
+        if (r == -U_ENOSYS) {
+            r = raw_syscall(U_NR_prctl, U_PR_SET_SECCOMP, U_SECCOMP_MODE_FILTER,
+                            (long)(uintptr_t)&prog, 0, 0, 0);
+        }
+        if (r == 0) {
+            oob_tid_add(tids, cur_pid, cur_tid);
+        }
+    }
+}
+
+static volatile uint32_t g_vdrm_oob_lock = 0U;
+static oob_tid_dedup_t   s_vdrm_oob_tids;
+
+/* Lazily stack a tiny .trampoline-whitelisted ioctl/mmap/close/fcntl trap ONLY
+ * inside processes that hold an OOB virtual DRM FD or KGSL backing_fd. */
+__attribute__((noinline)) void seccomp_install_vdrm_oob_trap(void) {
+    if (g_state.active_tier != ULEXEC_TIER_BPF ||
+        u_atomic_load32_acq(&g_state.vdrm_oob_bpf) != 0U) return;
+    static const uint32_t nrs[] = {
+        U_NR_ioctl,
+#if defined(__arm__)
+        U_NR_mmap2,
+        U_NR_fcntl64,
+#else
+        U_NR_mmap,
+#endif
+        U_NR_close,
+        U_NR_fcntl,
+    };
+    uint32_t cur_pid = u_host_pid(), cur_tid = u_host_tid();
+    uint64_t saved_mask = 0ULL;
+    u_pid_spin_lock_sig(&g_vdrm_oob_lock, &saved_mask);
+    if (u_atomic_load32_acq(&g_state.vdrm_oob_bpf) == 0U &&
+        !oob_tid_has(&s_vdrm_oob_tids, cur_pid, cur_tid)) {
+        seccomp_apply_oob_nrs_locked(&s_vdrm_oob_tids, &g_state.vdrm_oob_bpf,
+                                     nrs, sizeof(nrs) / sizeof(nrs[0]), cur_pid, cur_tid);
+    }
+    u_pid_spin_unlock_sig(&g_vdrm_oob_lock, saved_mask);
+}
+
+static volatile uint32_t g_ino_oob_lock = 0U;
+static oob_tid_dedup_t   s_ino_oob_tids;
+
+/* Lazily stack a tiny .trampoline-whitelisted read/close trap ONLY inside
+ * processes where a tracked inotify FD lands outside ULEXEC_INO_* (dup* or band full). */
+__attribute__((noinline)) void seccomp_install_ino_oob_trap(void) {
+    if (g_state.active_tier != ULEXEC_TIER_BPF ||
+        u_atomic_load32_acq(&g_state.ino_oob_bpf) != 0U) return;
+    static const uint32_t nrs[] = { U_NR_read, U_NR_close };
+    uint32_t cur_pid = u_host_pid(), cur_tid = u_host_tid();
+    uint64_t saved_mask = 0ULL;
+    u_pid_spin_lock_sig(&g_ino_oob_lock, &saved_mask);
+    if (u_atomic_load32_acq(&g_state.ino_oob_bpf) == 0U &&
+        !oob_tid_has(&s_ino_oob_tids, cur_pid, cur_tid)) {
+        seccomp_apply_oob_nrs_locked(&s_ino_oob_tids, &g_state.ino_oob_bpf,
+                                     nrs, 2U, cur_pid, cur_tid);
+    }
+    u_pid_spin_unlock_sig(&g_ino_oob_lock, saved_mask);
 }
