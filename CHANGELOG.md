@@ -2,6 +2,31 @@
 
 All notable releases and engine milestones of **uProot** are summarized below.
 
+## v0.3.5 — Security & Core Hardening, Unified OverlayFS, KGSL/VA-API DMA-BUF & Community Fixes (`2026-12-31`)
+
+### Community Contributions & Reported Issues
+- **Guest seccomp `rt_sigreturn` whitelist (`#6`, thanks to `@walker83`):** Guest `SECCOMP_RET_KILL*` filters stacked on top of `uProot`'s `SIGSYS` dispatcher now automatically allow `rt_sigreturn` so signal-based syscall returns are never killed by strict child sandboxes (e.g. OpenSSH / bubblewrap / Chrome renderers).
+- **Android `devpts` `chmod`/`fchmod`/`fchmodat2` fallback (`#8`, thanks to `@walker83`):** Uses Try-Native first and synthesizes clean success on Android `devpts` `EPERM`/`EACCES` for PTY permissions.
+- **Android zygote `ENOSYS` on non-root `set*id` (`#10`, thanks to `@hjlee213`):** Traps and emulates `setuid`/`setgid`/`setre*`/`setres*`/`setgroups` safely when Bionic/zygote seccomp returns `ENOSYS` for non-root UID transitions.
+- **Virtual KGSL DRM render node (`#11`, proposed by `@hjlee213`):** Added a sidecar-less virtual `/dev/dri/renderD128` KGSL DRM render node (`--gpu=kgsl`, `src/vdrm_kgsl.c`, tiered `dma_heap -> memfd -> temp` backing) so Adreno Wayland/GBM compositors can start without `uproot-gpud`.
+- **Hardlink & rename virtual ownership preservation (`#12`, reported by `@asikckcm`):** Materializes and preserves virtual file ownership (`vown`) across `.uphl_store` hardlink-emulated files and cross-directory renames (`src/vown_move.c`).
+- **Virtual `pivot_root()` & `bwrap` compatibility (`#13`, reported by `@hjlee213`):** Rebases active virtual mounts (including `vtmpfs`) cleanly under `/oldroot` on `pivot_root()` and handles `MNT_DETACH` (`src/vmount_pivot.c`) so `readlink(/proc/self/fd/N)` and `bubblewrap` (`bwrap`) work in direct and OverlayFS modes.
+- **VA-API DMA-BUF hardware video export (`#14`, reported by `@Stan0-9`):** Added tiered NV12 DMA-BUF surface export (`AHardwareBuffer -> /dev/dma_heap -> memfd` with `DMA_BUF_IOCTL_SYNC`) in `gpu/host/mc_dmabuf.c` & `gpu/guest/vaapi_dmabuf.c` so Firefox + Mesa/Freedreno can import `DRM_PRIME_2` VA-API surfaces cleanly with automatic fallback.
+- **`uproot-bench` Alpine `/bin/sh` symlink fix (`#16`, reported by `@minhalvp`):** Fixed Alpine `/bin/sh -> /bin/busybox` rootfs detection in `scripts/uproot-bench`, avoided mutating rootfs `/tmp`, and used an identical static binary on Host & Guest for `Spawn x80` fairness.
+- **Community device verification (`#4`, `#9`):** Added verified hardware records and `uproot-bench` results for **Xiaomi MI 6** (`Linux 4.4.302-perf+`, `@walker83`) and **Samsung Galaxy Tab S8** (`Snapdragon 8 Gen 1` / `Android 16` / `Linux 5.10.236`, `@hjlee213`) in [Tested Environments](docs/TESTED.md).
+
+### Core Engine, Security & Tooling (`src/`, `scripts/`)
+- **Fault-safe guest memory access (`src/uaccess.c`):** Replaced raw guest pointer dereferences across `sigsys`, `vfs`, `vnet`, `vproc`, `vshm`, and `vdrm` with fault-safe copy helpers returning `-EFAULT` cleanly.
+- **Unified OverlayFS engine (`src/ovl_engine.c`) & `pivot_root` (`src/vmount_pivot.c`):** Consolidated multi-layer copy-up, whiteout, opaque directory, rename, and `vown` ownership move (`src/vown_move.c`) paths; added virtual `pivot_root` / `bwrap` compatibility and dedicated `inotify` (`src/vfs_inotify.c`), cgroup FD (`src/vproc_cg_fds.c`), `/proc/net` (`src/vproc_net.c`), SysV semaphore (`src/vshm_sem.c`), and env parsing (`src/main_env.c`) modules.
+- **Syscall, ELF, signal & concurrency hardening:** Hardened `execve`/`elf_loader` bounds and overflow checks, `seccomp_bpf` compat ABI and `cfg_fd` sealing, AArch64 `svc #0` patcher validation, `AF_UNIX`/`Netlink` socket handling, `EINTR` retry loops, and `ABI v3` (`19,036 B`) + 8 AArch64 ELF hardening invariants enforced in CI.
+- **Installer & distro launcher hardening (`install.sh`, `scripts/uproot-distro`):** Enforced fail-closed SHA-256 verification, HTTPS-only downloads, atomic binary replacement, safe archive symlink/SUID stripping, and opt-in `--bind-sdcard` for `--ephemeral` sandboxes.
+
+### Experimental Modular GPU Sidecar (`gpu/`)
+- **VA-API DMA-BUF zero-copy export (`gpu/host/mc_dmabuf.c`, `gpu/guest/vaapi_dmabuf.c`):** Added optional DMA-BUF surface export for hardware-decoded `AMediaCodec` frames with automatic fallback when unavailable.
+- **Host concurrency, bounds & unit tests (`gpu/host/host_sync_img.c`, `gpu/host/vk_host_guard.c`, `gpu/tests/`):** Added thread-safe Vulkan/EGL object lifetime guards, strict IPC ring/descriptor bounds validation, `0` `strcpy` enforcement, `-Werror` builds, and 4 standalone C unit test suites (`make -C gpu test`), plus [Standalone GPU Guide](docs/STANDALONE_GPU_GUIDE.md).
+
+---
+
 ## v0.3.4 — `proot-distro` Compatibility, Core Fixes & Adreno 610 GPU Verification (`2026-12-12`)
 
 ### Container & Distro Compatibility

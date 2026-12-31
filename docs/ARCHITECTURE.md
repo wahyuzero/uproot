@@ -55,15 +55,15 @@ flowchart TB
 
 | Module | Role |
 |---|---|
-| `src/main.c` | CLI, option parsing, process supervisor, and optional GPU sidecar lifecycle |
-| `src/seccomp_bpf.c`, `src/seccomp_chain.c` | Syscall filtering and guest seccomp stacking |
-| `src/sigsys.c`, `src/svc_patch.c`, `src/svc_bridge.S` | Syscall dispatcher, credentials, signals, and virtual namespaces |
+| `src/main.c`, `src/main_env.c` | CLI, option parsing, environment handling, process supervisor, and optional GPU sidecar lifecycle |
+| `src/seccomp_bpf.c`, `src/seccomp_chain.c` | Syscall filtering (`SECCOMP_MAX_INSNS = 768`) and guest seccomp stacking |
+| `src/sigsys.c`, `src/uaccess.c`, `src/svc_patch.c`, `src/svc_bridge.S` | Syscall dispatcher, fault-safe guest memory access, credentials, signals, and virtual namespaces |
 | `src/elf_loader.c` | Freestanding ELF loader (incl. `noexec` mounts and `16 KB` page support) |
-| `src/vfs.c`, `src/vfs_cache.c`, `src/vmount.c` | Path translation, multi-layer OverlayFS, dynamic mounts, and hardlinks |
-| `src/ovl_diff.c` | OverlayFS change inspection (`--diff`) and tar export (`--export-diff`) |
-| `src/vproc.c`, `src/vshm.c`, `src/vnet.c` | Virtual `/proc`, `/sys`, `/dev`, IPC, and networking |
-| `src/vdrm.c` | Optional virtual `/dev/dri/renderD128` device for `--gpu=drm` |
-| `src/ulexec.h`, `src/util.c`, `start*.S`, `link*.ld` | Shared definitions, freestanding helpers, entry stubs, and linker scripts |
+| `src/vfs.c`, `src/vfs_cache.c`, `src/vfs_inotify.c`, `src/vown_move.c` | Path translation, hardlinks, `inotify` masking, and virtual ownership tracking |
+| `src/ovl_engine.c`, `src/ovl_diff.c`, `src/vmount.c`, `src/vmount_pivot.c` | Unified multi-layer OverlayFS, `--diff` / `--export-diff`, dynamic mounts, and virtual `pivot_root` |
+| `src/vproc.c`, `src/vproc_cg_fds.c`, `src/vproc_net.c`, `src/vshm.c`, `src/vshm_sem.c`, `src/vnet.c` | Virtual `/proc`, `/sys`, `/dev`, cgroups, SysV IPC/semaphores, and networking |
+| `src/vdrm.c`, `src/vdrm_kgsl.c` | Optional virtual `/dev/dri/renderD128` device for `--gpu=drm` / `--gpu=venus` and Adreno KGSL (`--gpu=kgsl`) |
+| `src/ulexec.h`, `src/util.c`, `start*.S`, `link*.ld` | Shared ABI v3 definitions (`19,036 B`), freestanding helpers, entry stubs, and 64 KB-aligned W^X linker scripts |
 
 ---
 
@@ -79,7 +79,8 @@ flowchart LR
 
     Probe -->|"--gpu (auto)"| ZeroCopy["Default Zero-Copy Path"]
     Probe -->|"--gpu=memfd / fallback"| Memfd["Universal memfd Path"]
-    Probe -->|"--gpu=drm / venus"| VDRM["Virtual /dev/dri/renderD128"]
+    Probe -->|"--gpu=drm / venus"| VDRM["Virtual /dev/dri/renderD128 (Sidecar)"]
+    Probe -->|"--gpu=kgsl"| KGSL["Virtual /dev/dri/renderD128 (Sidecar-less KGSL)"]
     Probe -.->|"Sidecar missing or unavailable"| SoftFB["Graceful Software Fallback (Rootfs Untouched)"]
 
     ZeroCopy --> Sidecar["Out-of-Process uproot-gpud"]
@@ -93,9 +94,10 @@ flowchart LR
 | `gpu/guest/` | Guest ICD libraries for `glibc`, `musl` (Alpine), and Android `Bionic`: EGL/GLES (`libEGL_uproot.so.0`), Vulkan (`libvulkan_uproot.so` + Auto-Zink desktop OpenGL), VA-API (`uproot_drv_video.so`), MediaCodec (`libuproot_mediacodec.so`), and X11/Wayland WSI backends |
 | `gpu/common/` | Shared protocol definitions and lock-free ring transport |
 | `gpu/codegen/` | Build-time dispatch table and compute-shader generators |
+| `gpu/tests/` | Standalone C unit tests for ring transport, host daemon boundaries, sidecar hardening, and concurrency |
 
-> **Current GPU hardware coverage:** Verified on **ARM Mali (`Mali-G52 MC2`, `Mali-G76 MP12`)** and **Qualcomm Adreno (`Adreno 610` / Snapdragon 680)**. Other GPUs/SoCs remain untested.
+> **Current GPU hardware coverage:** `--gpu` sidecar verified on **ARM Mali (`Mali-G52 MC2`, `Mali-G76 MP12`)** and **Qualcomm Adreno (`Adreno 610` / Snapdragon 680)**; direct Turnip KGSL verified on **Adreno 730**. Other GPUs/SoCs remain untested.
 
 ---
 
-See [`README.md`](../README.md), [Tested Environments](TESTED.md), [Roadmap](ROADMAP.md), and [`CHANGELOG.md`](../CHANGELOG.md).
+See [`README.md`](../README.md), [Tested Environments](TESTED.md), [Standalone GPU Guide](STANDALONE_GPU_GUIDE.md), [Roadmap](ROADMAP.md), and [`CHANGELOG.md`](../CHANGELOG.md).

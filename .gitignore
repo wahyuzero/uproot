@@ -8,10 +8,13 @@ dist/
 
 # GPU sidecar build outputs
 gpu/uproot-gpud
+gpu/*.o
+gpu/*/*.o
 gpu/*.so
 gpu/*.so.*
 gpu/tests/test_tahap1_transport
 gpu/tests/test_tahap2_gles_wsi
+gpu/tests/test_*_bin
 
 # Local test rootfs directories & overlays
 *-rootfs/

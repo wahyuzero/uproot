@@ -20,9 +20,10 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld llvm make curl
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm make curl python3 gcc libvulkan-dev libegl-dev libgles-dev
 
-      - name: Multi-arch 0-warning build & aarch64 binary checks
+      - name: Multi-arch 0-warning build, 8 ELF invariants, ABI v3 & SECCOMP_MAX_INSNS
         run: |
           set -euo pipefail
           for arch in x86_64 armv7l aarch64; do
@@ -34,6 +35,23 @@ jobs:
               exit 1
             fi
             test -x ./uproot
+
+            echo "=== Checking ABI v3 & SECCOMP_MAX_INSNS (${arch}) ==="
+            ABI_TARGET_FLAGS=""
+            case "${arch}" in
+              aarch64) ABI_TARGET_FLAGS="--target=aarch64-unknown-linux-gnu" ;;
+              x86_64)  ABI_TARGET_FLAGS="--target=x86_64-unknown-linux-gnu" ;;
+              armv7l)  ABI_TARGET_FLAGS="--target=armv7a-unknown-linux-gnueabihf -marm -mfloat-abi=soft" ;;
+            esac
+            clang -std=c11 -fsyntax-only -nostdlib -ffreestanding ${ABI_TARGET_FLAGS} -Isrc -x c - <<'EOF'
+          #include <stddef.h>
+          #include "ulexec.h"
+          _Static_assert(sizeof(ulexec_config_t) == 19036U, "ABI v3 sizeof drift");
+          _Static_assert(offsetof(ulexec_config_t, upper_dir) == 18524U, "ABI v3 upper_dir drift");
+          _Static_assert(ULEXEC_MAGIC == 0x554C4558U, "ABI v3 magic drift");
+          EOF
+            grep -qE '^#define[[:space:]]+SECCOMP_MAX_INSNS[[:space:]]+768U?$' src/seccomp_bpf.c
+
             if [ "${arch}" = "aarch64" ]; then
               summary="$(llvm-objdump -d ./uproot | awk '
                 /^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+/ {
@@ -94,6 +112,9 @@ jobs:
                       x28_allowed++;
                     } else {
                       x28_bad++;
+                      if (x28_bad <= 5) {
+                        bad_list = bad_list (bad_list == "" ? "" : "; ") fn ":" line;
+                      }
                     }
                   }
                   if (in_pro) {
@@ -116,19 +137,82 @@ jobs:
                   }
                 }
                 END {
-                  printf "X28_ALLOWED=%d X28_BAD=%d SEEN_SIGSYS=%d SIGSYS_FRAME=%d SEEN_VNET=%d VNET_EXCH_FRAME=%d\n",
+                  printf "X28_ALLOWED=%d X28_BAD=%d SEEN_SIGSYS=%d SIGSYS_FRAME=%d SEEN_VNET=%d VNET_EXCH_FRAME=%d",
                     x28_allowed+0, x28_bad+0, seen_sigsys+0, frame["sigsys_handler"]+0,
                     seen_vnet+0, frame["vnet_on_exchange_shadow"]+0;
+                  if (bad_list != "") printf " BAD=[%s]", bad_list;
+                  printf "\n";
                 }
               ')"
               echo "aarch64 x28/frames check: ${x28_summary}"
-              test "$(echo "${x28_summary}" | sed -n 's/.*X28_BAD=\([0-9]*\).*/\1/p')" -eq 0
+              x28_allowed="$(echo "${x28_summary}" | sed -n 's/.*X28_ALLOWED=\([0-9]*\).*/\1/p')"
+              x28_bad="$(echo "${x28_summary}"     | sed -n 's/.*X28_BAD=\([0-9]*\).*/\1/p')"
+              seen_sigsys="$(echo "${x28_summary}" | sed -n 's/.*SEEN_SIGSYS=\([0-9]*\).*/\1/p')"
               sigsys_frame="$(echo "${x28_summary}" | sed -n 's/.*SIGSYS_FRAME=\([0-9]*\).*/\1/p')"
-              vnet_frame="$(echo "${x28_summary}"   | sed -n 's/.*VNET_EXCH_FRAME=\([0-9]*\).*/\1/p')"
+              seen_vnet="$(echo "${x28_summary}"   | sed -n 's/.*SEEN_VNET=\([0-9]*\).*/\1/p')"
+              vnet_frame="$(echo "${x28_summary}"  | sed -n 's/.*VNET_EXCH_FRAME=\([0-9]*\).*/\1/p')"
+              test "${x28_allowed}" -ge 1
+              test "${x28_bad}" -eq 0
+              test "${seen_sigsys}" -eq 1
               test "${sigsys_frame}" -gt 0 -a "${sigsys_frame}" -le 168
+              test "${seen_vnet}" -eq 1
               test "${vnet_frame}" -gt 0 -a "${vnet_frame}" -le 256
+
+              echo "=== Checking aarch64 ELF hardening invariants ==="
+              python3 -B - <<'PY'
+          import struct
+
+          with open("./uproot", "rb") as f:
+              data = f.read()
+          assert data[:4] == b"\x7fELF" and data[4] == 2, "not ELF64"
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          pt_load = 0
+          rwe_load = 0
+          bad_align = 0
+          pt_interp = 0
+          pt_dynamic = 0
+          gnu_stack_flags = None
+          for i in range(e_phnum):
+              p_type, p_flags, _off, _va, _pa, _fsz, _msz, p_align = struct.unpack_from(
+                  "<IIQQQQQQ", data, e_phoff + i * e_phentsize
+              )
+              if p_type == 1:  # PT_LOAD
+                  pt_load += 1
+                  if (p_flags & 7) == 7:
+                      rwe_load += 1
+                  if p_align != 0x10000:
+                      bad_align += 1
+              elif p_type == 3:  # PT_INTERP
+                  pt_interp += 1
+              elif p_type == 2:  # PT_DYNAMIC
+                  pt_dynamic += 1
+              elif p_type == 0x6474E551:  # PT_GNU_STACK
+                  gnu_stack_flags = p_flags
+          print(
+              f"ELF_INVARIANTS: PT_LOAD={pt_load} RWE={rwe_load} BAD_ALIGN={bad_align} "
+              f"INTERP={pt_interp} DYNAMIC={pt_dynamic} GNU_STACK_FLAGS={gnu_stack_flags}"
+          )
+          assert pt_load >= 1, "missing PT_LOAD"
+          assert rwe_load == 0, f"W^X violation: RWE PT_LOAD={rwe_load}"
+          assert bad_align == 0, f"p_align != 0x10000 count={bad_align}"
+          assert pt_interp == 0, f"unexpected PT_INTERP={pt_interp}"
+          assert pt_dynamic == 0, f"unexpected PT_DYNAMIC={pt_dynamic}"
+          assert gnu_stack_flags == 6, f"GNU_STACK must be RW (6), got {gnu_stack_flags}"
+          PY
             fi
           done
+
+      - name: GPU sidecar build (-Werror) & unit tests
+        run: |
+          set -euo pipefail
+          if git grep -nE '(^|[^A-Za-z0-9_])strcpy[[:space:]]*\(' -- 'gpu/*.c' 'gpu/*/*.c' 'gpu/*/*.h'; then
+            echo "ERROR: forbidden strcpy() detected in gpu/" >&2
+            exit 1
+          fi
+          make -C gpu clean
+          make -C gpu ROOTFS=/nonexistent UPROOT=/nonexistent host guest vk mc vaapi
+          make -C gpu test
 
       - name: Build & verify 3-arch prebuilt binaries
         run: |
@@ -139,20 +223,23 @@ jobs:
             ls -lh "prebuilt/${arch}/uproot"
           done
 
-      - name: Native x86_64 smoke check (CLI, OverlayFS, installer)
+      - name: Native x86_64 smoke check (CLI, OverlayFS, bench, installer)
         run: |
           set -euo pipefail
           make clean
           make ARCH=x86_64
-          ./uproot --version
+          ./uproot --version | grep -q 'uProot 0\.3\.5'
           sh -n install.sh
           sh -n scripts/uproot-bench
           bash -n scripts/uproot-distro
 
           mkdir -p /tmp/alpine-x86_64 /tmp/ovl_ci /tmp/ci_prefix
-          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz" \
-            -o /tmp/alpine-minirootfs-3.21.3-x86_64.tar.gz
-          tar -xzf /tmp/alpine-minirootfs-3.21.3-x86_64.tar.gz -C /tmp/alpine-x86_64 --no-same-owner
+          ALPINE_TAR="alpine-minirootfs-3.21.3-x86_64.tar.gz"
+          ALPINE_BASE="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64"
+          curl -fsSL "${ALPINE_BASE}/${ALPINE_TAR}" -o "/tmp/${ALPINE_TAR}"
+          curl -fsSL "${ALPINE_BASE}/${ALPINE_TAR}.sha256" -o "/tmp/${ALPINE_TAR}.sha256"
+          (cd /tmp && sha256sum -c "${ALPINE_TAR}.sha256")
+          tar -xzf "/tmp/${ALPINE_TAR}" -C /tmp/alpine-x86_64 --no-same-owner
 
           ./uproot -r /tmp/alpine-x86_64 -i 0:0 --upper=/tmp/ovl_ci -- \
             sh -c 'id -u | grep -qx 0 && echo ci_ok > /etc/ci_probe && cat /etc/ci_probe'
@@ -161,6 +248,7 @@ jobs:
           UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench -r /tmp/alpine-x86_64
           UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench -r /tmp/alpine-x86_64 --syscall
           ./install.sh --prefix /tmp/ci_prefix
-          /tmp/ci_prefix/bin/uproot --version
+          /tmp/ci_prefix/bin/uproot --version | grep -q 'uProot 0\.3\.5'
+          /tmp/ci_prefix/bin/uproot-distro --version | grep -q '0\.3\.5'
           /tmp/ci_prefix/bin/uproot-distro --help >/dev/null
           ./install.sh --prefix /tmp/ci_prefix --uninstall

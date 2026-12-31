@@ -4,7 +4,7 @@
 
 ARCH ?= $(shell uname -m)
 
-.PHONY: all clean prebuilt gpu gpu-install install uninstall
+.PHONY: all clean prebuilt gpu gpu-bionic gpu-test gpu-install install uninstall
 
 all:
 	$(MAKE) -C src ARCH=$(ARCH)
@@ -13,7 +13,13 @@ prebuilt:
 	$(MAKE) -C src prebuilt
 
 gpu:
-	$(MAKE) -C gpu all bionic
+	$(MAKE) -C gpu all
+
+gpu-bionic:
+	$(MAKE) -C gpu host bionic
+
+gpu-test:
+	$(MAKE) -C gpu test
 
 gpu-install:
 	$(MAKE) -C gpu install
